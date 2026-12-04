@@ -154,8 +154,14 @@ pub(super) fn uninstall(
         // Run the very process the re-derived plan describes (same shell and flag).
         let (current, process) = wsl_plan_and_process(tool, &distro, pref)?;
         validate_confirmed_plan(&current, confirmed)?;
-        let output = tool_lifecycle_progress::run_with_progress(process, progress)
-            .map_err(|e| format!("Cannot start WSL uninstall: {e}"))?;
+        let output =
+            tool_lifecycle_progress::run_with_progress(process, progress).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    e.to_string()
+                } else {
+                    format!("Cannot start WSL uninstall: {e}")
+                }
+            })?;
         return finish_lifecycle_output(&output);
     }
     let _ = pref;
@@ -172,18 +178,33 @@ pub(super) fn uninstall(
     if current.native {
         remove_native_files(inst, &removals)?;
     } else {
-        run_package_uninstall(&current.command, progress)?;
+        run_package_uninstall(&current.command, Path::new(&inst.path), progress)?;
     }
     // Some managers return zero even if the selected package was not removed.
     verify_removed(tool, &current.path)
 }
 
-fn run_package_uninstall(command: &str, progress: &ToolLifecycleProgress) -> Result<(), String> {
+fn run_package_uninstall(
+    command: &str,
+    tool_path: &Path,
+    progress: &ToolLifecycleProgress,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let batch = format!("@chcp 65001>nul\r\n@echo off\r\ncall {command}\r\nexit /b %errorlevel%");
     #[cfg(target_os = "windows")]
     let command = batch.as_str();
-    run_tool_lifecycle_silently(command, "tool_uninstall", progress)
+    let mut runtime_env = crate::zhudong::node_runtime::LifecycleRuntimeEnv::default();
+    if crate::zhudong::node_runtime::is_under_managed_npm_prefix(tool_path) {
+        let node_bin = crate::zhudong::node_runtime::managed_node_bin_dir();
+        if node_bin.is_dir() {
+            runtime_env.prepend_path_dirs.push(node_bin);
+        }
+    }
+    if runtime_env.prepend_path_dirs.is_empty() {
+        run_tool_lifecycle_silently(command, "tool_uninstall", progress)
+    } else {
+        run_tool_lifecycle_silently_with_env(command, "tool_uninstall", progress, &runtime_env)
+    }
 }
 
 fn validate_confirmed_plan(
@@ -486,6 +507,11 @@ fn known_native_install(tool: &str, inst: &ToolInstallation) -> bool {
         }
         // Official install.sh (`~/.local/bin`) / install.ps1 (`%LOCALAPPDATA%\omp`) targets.
         "omp" => normalized.ends_with("/.local/bin/omp") || normalized.ends_with("/omp/omp.exe"),
+        // Official install.sh / install.ps1 targets (`~/.kimi-code/bin/kimi[.exe]`).
+        "kimi" => {
+            normalized.ends_with("/.kimi-code/bin/kimi")
+                || normalized.ends_with("/.kimi-code/bin/kimi.exe")
+        }
         _ => false,
     }
 }
@@ -1034,7 +1060,7 @@ mod tests {
             assert!(!plan.command.contains(r"\\?\"));
             assert!(!marker.exists(), "planning must not execute npm");
 
-            run_package_uninstall(&plan.command, &ToolLifecycleProgress::noop())
+            run_package_uninstall(&plan.command, &entry, &ToolLifecycleProgress::noop())
                 .expect("PATH npm.cmd should execute via batch call");
             assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), arguments);
             return;
@@ -1297,6 +1323,8 @@ mod tests {
             ("opencode", ".opencode/bin/opencode"),
             ("agy", ".local/bin/agy"),
             ("agy", "AppData/Local/agy/bin/agy.exe"),
+            ("kimi", ".kimi-code/bin/kimi"),
+            ("kimi", ".kimi-code/bin/kimi.exe"),
         ] {
             let path = temp.path().join(binary);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1406,7 +1434,8 @@ mod tests {
             )
             .unwrap();
             let plan = plan_for_install("openclaw", &installation(&entry)).unwrap();
-            let result = run_package_uninstall(&plan.command, &ToolLifecycleProgress::noop());
+            let result =
+                run_package_uninstall(&plan.command, &entry, &ToolLifecycleProgress::noop());
             assert_eq!(result.is_ok(), exit_code == 0);
             assert_eq!(marker.exists(), exit_code == 0);
         }
@@ -1907,5 +1936,42 @@ mod tests {
         );
         assert!(command.contains("uninstall -g --prefix"));
         assert!(command.contains("@openai/codex"));
+    }
+
+    #[test]
+    fn kimi_native_uninstall_removes_binary_and_preserves_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".kimi-code");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let binary_name = if cfg!(target_os = "windows") {
+            "kimi.exe"
+        } else {
+            "kimi"
+        };
+        let binary = bin.join(binary_name);
+        let magic: &[u8] = if cfg!(target_os = "windows") {
+            b"MZfixture"
+        } else {
+            b"\x7fELF"
+        };
+        std::fs::write(&binary, magic).unwrap();
+        let config = root.join("config.toml");
+        std::fs::write(&config, "model = 'k2'\n").unwrap();
+
+        let inst = installation(&binary);
+        assert!(known_native_install("kimi", &inst));
+        let (plan, removals) = plan_and_removals("kimi", &inst).unwrap();
+        assert!(plan.native);
+        assert!(removals.contains(&inst.real));
+
+        remove_native_files(&inst, &removals).unwrap();
+        assert!(!binary.exists());
+        assert!(config.exists());
+
+        // A shell script wrapper in `~/.kimi-code/bin/kimi` must not be treated as native.
+        std::fs::write(&binary, "#!/bin/sh\necho wrapper\n").unwrap();
+        assert!(!known_native_install("kimi", &installation(&binary)));
     }
 }

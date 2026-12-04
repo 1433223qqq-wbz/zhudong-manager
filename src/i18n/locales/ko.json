@@ -1150,7 +1150,7 @@
     "copyToolUninstallCommand": "{{tool}} 제거 명령 복사",
     "uninstallCommandCopied": "제거 명령이 복사되었습니다.",
     "uninstallCommandCopyFailed": "복사에 실패했습니다. 명령을 수동으로 선택하고 복사하세요.",
-    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / Oh My Pi 설치 또는 업그레이드",
+    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / DeepSeek Harness / Kimi Code / Antigravity CLI / Oh My Pi / GitHub Copilot CLI / CodeBuddy / Qoder CLI 설치 또는 업그레이드",
     "localEnvCheck": "로컬 환경 확인",
     "updateAllTools": "모두 업데이트({{count}})",
     "currentVersion": "현재 버전",
@@ -1199,7 +1199,7 @@
     "toolUpgradeConfirmBtn": "업그레이드 확인",
     "toolUpgradeUnanchoredHint": "명령줄에서 어떤 설치를 사용하는지 확인할 수 없어 기본 업그레이드 명령을 실행합니다. PATH에서 가장 먼저 찾은 npm을 통해 설치될 수 있습니다.",
     "toolUpgradeUnmanagedTitle": "이 도구 업그레이드를 건너뛰었습니다.",
-    "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}) 항목은 npm이나 인식 가능한 설치 프로그램으로 설치되지 않아 CC Switch에서 업그레이드 방법을 판단할 수 없습니다. 처음 설치할 때 사용한 방식으로 업그레이드하세요(예: winget, Scoop 또는 공식 설치 스크립트 다시 실행).",
+    "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}) 항목은 npm이나 인식 가능한 설치 프로그램으로 설치되지 않아 Zhudong AI Manager에서 업그레이드 방법을 판단할 수 없습니다. 처음 설치할 때 사용한 방식으로 업그레이드하세요(예: winget, Scoop 또는 공식 설치 스크립트 다시 실행).",
     "toolUpgradeDesktopManagedDetail": "이 OpenCode CLI는 OpenCode Desktop에 포함되어 있으며 Desktop 앱과 함께 업데이트됩니다.",
     "envBadge": {
       "wsl": "WSL",
@@ -4183,7 +4183,7 @@
   "backgroundTask": {
     "updateCheckFailed": {
       "title": "CC Switch 업데이트를 확인하지 못했습니다",
-      "description": "CC Switch는 시작할 때 dl.ccswitch.io(예비로 github.com)에 새 버전이 있는지 확인하는데, 이번에는 실패했습니다: {{detail}}. 다른 기능에는 영향이 없습니다. 네트워크나 방화벽에서 막은 경우라면 무시해도 됩니다."
+      "description": "Zhudong AI Manager는 시작할 때 zzz.wbzai.cn에 새 버전이 있는지 확인하는데, 이번에는 실패했습니다: {{detail}}. 다른 기능에는 영향이 없습니다. 네트워크나 방화벽에서 막은 경우라면 무시해도 됩니다."
     },
     "modelsDevSyncFailed": {
       "title": "모델 요금을 동기화하지 못했습니다",
@@ -4548,10 +4548,10 @@
     "columnVersion": "버전",
     "columnVisible": "표시",
     "visibleHelp": "끄면 앱이 사이드바, 트레이 메뉴, MCP / 스킬의 앱 열, 프롬프트 및 세션의 앱 선택기에 표시되지 않습니다. 화면에서만 숨겨지며, 공급자와 MCP 서버 등의 설정 및 앱 자체 설정 파일은 변경되지 않습니다.",
-    "desktopHelp": "Claude Desktop은 데스크톱 앱이므로 여기에서 설치하거나 업그레이드할 수 없습니다. CC Switch는 설정 파일을 통해 연결됩니다.",
-    "workbuddyHelp": "WorkBuddy는 데스크톱 앱이므로 여기에서 설치하거나 업그레이드할 수 없으며, 자체 업데이트 기능을 사용합니다. CC Switch는 설정 파일(~/.workbuddy/models.json)을 통해 WorkBuddy와 연동됩니다.",
+    "desktopHelp": "Claude Desktop은 데스크톱 앱이므로 여기에서 설치하거나 업그레이드할 수 없습니다. Zhudong AI Manager는 설정 파일을 통해 연결됩니다.",
+    "workbuddyHelp": "WorkBuddy는 데스크톱 앱이므로 여기에서 설치하거나 업그레이드할 수 없으며, 자체 업데이트 기능을 사용합니다. Zhudong AI Manager는 설정 파일(~/.workbuddy/models.json)을 통해 WorkBuddy와 연동됩니다.",
     "agyDesktopHelp": "Antigravity 데스크톱 앱은 자체 업데이트되므로 여기에서 설치하거나 제거할 수 없습니다. ~/.gemini/config 아래의 MCP, Skills, 프롬프트 설정을 Antigravity CLI와 공유하며 사이드바의 Antigravity 항목도 함께 사용합니다.",
-    "zcodeHelp": "ZCode는 데스크톱 앱이라 여기서 설치하거나 업그레이드할 수 없으며 자체 업데이트합니다. CC Switch는 설정 파일(~/.zcode/v2/provider_config.json)로 연결합니다.",
+    "zcodeHelp": "ZCode는 데스크톱 앱이라 여기서 설치하거나 업그레이드할 수 없으며 자체 업데이트합니다. Zhudong AI Manager는 설정 파일(~/.zcode/v2/provider_config.json)로 연결합니다.",
     "desktopUnsupported": "이 시스템에서는 지원되지 않습니다",
     "desktopConnected": "연결됨",
     "desktopNotConnected": "연결되지 않음",
@@ -4564,19 +4564,25 @@
     "installsFound": "설치 항목 {{count}}개를 찾았습니다.",
     "wslFlag": "플래그",
     "installHint": {
-      "claude": "원클릭 설치(공식 스크립트 우선, 실패 시 내장 런타임으로 자동 전환)",
+      "claude": "원클릭 설치(macOS/Linux는 공식 스크립트 우선 후 npm으로 자동 전환, Windows는 npm으로 설치하며 npm이 없으면 내장 Node.js 런타임을 자동 구성)",
       "codex": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
       "gemini": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
-      "grok": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
-      "opencode": "원클릭 설치(공식 스크립트 우선, 실패 시 내장 런타임으로 자동 전환)",
+      "grok": "원클릭 설치(공식 설치 스크립트 우선, 실패 시 npm / 내장 Node.js 런타임으로 자동 전환)",
+      "opencode": "원클릭 설치(macOS/Linux는 공식 스크립트 우선 후 npm으로 자동 전환, Windows는 npm으로 설치하며 npm이 없으면 내장 Node.js 런타임을 자동 구성)",
       "openclaw": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
       "hermes": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)",
       "pi": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
       "mcode": "원클릭 설치(공식 스크립트 우선, 실패 시 내장 런타임으로 자동 전환)",
+      "kimi": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)",
+      "dsh": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
       "agy": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)",
+      "omp": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)",
       "copilot": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
-      "omp": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)"
-    }
+      "codebuddy": "원클릭 설치(npm이 없으면 내장 Node.js 런타임을 자동 구성)",
+      "qoder": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)",
+      "qodercn": "원클릭 설치(공식 독립 설치 프로그램·중국판 사용, npm 불필요)"
+    },
+    "checkUpdateFailed": "도구 업데이트 확인에 실패했습니다. 잠시 후 다시 시도하세요."
   },
   "appPage": {
     "moreActions": "{{name}}에 대한 추가 작업",

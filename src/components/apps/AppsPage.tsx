@@ -253,19 +253,39 @@ export function AppsPage({
     </div>
   );
   const tableRef = useRef<HTMLDivElement>(null);
-  const { data: desktopStatus, isPending: isDesktopStatusPending } = useQuery({
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
+  const checkingUpdatesRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const {
+    data: desktopStatus,
+    isPending: isDesktopStatusPending,
+    refetch: refetchDesktopStatus,
+  } = useQuery({
     queryKey: CLAUDE_DESKTOP_STATUS_QUERY_KEY,
     queryFn: () => providersApi.getClaudeDesktopStatus(),
     staleTime: 30_000,
   });
-  const { data: workbuddyStatus, isPending: isWorkbuddyStatusPending } =
-    useQuery({
-      queryKey: ["config-status", "workbuddy"],
-      queryFn: () => settingsApi.getConfigStatus("workbuddy"),
-      staleTime: 30_000,
-    });
+  const {
+    data: workbuddyStatus,
+    isPending: isWorkbuddyStatusPending,
+    refetch: refetchWorkbuddyStatus,
+  } = useQuery({
+    queryKey: ["config-status", "workbuddy"],
+    queryFn: () => settingsApi.getConfigStatus("workbuddy"),
+    staleTime: 30_000,
+  });
   // ZCode 是桌面应用，自己负责更新；用配置目录在不在判断「装没装」
-  const { data: zcodeStatus, isPending: isZcodeStatusPending } = useQuery({
+  const {
+    data: zcodeStatus,
+    isPending: isZcodeStatusPending,
+    refetch: refetchZcodeStatus,
+  } = useQuery({
     queryKey: ["config-status", "zcode"],
     queryFn: () => settingsApi.getConfigStatus("zcode"),
     staleTime: 30_000,
@@ -424,13 +444,15 @@ export function AppsPage({
     />
   );
 
+  const isChecking = tools.isLoadingTools || isCheckingUpdates;
+
   // 检查更新时各工具逐个进入加载，可升级列表会先清零再逐个回来；页头沿用检查前的数，
   // 检查完再一次性更新，免得「全部升级」闪没又出现、数字逐个跳。
   const settledUpdatableCount = useRef(0);
-  if (!tools.isLoadingTools) {
+  if (!isChecking) {
     settledUpdatableCount.current = tools.updatableToolNames.length;
   }
-  const updatableCount = tools.isLoadingTools
+  const updatableCount = isChecking
     ? settledUpdatableCount.current
     : tools.updatableToolNames.length;
 
@@ -620,7 +642,7 @@ export function AppsPage({
               <Button
                 variant="neutral"
                 size="regular"
-                disabled={tools.isLoadingTools || Boolean(tools.batchAction)}
+                disabled={isChecking || Boolean(tools.batchAction)}
                 aria-busy={Boolean(tools.batchAction)}
                 onClick={() =>
                   void tools.handleRunToolAction(
@@ -641,57 +663,90 @@ export function AppsPage({
             <Button
               variant="neutral"
               size="regular"
-              disabled={tools.isLoadingTools || tools.isAnyBusy}
+              disabled={isChecking || tools.isAnyBusy}
+              aria-busy={isChecking}
               onClick={async () => {
-                const [summary, clientHasUpdate] = await Promise.all([
-                  tools.checkForUpdates(),
-                  onCheckClientUpdate
-                    ? onCheckClientUpdate().catch(() => false)
-                    : Promise.resolve(false),
-                  refetchAgyDesktopStatus(),
-                ]);
-                if (clientHasUpdate) {
-                  toast.info(t("appsPage.clientUpdateAvailable"), {
-                    closeButton: true,
-                  });
-                } else if (summary.updatableCount > 0) {
-                  toast.info(
-                    t("appsPage.checkUpdatesFound", {
-                      count: summary.updatableCount,
-                    }),
-                    { closeButton: true },
-                  );
-                } else if (summary.installedCount > 0) {
-                  toast.success(
-                    t("appsPage.checkUpdatesUpToDate", {
-                      count: summary.installedCount,
-                    }),
-                    { closeButton: true },
-                  );
-                } else {
-                  toast.info(t("appsPage.checkUpdatesNoneInstalled"), {
-                    closeButton: true,
-                  });
+                if (checkingUpdatesRef.current) return;
+                checkingUpdatesRef.current = true;
+                setIsCheckingUpdates(true);
+                try {
+                  const [summary, clientHasUpdate] = await Promise.all([
+                    tools.checkForUpdates(),
+                    onCheckClientUpdate
+                      ? onCheckClientUpdate().catch(() => false)
+                      : Promise.resolve(false),
+                    refetchAgyDesktopStatus(),
+                    refetchDesktopStatus(),
+                    refetchWorkbuddyStatus(),
+                    refetchZcodeStatus(),
+                  ]);
+                  if (!mountedRef.current) return;
+                  if (clientHasUpdate) {
+                    toast.info(t("appsPage.clientUpdateAvailable"), {
+                      closeButton: true,
+                    });
+                  }
+                  if (summary.probeFailed) {
+                    toast.error(
+                      t("appsPage.checkUpdateFailed", {
+                        defaultValue: "检查工具更新失败，请稍后重试",
+                      }),
+                      { closeButton: true },
+                    );
+                  } else if (summary.updatableCount > 0) {
+                    toast.info(
+                      t("appsPage.checkUpdatesFound", {
+                        count: summary.updatableCount,
+                      }),
+                      { closeButton: true },
+                    );
+                  } else if (summary.installedCount > 0) {
+                    toast.success(
+                      t("appsPage.checkUpdatesUpToDate", {
+                        count: summary.installedCount,
+                      }),
+                      { closeButton: true },
+                    );
+                  } else {
+                    toast.info(t("appsPage.checkUpdatesNoneInstalled"), {
+                      closeButton: true,
+                    });
+                  }
+                } catch (error) {
+                  console.error("[AppsPage] Failed to check updates", error);
+                  if (mountedRef.current) {
+                    toast.error(
+                      t("appsPage.checkUpdateFailed", {
+                        defaultValue: "检查工具更新失败，请稍后重试",
+                      }),
+                      { closeButton: true },
+                    );
+                  }
+                } finally {
+                  checkingUpdatesRef.current = false;
+                  if (mountedRef.current) {
+                    setIsCheckingUpdates(false);
+                  }
                 }
               }}
             >
               <RefreshCw
                 className={cn(
                   "h-3.5 w-3.5",
-                  tools.isLoadingTools && "animate-spin",
+                  (isChecking || tools.isAnyBusy) && "animate-spin",
                 )}
               />
               {/* 两种文案叠在同一格，按钮按较宽的那个定宽，切换时不改变宽度 */}
               <span className="grid justify-items-center [&>*]:col-start-1 [&>*]:row-start-1">
                 <span
-                  aria-hidden={tools.isLoadingTools}
-                  className={cn(tools.isLoadingTools && "invisible")}
+                  aria-hidden={isChecking}
+                  className={cn(isChecking && "invisible")}
                 >
                   {t("appsPage.checkUpdates")}
                 </span>
                 <span
-                  aria-hidden={!tools.isLoadingTools}
-                  className={cn(!tools.isLoadingTools && "invisible")}
+                  aria-hidden={!isChecking}
+                  className={cn(!isChecking && "invisible")}
                 >
                   {t("appsPage.checking")}
                 </span>
@@ -705,17 +760,20 @@ export function AppsPage({
                     size="icon-compact"
                     className="h-8 w-8"
                     aria-label={t("appsPage.moreActions")}
+                    aria-busy={tools.isDiagnosingAll}
                   >
-                    <MoreHorizontal className="h-4 w-4" />
+                    {tools.isDiagnosingAll ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <MoreHorizontal className="h-4 w-4" />
+                    )}
                   </Button>
                 </DropdownMenuTrigger>
               </HoverTip>
               <DropdownMenuContent align="end">
                 <DropdownMenuItem
                   disabled={
-                    tools.isLoadingTools ||
-                    tools.isAnyBusy ||
-                    tools.isDiagnosingAll
+                    isChecking || tools.isAnyBusy || tools.isDiagnosingAll
                   }
                   onSelect={() => void tools.handleDiagnoseAll()}
                 >

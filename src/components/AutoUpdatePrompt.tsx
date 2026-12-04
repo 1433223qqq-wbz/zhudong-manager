@@ -61,7 +61,13 @@ export function AutoUpdatePrompt() {
 
   const handleInstall = useCallback(async () => {
     try {
-      await installUpdateNow();
+      const installed = await installUpdateNow();
+      if (!installed) {
+        toast.success(
+          t("settings.upToDate", { defaultValue: "当前已是最新版本" }),
+          { closeButton: true },
+        );
+      }
     } catch (error) {
       console.error("[AutoUpdatePrompt] Install failed", error);
       toast.error(t("autoUpdate.installFailed"), {

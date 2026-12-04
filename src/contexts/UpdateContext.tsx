@@ -96,12 +96,15 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [autoUpdateSupported, setAutoUpdateSupported] = useState(false);
   const [routingInUse, setRoutingInUse] = useState(false);
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(false);
+  const autoUpdateEnabledRef = useRef(autoUpdateEnabled);
+  autoUpdateEnabledRef.current = autoUpdateEnabled;
   const [backendDownloading, setBackendDownloading] = useState(false);
   const [downloadRequested, setDownloadRequested] = useState(false);
 
   const refreshAutoUpdate = useCallback(async () => {
     try {
       const status = await settingsApi.getAutoUpdateStatus();
+      autoUpdateEnabledRef.current = status.enabled;
       setAutoUpdateSupported(status.supported);
       setAutoUpdateEnabled(status.enabled);
       setBackendDownloading(status.downloading);
@@ -134,10 +137,13 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     void refreshAutoUpdate();
     let unlisten: (() => void) | undefined;
     let disposed = false;
-    // 载荷为 null：下好的版本被撤回，提示收起
+    // 载荷为 null：下好的版本被撤回，提示收起；自动更新已关闭时忽略新的就绪载荷
     listen<ReadyUpdate | null>(UPDATE_READY_EVENT, (event) => {
-      setReadyUpdate(event.payload ?? null);
       setBackendDownloading(false);
+      if (event.payload && !autoUpdateEnabledRef.current) {
+        return;
+      }
+      setReadyUpdate(event.payload ?? null);
     })
       .then((fn) => {
         if (disposed) fn();
@@ -150,44 +156,50 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshAutoUpdate]);
 
-  const isCheckingRef = useRef(false);
+  const checkInFlightRef = useRef<Promise<boolean> | null>(null);
   const lastCheckedAtRef = useRef<number>(0);
 
-  const checkUpdate = useCallback(async () => {
-    if (isCheckingRef.current) return false;
-    isCheckingRef.current = true;
-    setIsChecking(true);
-    setError(null);
-
-    try {
-      const result = await checkForUpdate({ timeout: 30000 });
-      lastCheckedAtRef.current = Date.now();
-
-      if (result.status === "available") {
-        setHasUpdate(true);
-        setUpdateInfo(result.info);
-
-        // 检查是否已经关闭过这个版本的提醒
-        setIsDismissed(
-          safeGetStorageItem(DISMISSED_VERSION_KEY) ===
-            result.info.availableVersion,
-        );
-        return true; // 有更新
-      } else {
-        setHasUpdate(false);
-        setUpdateInfo(null);
-        setIsDismissed(false);
-        return false; // 已是最新
-      }
-    } catch (err) {
-      console.error("检查更新失败:", err);
-      setError(extractErrorMessage(err) || "检查更新失败");
-      setHasUpdate(false);
-      throw err; // 抛出错误让调用方处理
-    } finally {
-      setIsChecking(false);
-      isCheckingRef.current = false;
+  const checkUpdate = useCallback(async (): Promise<boolean> => {
+    if (checkInFlightRef.current) {
+      return checkInFlightRef.current;
     }
+
+    const run = (async () => {
+      setIsChecking(true);
+      setError(null);
+
+      try {
+        const result = await checkForUpdate({ timeout: 30000 });
+        lastCheckedAtRef.current = Date.now();
+
+        if (result.status === "available") {
+          setHasUpdate(true);
+          setUpdateInfo(result.info);
+
+          // 检查是否已经关闭过这个版本的提醒
+          setIsDismissed(
+            safeGetStorageItem(DISMISSED_VERSION_KEY) ===
+              result.info.availableVersion,
+          );
+          return true; // 有更新
+        } else {
+          setHasUpdate(false);
+          setUpdateInfo(null);
+          setIsDismissed(false);
+          return false; // 已是最新
+        }
+      } catch (err) {
+        console.error("检查更新失败:", err);
+        setError(extractErrorMessage(err) || "检查更新失败");
+        throw err; // 抛出错误让调用方处理
+      } finally {
+        checkInFlightRef.current = null;
+        setIsChecking(false);
+      }
+    })();
+
+    checkInFlightRef.current = run;
+    return run;
   }, []);
 
   // 后台下好了新版本，但启动时那次检查没看到（应用开着期间才发版）：补查一次，

@@ -18,6 +18,7 @@ import type {
 } from "@/lib/api/settings";
 import type { AppId } from "@/lib/api/types";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { copyText } from "@/lib/clipboard";
 import { isWindows } from "@/lib/platform";
 import { isUpdateAvailable } from "@/lib/version";
 
@@ -139,6 +140,10 @@ const HERMES_WINDOWS_INSTALL_COMMAND = `powershell -NoProfile -ExecutionPolicy B
   HERMES_WINDOWS_INSTALL_SCRIPT,
 )}`;
 
+const GROK_WINDOWS_INSTALL_COMMAND = `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${powershellEncodedCommand(
+  "irm https://x.ai/cli/install.ps1 | iex",
+)}`;
+
 const MCODE_WINDOWS_INSTALL_COMMAND = `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${powershellEncodedCommand(
   "irm https://filecdn.minimax.chat/public/install.ps1 | iex",
 )}`;
@@ -149,6 +154,10 @@ const KIMI_WINDOWS_INSTALL_COMMAND = `powershell -NoProfile -NonInteractive -Exe
 
 const AGY_WINDOWS_INSTALL_COMMAND = `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${powershellEncodedCommand(
   "irm https://antigravity.google/cli/install.ps1 | iex",
+)}`;
+
+const OMP_WINDOWS_INSTALL_COMMAND = `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${powershellEncodedCommand(
+  "irm https://omp.sh/install.ps1 | iex",
 )}`;
 
 // 与后端 npm_install_command_for("claude") 保持一致：原生依赖和 postinstall 缺一不可，
@@ -178,7 +187,7 @@ npm i -g @openai/codex@latest
 # Gemini CLI
 npm i -g @google/gemini-cli@latest
 # Grok Build
-${GROK_NPM_INSTALL_COMMAND}
+${posixScriptInstallCommand("https://x.ai/cli/install.sh")} || ${GROK_NPM_INSTALL_COMMAND}
 # OpenCode
 ${posixScriptInstallCommand("https://opencode.ai/install")} || ${OPENCODE_NPM_INSTALL_COMMAND}
 # OpenClaw
@@ -196,7 +205,7 @@ ${posixScriptInstallCommand("https://code.kimi.com/kimi-code/install.sh")}
 # Antigravity CLI
 ${posixScriptInstallCommand("https://antigravity.google/cli/install.sh")}
 # Oh My Pi
-bun install -g @oh-my-pi/pi-coding-agent@latest
+${posixScriptInstallCommand("https://omp.sh/install")}
 # GitHub Copilot CLI
 npm i -g @github/copilot@latest
 # CodeBuddy
@@ -209,7 +218,7 @@ npm i -g @openai/codex@latest
 # Gemini CLI
 npm i -g @google/gemini-cli@latest
 # Grok Build
-${GROK_NPM_INSTALL_COMMAND}
+${GROK_WINDOWS_INSTALL_COMMAND}
 # OpenCode
 ${OPENCODE_NPM_INSTALL_COMMAND}
 # OpenClaw
@@ -227,7 +236,7 @@ ${KIMI_WINDOWS_INSTALL_COMMAND}
 # Antigravity CLI
 ${AGY_WINDOWS_INSTALL_COMMAND}
 # Oh My Pi
-bun install -g @oh-my-pi/pi-coding-agent@latest
+${OMP_WINDOWS_INSTALL_COMMAND}
 # GitHub Copilot CLI
 npm i -g @github/copilot@latest
 # CodeBuddy
@@ -544,7 +553,9 @@ async function runBackgroundToolCheck(): Promise<void> {
 }
 
 /** 已检查过的命令行应用里有没有可升级的（不触发检查，只读缓存）。 */
-export function useToolUpdatesAvailable(): boolean {
+export function useToolUpdatesAvailable(
+  qoderTool: QoderTool = "qoder",
+): boolean {
   const { toolVersionsCache, installReports } = useSyncExternalStore(
     subscribeToolManagement,
     getToolManagementState,
@@ -552,6 +563,8 @@ export function useToolUpdatesAvailable(): boolean {
   return (
     toolVersionsCache?.data.some(
       (tool) =>
+        !isOtherQoderEdition(tool.name as ToolName, qoderTool) &&
+        !tool.update_blocked_by_node &&
         !isDesktopManagedTool(tool.name, installReports) &&
         isUpdateAvailable(tool.version, tool.latest_version),
     ) ?? false
@@ -693,8 +706,11 @@ export function useToolManagement(
       }
       if (!force && inflightToolVersionsLoad) {
         setIsLoadingTools(true);
-        await inflightToolVersionsLoad;
-        setIsLoadingTools(false);
+        const pending = inflightToolVersionsLoad;
+        await pending;
+        if (inflightToolVersionsLoad === null) {
+          setIsLoadingTools(false);
+        }
         return;
       }
       setIsLoadingTools(true);
@@ -721,8 +737,8 @@ export function useToolManagement(
           }
           if (inflightToolVersionsLoad === load) {
             inflightToolVersionsLoad = null;
+            setIsLoadingTools(false);
           }
-          setIsLoadingTools(false);
         }
       })();
       inflightToolVersionsLoad = load;
@@ -783,9 +799,10 @@ export function useToolManagement(
     for (const toolName of TOOL_NAMES) {
       if (isOtherQoderEdition(toolName, qoderTool)) continue;
       const tool = byName.get(toolName);
-      if (tool?.version) {
+      if (tool?.version || tool?.installed_but_broken) {
         installedCount += 1;
         if (
+          tool.version &&
           !tool.update_blocked_by_node &&
           !isDesktopManagedTool(toolName, latestReports) &&
           isUpdateAvailable(tool.version, tool.latest_version)
@@ -794,12 +811,16 @@ export function useToolManagement(
         }
       }
     }
-    return { installedCount, updatableCount };
+    return {
+      installedCount,
+      updatableCount,
+      probeFailed: latestTools.length === 0,
+    };
   }, [loadAllToolVersions, loadInstallations, qoderTool]);
 
   const handleCopyInstallCommands = useCallback(async () => {
     try {
-      await navigator.clipboard.writeText(installCommandsFor(qoderTool));
+      await copyText(installCommandsFor(qoderTool));
       toast.success(t("settings.installCommandsCopied"), { closeButton: true });
     } catch (error) {
       console.error(
@@ -998,9 +1019,9 @@ export function useToolManagement(
                 void diagnoseToolSilently(toolName);
               } else {
                 succeeded += 1;
-                // 升级成功后无条件补诊：版本没变多半被另一处遮蔽，版本变了另一处也可能仍在，
-                // 两种都要刷新冲突展示（diagnoseToolSilently 无冲突时会自动清旧）。
-                if (action === "update") {
+                // 安装/升级成功后无条件补诊：安装完立刻刷新路径/来源/多处安装信息；
+                // 升级后版本变了另一处也可能仍在，两种都要刷新冲突展示（无冲突时会自动清旧）。
+                if (action === "install" || action === "update") {
                   void diagnoseToolSilently(toolName);
                 }
               }

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useQueries } from "@tanstack/react-query";
-import { toast } from "@/lib/toast";
 import { ChevronRight, Loader2 } from "lucide-react";
 import type { AppId } from "@/lib/api";
 import { proxyApi } from "@/lib/api/proxy";
@@ -107,6 +106,8 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
   const [clientHost, setClientHost] = useState("");
   const [clientHostError, setClientHostError] = useState<string | null>(null);
   const [confirmExitAll, setConfirmExitAll] = useState(false);
+  const [savingListen, setSavingListen] = useState(false);
+  const [savingLogging, setSavingLogging] = useState(false);
   const [failoverApp, setFailoverApp] =
     useState<AppIdWith<"localProxy">>("claude");
 
@@ -148,7 +149,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
   const usingCount = usingApps.length;
 
   const saveListen = async () => {
-    if (!config) return;
+    if (!config || savingListen || savingLogging) return;
     const trimmed = address.trim();
     const portValue = Number(port.trim());
     const addressOk = isValidListenAddress(trimmed);
@@ -157,6 +158,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
     setAddressError(addressOk ? null : t("proxy.settings.invalidAddress"));
     setPortError(portOk ? null : t("proxy.settings.invalidPort"));
     if (!addressOk || !portOk) return;
+    setSavingListen(true);
     try {
       await updateConfig.mutateAsync({
         ...config,
@@ -165,6 +167,8 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
       });
     } catch {
       // useUpdateGlobalProxyConfig 的 onSuccess / onError 已经弹过 toast
+    } finally {
+      setSavingListen(false);
     }
   };
 
@@ -186,11 +190,14 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
   };
 
   const toggleLogging = async (enabled: boolean) => {
-    if (!config) return;
+    if (!config || savingLogging || savingListen) return;
+    setSavingLogging(true);
     try {
       await updateConfig.mutateAsync({ ...config, enableLogging: enabled });
     } catch {
-      toast.error(t("proxy.logging.failed"));
+      // useUpdateGlobalProxyConfig 的 onError 已经弹过 toast
+    } finally {
+      setSavingLogging(false);
     }
   };
 
@@ -257,7 +264,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
                   variant="neutral"
                   size="regular"
                   disabled={isPending}
-                  onClick={() => void stopProxyServer()}
+                  onClick={() => void stopProxyServer().catch(() => {})}
                 >
                   {t("routingSettings.stop")}
                 </Button>
@@ -267,7 +274,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
                 variant="neutral"
                 size="regular"
                 disabled={isPending}
-                onClick={() => void startProxyServer()}
+                onClick={() => void startProxyServer().catch(() => {})}
               >
                 {t("routingSettings.start")}
               </Button>
@@ -284,7 +291,10 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
                   </span>
                   <Input
                     value={address}
-                    onChange={(event) => setAddress(event.target.value)}
+                    onChange={(event) => {
+                      setAddress(event.target.value);
+                      if (addressError) setAddressError(null);
+                    }}
                     aria-invalid={addressError ? true : undefined}
                     className="w-[150px]"
                   />
@@ -304,7 +314,10 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
                   <Input
                     value={port}
                     inputMode="numeric"
-                    onChange={(event) => setPort(event.target.value)}
+                    onChange={(event) => {
+                      setPort(event.target.value);
+                      if (portError) setPortError(null);
+                    }}
                     aria-invalid={portError ? true : undefined}
                     className="w-[96px]"
                   />
@@ -322,10 +335,10 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
                   size="regular"
                   // 和输入框顶边对齐：上面的小标题 18 + 间距 4
                   className="mt-[22px]"
-                  disabled={!listenDirty || updateConfig.isPending}
+                  disabled={!listenDirty || savingListen || savingLogging}
                   onClick={() => void saveListen()}
                 >
-                  {updateConfig.isPending && (
+                  {savingListen && (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   )}
                   {t("routingSettings.saveAndRestart")}
@@ -347,7 +360,10 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
                     placeholder={defaultClientHost(
                       config?.listenAddress ?? "127.0.0.1",
                     )}
-                    onChange={(event) => setClientHost(event.target.value)}
+                    onChange={(event) => {
+                      setClientHost(event.target.value);
+                      if (clientHostError) setClientHostError(null);
+                    }}
                     aria-label={t("routingSettings.clientHost")}
                     aria-invalid={clientHostError ? true : undefined}
                     className="w-[262px]"
@@ -382,7 +398,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
               body: t("routingSettings.loggingHelp"),
             }}
             checked={config?.enableLogging ?? false}
-            disabled={!config}
+            disabled={!config || savingLogging || savingListen}
             onCheckedChange={(value) => void toggleLogging(value)}
           />
         </SettingsCard>
@@ -417,6 +433,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
           <Button
             variant="neutral"
             size="regular"
+            disabled={isPending}
             onClick={() => setConfirmExitAll(true)}
           >
             {t("routingSettings.exitAll")}
@@ -467,7 +484,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
         confirmText={t("routingSettings.exitAllConfirm")}
         onConfirm={() => {
           setConfirmExitAll(false);
-          void stopWithRestore();
+          void stopWithRestore().catch(() => {});
         }}
         onCancel={() => setConfirmExitAll(false)}
       />

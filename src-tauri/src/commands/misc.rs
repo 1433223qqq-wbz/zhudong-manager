@@ -213,6 +213,9 @@ struct ToolSpec {
     /// `pick_latest_version` 的版本比较挡掉,但维护成本与误报风险不值当,故暂只为
     /// Claude Code 启用。
     npm_prerelease_tags: &'static [&'static str],
+    /// 该工具通过 npm 安装/运行时要求的最低 Node.js `(major, minor)` 版本。
+    /// 若系统 Node 低于此要求，自动启用内置 Node.js v24 LTS 而不是被旧系统 Node 阻断。
+    min_node_version: (u64, u64),
 }
 
 impl ToolSpec {
@@ -232,6 +235,7 @@ impl ToolSpec {
             npm_install_args: "",
             official_update_args: None,
             npm_prerelease_tags: &[],
+            min_node_version: (crate::zhudong::node_runtime::MIN_SYSTEM_NODE_MAJOR, 0),
         }
     }
 
@@ -255,6 +259,11 @@ impl ToolSpec {
         self
     }
 
+    const fn min_node(mut self, major: u64, minor: u64) -> Self {
+        self.min_node_version = (major, minor);
+        self
+    }
+
     fn npm_install_command(&self) -> Option<String> {
         let package = self.npm_package.filter(|_| self.npm_installable)?;
         Some(format!(
@@ -274,7 +283,8 @@ static TOOLS: [ToolSpec; 17] = [
             " --ignore-scripts=false --include=optional --allow-scripts=@anthropic-ai/claude-code",
         )
         .official_update("update")
-        .npm_prerelease(&["next"]),
+        .npm_prerelease(&["next"])
+        .min_node(22, 0),
     ToolSpec::npm("codex", "Codex", "@openai/codex").official_update("update"),
     ToolSpec::npm("gemini", "Gemini CLI", "@google/gemini-cli"),
     ToolSpec::npm("grok", "Grok Build", "@xai-official/grok")
@@ -285,14 +295,24 @@ static TOOLS: [ToolSpec; 17] = [
     ToolSpec::npm("opencode", "OpenCode", "opencode-ai")
         .npm_install_args(" --ignore-scripts=false --include=optional --allow-scripts=opencode-ai")
         .official_update("upgrade"),
-    ToolSpec::npm("openclaw", "OpenClaw", "openclaw").official_update("update --yes"),
+    ToolSpec::npm("openclaw", "OpenClaw", "openclaw")
+        .official_update("update --yes")
+        .min_node(24, 16),
     ToolSpec::not_on_npm("hermes", "Hermes").official_update("update"),
-    ToolSpec::npm("pi", "Pi", "@earendil-works/pi-coding-agent").official_update("update"),
-    ToolSpec::npm("mcode", "MiniMax Code", "@minimax-ai/code").npm_install_args(
-        " --ignore-scripts=false --include=optional \"--allow-scripts=@minimax-ai/code,better-sqlite3\"",
-    ),
-    ToolSpec::npm("kimi", "Kimi Code", "@moonshot-ai/kimi-code").official_update("upgrade --yes"),
-    ToolSpec::npm("dsh", "DeepSeek Harness", "@deepseek-ai/dsh").npm_install_args(" --engine-strict"),
+    ToolSpec::npm("pi", "Pi", "@earendil-works/pi-coding-agent")
+        .official_update("update")
+        .min_node(22, 19),
+    ToolSpec::npm("mcode", "MiniMax Code", "@minimax-ai/code")
+        .npm_install_args(
+            " --ignore-scripts=false --include=optional \"--allow-scripts=@minimax-ai/code,better-sqlite3\"",
+        )
+        .min_node(22, 19),
+    ToolSpec::npm("kimi", "Kimi Code", "@moonshot-ai/kimi-code")
+        .official_update("upgrade --yes")
+        .min_node(22, 19),
+    ToolSpec::npm("dsh", "DeepSeek Harness", "@deepseek-ai/dsh")
+        .npm_install_args(" --engine-strict")
+        .min_node(24, 9),
     ToolSpec::not_on_npm("agy", "Antigravity CLI").official_update("update"),
     ToolSpec::npm("omp", "Oh My Pi", "@oh-my-pi/pi-coding-agent")
         .not_npm_installable()
@@ -526,6 +546,97 @@ impl ToolLifecycleCoordinator {
         .await
         .map_err(|e| format!("tool lifecycle task join error: {e}"))?
     }
+
+    /// 按工具加锁、排队拿到执行锁后，先在异步上下文中运行 `prepare`（例如准备内置 Node.js
+    /// 运行时），再把结果交给 `spawn_blocking` 中的 `operation` 执行。
+    /// 工具锁在准备阶段即已持有（重复点击立刻返回 `TOOL_ACTION_IN_PROGRESS`），且排队项
+    /// 只会严格按 `queued -> running -> output` 推进，不会反向跳变。
+    async fn run_with_async_prep_and_queue_notice<Q, P, Fut, T, F>(
+        &self,
+        tools: Vec<&'static str>,
+        on_queued: Q,
+        prepare: P,
+        operation: F,
+    ) -> Result<(), String>
+    where
+        Q: FnOnce(),
+        P: FnOnce(Vec<&'static str>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&[&str], T) -> Result<(), String> + Send + 'static,
+    {
+        let tool_guards = tools
+            .iter()
+            .map(|tool| {
+                self.tools
+                    .get(tool)
+                    .ok_or_else(|| format!("Unsupported tool action target: {tool}"))?
+                    .clone()
+                    .try_lock_owned()
+                    // 稳定错误码供前端区分后台任务仍在进行与真正的执行失败。
+                    .map_err(|_| "TOOL_ACTION_IN_PROGRESS".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let execution_guard = match self.execution.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                on_queued();
+                self.execution.clone().lock_owned().await
+            }
+        };
+
+        // 把锁移进独立 tokio task：即使等待它的 IPC future 被取消，运行中的准备或子进程
+        // 仍持续持有锁；且工具锁声明在执行锁之后，确保工具锁先于执行锁释放。
+        tokio::spawn(async move {
+            let _execution_guard = execution_guard;
+            let _tool_guards = tool_guards;
+            let prepared = prepare(tools.clone()).await?;
+            tokio::task::spawn_blocking(move || operation(&tools, prepared))
+                .await
+                .map_err(|e| format!("tool lifecycle task join error: {e}"))?
+        })
+        .await
+        .map_err(|e| format!("tool lifecycle task join error: {e}"))?
+    }
+}
+
+/// 判断指定工具的本次生命周期动作是否需要本机 Node.js / npm 运行时。
+fn tool_action_needs_npm(tool: &str, action: ToolLifecycleAction) -> bool {
+    if tool_runs_in_wsl(tool) {
+        return false;
+    }
+    let Some(spec) = known_tool(tool) else {
+        return false;
+    };
+    if spec.npm_package.is_none() || !spec.npm_installable {
+        return false;
+    }
+    // kimi / qoder / qodercn 新装全程走官方原生 installer（Windows 为纯 PowerShell，
+    // POSIX 为纯 shell 脚本），没有 npm 兜底，不应为此下载 Node.js。
+    if matches!(action, ToolLifecycleAction::Install)
+        && matches!(tool, "kimi" | "qoder" | "qodercn")
+    {
+        return false;
+    }
+    true
+}
+
+/// 计算本次动作涉及工具所需的最高最低 Node.js 版本 `(major, minor)`。
+fn min_node_version_for_tools(tools: &[&str], action: ToolLifecycleAction) -> (u64, u64) {
+    tools
+        .iter()
+        .filter(|tool| tool_action_needs_npm(tool, action))
+        .map(|tool| tool_spec(tool).min_node_version)
+        .max()
+        .unwrap_or((crate::zhudong::node_runtime::MIN_SYSTEM_NODE_MAJOR, 0))
+}
+
+fn tool_installed_under_managed_npm_prefix(tool: &str) -> bool {
+    let bin_dir = crate::zhudong::node_runtime::managed_npm_global_bin_dir();
+    bin_dir.is_dir()
+        && tool_executable_candidates(tool, &bin_dir)
+            .iter()
+            .any(|candidate| candidate.is_file())
 }
 
 static TOOL_LIFECYCLE: LazyLock<ToolLifecycleCoordinator> =
@@ -620,37 +731,57 @@ pub async fn run_tool_lifecycle_action(
         ToolLifecycleAction::Update => "tool_update",
     };
 
-    let needs_npm = requested.iter().any(|tool| {
-        !tool_runs_in_wsl(tool)
-            && known_tool(tool)
-                .is_some_and(|spec| spec.npm_package.is_some() && spec.npm_installable)
-    });
-
-    // 排队结束后再探测安装目标，与执行一起持锁，避免读到另一升级的中间状态。
+    // 先按工具加锁并排队等待执行锁，再准备内置 Node.js 运行时并探测安装目标：
+    // 1. 重复点击在 Node 下载期间即可立刻返回 TOOL_ACTION_IN_PROGRESS；
+    // 2. 排队的工具严格按 queued -> running -> output 推进，不会反向跳变。
     let progress = ToolLifecycleProgress::from_app(app, &requested);
-    let bootstrap_started = std::sync::atomic::AtomicBool::new(false);
-    let runtime_env =
-        crate::zhudong::node_runtime::prepare_tool_runtime_env(needs_npm, false, |line| {
-            if !bootstrap_started.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                progress.running();
-            }
-            progress.output(line.to_string());
-        })
-        .await?;
-
     let queued = progress.clone();
+    let prep_progress = progress.clone();
     TOOL_LIFECYCLE
-        .run_with_queue_notice(
+        .run_with_async_prep_and_queue_notice(
             requested,
             move || queued.queued(),
-            move |tools| {
-                progress.running();
+            move |tools| async move {
+                prep_progress.running();
+                let needs_npm = tools.iter().any(|tool| tool_action_needs_npm(tool, action));
+                let (min_major, min_minor) = min_node_version_for_tools(&tools, action);
+                let has_managed_install_for_update = matches!(action, ToolLifecycleAction::Update)
+                    && tools.iter().any(|tool| {
+                        tool_action_needs_npm(tool, action)
+                            && tool_installed_under_managed_npm_prefix(tool)
+                    });
+                if has_managed_install_for_update {
+                    crate::zhudong::node_runtime::ensure_managed_node_min_version(
+                        min_major,
+                        min_minor,
+                        |line| prep_progress.output(line.to_string()),
+                    )
+                    .await?;
+                }
+                crate::zhudong::node_runtime::prepare_tool_runtime_env_for_min_version(
+                    needs_npm,
+                    false,
+                    min_major,
+                    min_minor,
+                    |line| prep_progress.output(line.to_string()),
+                )
+                .await
+            },
+            move |tools, runtime_env| {
                 let command_line =
                     build_tool_lifecycle_command(tools, action, wsl_shell_by_tool.as_ref())?;
                 run_tool_lifecycle_silently_with_env(&command_line, label, &progress, &runtime_env)
             },
         )
         .await
+}
+
+fn format_lifecycle_spawn_error(err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        err.to_string()
+    } else {
+        format!("启动安装进程失败: {err}")
+    }
 }
 
 /// 静默执行工具安装/更新脚本（无额外运行时环境覆盖，供卸载与既有调用方复用）。
@@ -727,7 +858,7 @@ fn run_tool_lifecycle_silently_with_env(
     // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理。
     crate::services::claude_account::login::apply_global_proxy_env(&mut cmd);
     let output = tool_lifecycle_progress::run_with_progress(cmd, progress)
-        .map_err(|e| format!("启动安装进程失败: {e}"))?;
+        .map_err(format_lifecycle_spawn_error)?;
     finish_lifecycle_output(&output)
 }
 
@@ -773,7 +904,7 @@ fn run_tool_lifecycle_silently_with_env(
     crate::services::claude_account::login::apply_global_proxy_env(&mut command);
     let output = tool_lifecycle_progress::run_with_progress(command, progress);
 
-    finish_lifecycle_output(&output.map_err(|e| format!("启动安装进程失败: {e}"))?)
+    finish_lifecycle_output(&output.map_err(format_lifecycle_spawn_error)?)
 }
 
 #[cfg(target_os = "windows")]
@@ -1512,6 +1643,133 @@ mod tests {
             .unwrap_err()
             .contains("tool lifecycle task join error"));
         coordinator.run(vec!["claude"], |_| Ok(())).await.unwrap();
+    }
+
+    #[test]
+    fn tool_action_needs_npm_and_min_node_versions() {
+        for pure_installer in ["kimi", "qoder", "qodercn", "hermes", "agy", "omp"] {
+            assert!(
+                !tool_action_needs_npm(pure_installer, ToolLifecycleAction::Install),
+                "{pure_installer} Install should not require Node.js/npm"
+            );
+        }
+        for npm_tool in [
+            "claude",
+            "codex",
+            "gemini",
+            "grok",
+            "opencode",
+            "openclaw",
+            "pi",
+            "mcode",
+            "dsh",
+            "copilot",
+            "codebuddy",
+        ] {
+            assert!(
+                tool_action_needs_npm(npm_tool, ToolLifecycleAction::Install),
+                "{npm_tool} Install should allow npm runtime preparation"
+            );
+        }
+
+        assert_eq!(
+            min_node_version_for_tools(&["openclaw"], ToolLifecycleAction::Install),
+            (24, 16)
+        );
+        assert_eq!(
+            min_node_version_for_tools(&["dsh"], ToolLifecycleAction::Install),
+            (24, 9)
+        );
+        assert_eq!(
+            min_node_version_for_tools(&["mcode"], ToolLifecycleAction::Install),
+            (22, 19)
+        );
+        assert_eq!(
+            min_node_version_for_tools(&["kimi"], ToolLifecycleAction::Update),
+            (22, 19)
+        );
+        assert_eq!(
+            min_node_version_for_tools(&["claude"], ToolLifecycleAction::Install),
+            (22, 0)
+        );
+        assert_eq!(
+            min_node_version_for_tools(&["codex"], ToolLifecycleAction::Install),
+            (20, 0)
+        );
+        assert_eq!(
+            min_node_version_for_tools(&["codex", "openclaw"], ToolLifecycleAction::Install),
+            (24, 16)
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_coordinator_async_prep_rejects_duplicates_and_preserves_queue_order() {
+        use std::sync::Mutex;
+
+        let coordinator = Arc::new(ToolLifecycleCoordinator::default());
+        let (prep_started_tx, prep_started_rx) = tokio::sync::oneshot::channel();
+        let (prep_finish_tx, prep_finish_rx) = tokio::sync::oneshot::channel();
+
+        let first = {
+            let coordinator = coordinator.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .run_with_async_prep_and_queue_notice(
+                        vec!["codex"],
+                        || panic!("first task should not queue"),
+                        move |_| async move {
+                            prep_started_tx.send(()).unwrap();
+                            prep_finish_rx.await.unwrap();
+                            Ok(())
+                        },
+                        |_, ()| Ok(()),
+                    )
+                    .await
+            })
+        };
+        prep_started_rx.await.unwrap();
+
+        // Duplicate click during async Node.js preparation must fail immediately.
+        assert_eq!(
+            coordinator
+                .run_with_async_prep_and_queue_notice(
+                    vec!["codex"],
+                    || panic!("duplicate must not queue"),
+                    |_| -> std::future::Ready<Result<(), String>> {
+                        panic!("duplicate must not prepare")
+                    },
+                    |_, ()| panic!("duplicate must not execute"),
+                )
+                .await
+                .unwrap_err(),
+            "TOOL_ACTION_IN_PROGRESS"
+        );
+
+        // Second tool must emit `queued` before `prepare` (`running`) and never jump backwards.
+        let stages = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let stages_q = stages.clone();
+        let stages_p = stages.clone();
+        let stages_o = stages.clone();
+        let second = coordinator.run_with_async_prep_and_queue_notice(
+            vec!["claude"],
+            move || stages_q.lock().unwrap().push("queued"),
+            move |_| async move {
+                stages_p.lock().unwrap().push("running");
+                Ok(())
+            },
+            move |_, ()| {
+                stages_o.lock().unwrap().push("executed");
+                Ok(())
+            },
+        );
+        tokio::pin!(second);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(*stages.lock().unwrap(), ["queued"]);
+
+        prep_finish_tx.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap();
+        assert_eq!(*stages.lock().unwrap(), ["queued", "running", "executed"]);
     }
 
     #[cfg(target_os = "windows")]

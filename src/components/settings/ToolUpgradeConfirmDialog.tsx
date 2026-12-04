@@ -70,7 +70,7 @@ export function ToolUpgradeConfirmDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="max-h-[50vh] space-y-3 overflow-y-auto">
+        <div className="max-h-[50vh] space-y-3 overflow-y-auto px-6">
           {plans.map((plan) => (
             <div
               key={plan.tool}

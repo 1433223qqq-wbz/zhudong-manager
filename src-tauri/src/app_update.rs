@@ -33,6 +33,16 @@ static PENDING: Mutex<Option<PendingUpdate>> = Mutex::new(None);
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 /// 弹窗、关于页、托盘三个入口共用：同一时间只能有一次安装（安装会替换应用、做退出清理）。
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// Updater 插件是否已成功初始化（缺少 pubkey 等配置异常时会跳过注册，此时绝不能调 `app.updater_builder()`）。
+static PLUGIN_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_plugin_initialized() {
+    PLUGIN_INITIALIZED.store(true, Ordering::SeqCst);
+}
+
+pub fn plugin_initialized() -> bool {
+    PLUGIN_INITIALIZED.load(Ordering::SeqCst)
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +85,7 @@ fn platform_supports_self_install() -> bool {
 }
 
 pub fn auto_install_supported() -> bool {
-    !is_portable() && platform_supports_self_install()
+    plugin_initialized() && !is_portable() && platform_supports_self_install()
 }
 
 fn enabled() -> bool {
@@ -157,6 +167,9 @@ pub fn begin_install() -> Option<InstallGuard> {
 }
 
 pub fn build_updater(app: &AppHandle) -> Result<Updater, String> {
+    if !plugin_initialized() {
+        return Err("更新器插件未初始化".to_string());
+    }
     let builder = app.updater_builder();
     // Windows 上 updater 以 `msiexec /passive /promptrestart` 安装 MSI。passive 没有模态框、
     // 未指定重启选项时，安装目录里有文件被占用，Windows Installer 会不经确认直接重启系统
@@ -181,6 +194,9 @@ impl Drop for DownloadingFlag {
 /// 检查并下载最新版本，放进缓存，然后通知前端和托盘。已经下好同一版本就直接返回。
 /// 同时只跑一份：正在下载时再调用，返回当前缓存（可能为空）。
 pub async fn download_latest(app: &AppHandle) -> Result<Option<ReadyUpdate>, String> {
+    if !enabled() {
+        return Ok(None);
+    }
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Ok(ready());
     }
@@ -196,6 +212,10 @@ pub async fn download_latest(app: &AppHandle) -> Result<Option<ReadyUpdate>, Str
         return Ok(None);
     };
 
+    if !enabled() {
+        return Ok(None);
+    }
+
     let cached_same_version = pending_guard()
         .as_ref()
         .is_some_and(|pending| pending.update.version == update.version);
@@ -209,13 +229,29 @@ pub async fn download_latest(app: &AppHandle) -> Result<Option<ReadyUpdate>, Str
         .download(|_, _| {}, || {})
         .await
         .map_err(|e| format!("下载更新失败: {e}"))?;
-    log::info!("应用更新已下载，等待用户确认安装: {}", update.version);
 
     let ready_update = ReadyUpdate {
         version: update.version.clone(),
         notes: update.body.clone(),
     };
-    *pending_guard() = Some(PendingUpdate { update, bytes });
+    {
+        let mut guard = pending_guard();
+        if !enabled() {
+            log::info!(
+                "自动更新开关已在下载期间关闭，已丢弃应用更新 {}",
+                ready_update.version
+            );
+            return Ok(None);
+        }
+        *guard = Some(PendingUpdate { update, bytes });
+    }
+
+    if !enabled() {
+        discard_pending(app);
+        return Ok(None);
+    }
+
+    log::info!("应用更新已下载，等待用户确认安装: {}", ready_update.version);
 
     let _ = app.emit(UPDATE_READY_EVENT, Some(&ready_update));
     crate::tray::refresh_tray_menu(app);
@@ -262,5 +298,16 @@ mod tests {
         assert!(!is_installing());
         let again = begin_install();
         assert!(again.is_some());
+    }
+
+    #[test]
+    fn plugin_initialized_gates_auto_install_support() {
+        let prev = PLUGIN_INITIALIZED.swap(false, Ordering::SeqCst);
+        assert!(!plugin_initialized());
+        assert!(!auto_install_supported());
+        mark_plugin_initialized();
+        assert!(plugin_initialized());
+        // 还原全局标志，避免影响同进程其它单测
+        PLUGIN_INITIALIZED.store(prev, Ordering::SeqCst);
     }
 }

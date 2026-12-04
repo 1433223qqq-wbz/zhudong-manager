@@ -6,9 +6,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use regex::Regex;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
     COOKIE, SET_COOKIE,
@@ -33,7 +35,7 @@ const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_STORED_COOKIE_BYTES: usize = 2400;
 
 /// 站内控制面鉴权上下文（仅内存短生命周期使用）
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ZhudongAuth {
     WebSession {
         cookie: String,
@@ -43,6 +45,23 @@ pub enum ZhudongAuth {
         token: String,
         user_id: Option<i64>,
     },
+}
+
+impl std::fmt::Debug for ZhudongAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ZhudongAuth::WebSession { user_id, .. } => f
+                .debug_struct("WebSession")
+                .field("cookie", &"[REDACTED]")
+                .field("user_id", user_id)
+                .finish(),
+            ZhudongAuth::AccessToken { user_id, .. } => f
+                .debug_struct("AccessToken")
+                .field("token", &"[REDACTED]")
+                .field("user_id", user_id)
+                .finish(),
+        }
+    }
 }
 
 impl ZhudongAuth {
@@ -79,6 +98,35 @@ impl ZhudongAuth {
         match self {
             ZhudongAuth::WebSession { cookie, .. } => Some(cookie.as_str()),
             ZhudongAuth::AccessToken { .. } => None,
+        }
+    }
+
+    fn active_secrets(&self) -> Vec<&str> {
+        match self {
+            ZhudongAuth::WebSession { cookie, .. } => {
+                let mut secrets = Vec::new();
+                let trimmed = cookie.trim();
+                if !trimmed.is_empty() {
+                    secrets.push(trimmed);
+                    for part in trimmed.split(';') {
+                        if let Some((_, val)) = part.trim().split_once('=') {
+                            let v = val.trim();
+                            if v.len() >= 8 {
+                                secrets.push(v);
+                            }
+                        }
+                    }
+                }
+                secrets
+            }
+            ZhudongAuth::AccessToken { token, .. } => {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![trimmed]
+                }
+            }
         }
     }
 }
@@ -296,11 +344,69 @@ async fn read_response_text(resp: reqwest::Response) -> Result<(u16, HeaderMap, 
     Ok((status, headers, text))
 }
 
-fn parse_json_body(status: u16, body: &str, endpoint: &str) -> Result<Value, String> {
+/// 对上游返回的错误文本与非 JSON 片段做严格脱敏：
+/// 1. 精确抹除当前请求携带的全部活跃密钥（`crate::redact_known_secrets_strict`）；
+/// 2. 兜底抹除 `sk-...`、`Bearer <token>` 与 `session=<val>` 形态的凭据回显。
+pub(crate) fn sanitize_upstream_text(raw: &str, active_secrets: &[&str]) -> String {
+    static RE_SK_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?-u:\b)sk-[A-Za-z0-9_-]{8,}").expect("valid sk- redaction regex")
+    });
+    static RE_BEARER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?-u:\b)Bearer\s+[^\s"',;()\[\]{}<>]+"#)
+            .expect("valid Bearer redaction regex")
+    });
+    static RE_SESSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?-u:\b)session\s*=\s*[^\s"',;()\[\]{}<>]+"#)
+            .expect("valid session redaction regex")
+    });
+
+    let mut known: Vec<String> = active_secrets
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    known.dedup();
+
+    let after_known = crate::redact_known_secrets_strict(raw, &known);
+    let after_bearer = RE_BEARER.replace_all(&after_known, "Bearer [REDACTED]");
+    let after_session = RE_SESSION.replace_all(&after_bearer, "session=[REDACTED]");
+    RE_SK_KEY
+        .replace_all(&after_session, "[REDACTED]")
+        .into_owned()
+}
+
+fn describe_non_json_http_status(status: u16) -> &'static str {
+    match status {
+        300..=399 => "请求被站点重定向（可能登录态失效或站点地址已变更）",
+        401 => "登录凭据无效或已过期，请重新登录",
+        403 => "无权访问该接口或触发站点安全校验",
+        404 => "接口不存在，请检查站点地址是否正确",
+        429 => "请求过于频繁，请稍后重试",
+        500..=599 => "服务端暂时不可用，请稍后重试",
+        _ => "服务端返回错误响应",
+    }
+}
+
+fn parse_json_body(
+    status: u16,
+    body: &str,
+    endpoint: &str,
+    active_secrets: &[&str],
+) -> Result<Value, String> {
     serde_json::from_str::<Value>(body).map_err(|e| {
-        let snippet: String = body.chars().take(160).collect();
+        if !(200..300).contains(&status) {
+            let reason = describe_non_json_http_status(status);
+            return format!("{endpoint} 请求失败 (HTTP {status}): {reason}");
+        }
+        let prefix: String = body.chars().take(2048).collect();
+        let sanitized = sanitize_upstream_text(&prefix, active_secrets);
+        let snippet: String = sanitized.chars().take(160).collect();
+        let safe_err = sanitize_upstream_text(&e.to_string(), active_secrets);
         format!(
-            "接口 {endpoint} 返回非 JSON 响应 (HTTP {status}): {e}{}",
+            "接口 {endpoint} 返回非 JSON 响应 (HTTP {status}): {safe_err}{}",
             if snippet.is_empty() {
                 String::new()
             } else {
@@ -310,14 +416,76 @@ fn parse_json_body(status: u16, body: &str, endpoint: &str) -> Result<Value, Str
     })
 }
 
-fn check_new_api_envelope(status: u16, json: &Value, endpoint: &str) -> Result<(), String> {
+fn attach_self_access_token_hint(auth: &ZhudongAuth, status: u16, err: String) -> String {
+    if matches!(auth, ZhudongAuth::AccessToken { user_id: None, .. })
+        && (status == 401 || err.contains("New-Api-User") || err.contains("用户"))
+    {
+        format!("{err}（使用 Access Token 登录时通常需要同时填写用户 ID）")
+    } else {
+        err
+    }
+}
+
+fn parse_redeem_response(
+    status: u16,
+    headers: &HeaderMap,
+    body: &str,
+    auth: &ZhudongAuth,
+    key: &str,
+    quota_per_unit: i64,
+) -> Result<(ZhudongTopupResult, Option<String>), String> {
+    let mut active_secrets = auth.active_secrets();
+    active_secrets.push(key);
+    let json = parse_json_body(status, body, "/api/user/topup", &active_secrets)?;
+    let success = json
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or((200..300).contains(&status));
+    let refreshed_cookie = if (200..300).contains(&status) && success {
+        auth.current_cookie()
+            .and_then(|c| merge_set_cookies(c, headers))
+    } else {
+        None
+    };
+    let message = json
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| sanitize_upstream_text(raw, &active_secrets))
+        .unwrap_or_else(|| {
+            if success {
+                "兑换成功".to_string()
+            } else {
+                format!("兑换失败 (HTTP {status})")
+            }
+        });
+    let quota_added = extract_quota_value(json.get("data"), &["quota", "amount"]);
+    Ok((
+        ZhudongTopupResult {
+            success,
+            quota_added,
+            amount_cny: quota_to_cny(quota_added, quota_per_unit),
+            message,
+        },
+        refreshed_cookie,
+    ))
+}
+
+fn check_new_api_envelope(
+    status: u16,
+    json: &Value,
+    endpoint: &str,
+    active_secrets: &[&str],
+) -> Result<(), String> {
     if let Some(false) = json.get("success").and_then(Value::as_bool) {
         let msg = json
             .get("message")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("服务端拒绝请求");
+            .map(|raw| sanitize_upstream_text(raw, active_secrets))
+            .unwrap_or_else(|| "服务端拒绝请求".to_string());
         return Err(format!("{msg} (HTTP {status})"));
     }
     if !(200..300).contains(&status) {
@@ -327,7 +495,8 @@ fn check_new_api_envelope(status: u16, json: &Value, endpoint: &str) -> Result<(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("请求失败");
+            .map(|raw| sanitize_upstream_text(raw, active_secrets))
+            .unwrap_or_else(|| "请求失败".to_string());
         return Err(format!("{endpoint} 请求失败 (HTTP {status}): {msg}"));
     }
     Ok(())
@@ -570,8 +739,8 @@ impl ZhudongClient {
             .map_err(|e| format!("连接诛冬站点失败: {e}"))?;
 
         let (status, _headers, body) = read_response_text(resp).await?;
-        let json = parse_json_body(status, &body, "/api/status")?;
-        check_new_api_envelope(status, &json, "/api/status")?;
+        let json = parse_json_body(status, &body, "/api/status", &[])?;
+        check_new_api_envelope(status, &json, "/api/status", &[])?;
 
         let data = json.get("data").unwrap_or(&json);
         let quota_per_unit = {
@@ -661,17 +830,11 @@ impl ZhudongClient {
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let json = parse_json_body(status, &body, "/api/user/self")?;
-        if let Err(err) = check_new_api_envelope(status, &json, "/api/user/self") {
-            if matches!(auth, ZhudongAuth::AccessToken { user_id: None, .. })
-                && (status == 401 || err.contains("New-Api-User") || err.contains("用户"))
-            {
-                return Err(format!(
-                    "{err}（使用 Access Token 登录时通常需要同时填写用户 ID）"
-                ));
-            }
-            return Err(err);
-        }
+        let active_secrets = auth.active_secrets();
+        let json = parse_json_body(status, &body, "/api/user/self", &active_secrets)
+            .map_err(|err| attach_self_access_token_hint(auth, status, err))?;
+        check_new_api_envelope(status, &json, "/api/user/self", &active_secrets)
+            .map_err(|err| attach_self_access_token_hint(auth, status, err))?;
         let data = json.get("data").unwrap_or(&Value::Null);
         let profile = parse_user_profile(data, quota_per_unit)?;
         Ok((profile, refreshed_cookie))
@@ -701,8 +864,9 @@ impl ZhudongClient {
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let json = parse_json_body(status, &body, "/api/token/")?;
-        check_new_api_envelope(status, &json, "/api/token/")?;
+        let active_secrets = auth.active_secrets();
+        let json = parse_json_body(status, &body, "/api/token/", &active_secrets)?;
+        check_new_api_envelope(status, &json, "/api/token/", &active_secrets)?;
 
         let data = json.get("data").unwrap_or(&Value::Null);
         let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
@@ -797,8 +961,9 @@ impl ZhudongClient {
         let mut refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let json = parse_json_body(status, &body, "POST /api/token/")?;
-        check_new_api_envelope(status, &json, "POST /api/token/")?;
+        let active_secrets = auth.active_secrets();
+        let json = parse_json_body(status, &body, "POST /api/token/", &active_secrets)?;
+        check_new_api_envelope(status, &json, "POST /api/token/", &active_secrets)?;
 
         if let Some(data) = json.get("data").filter(|d| d.is_object()) {
             let token = parse_token_item(data, quota_per_unit);
@@ -848,8 +1013,9 @@ impl ZhudongClient {
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let json = parse_json_body(status, &body, "DELETE /api/token")?;
-        check_new_api_envelope(status, &json, "DELETE /api/token")?;
+        let active_secrets = auth.active_secrets();
+        let json = parse_json_body(status, &body, "DELETE /api/token", &active_secrets)?;
+        check_new_api_envelope(status, &json, "DELETE /api/token", &active_secrets)?;
         Ok((true, refreshed_cookie))
     }
 
@@ -896,8 +1062,9 @@ impl ZhudongClient {
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let json = parse_json_body(status, &body, "/api/log/self")?;
-        check_new_api_envelope(status, &json, "/api/log/self")?;
+        let active_secrets = auth.active_secrets();
+        let json = parse_json_body(status, &body, "/api/log/self", &active_secrets)?;
+        check_new_api_envelope(status, &json, "/api/log/self", &active_secrets)?;
 
         let data = json.get("data").unwrap_or(&Value::Null);
         let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
@@ -988,37 +1155,7 @@ impl ZhudongClient {
             .await
             .map_err(|e| format!("兑换码核销请求失败: {e}"))?;
         let (status, headers, body) = read_response_text(resp).await?;
-        let refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
-        let json = parse_json_body(status, &body, "/api/user/topup")?;
-        let success = json
-            .get("success")
-            .and_then(Value::as_bool)
-            .unwrap_or((200..300).contains(&status));
-        let message = json
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if success {
-                    "兑换成功".to_string()
-                } else {
-                    format!("兑换失败 (HTTP {status})")
-                }
-            });
-        let quota_added = extract_quota_value(json.get("data"), &["quota", "amount"]);
-        Ok((
-            ZhudongTopupResult {
-                success,
-                quota_added,
-                amount_cny: quota_to_cny(quota_added, quota_per_unit),
-                message,
-            },
-            refreshed_cookie,
-        ))
+        parse_redeem_response(status, &headers, &body, auth, key, quota_per_unit)
     }
 
     /// 探测 API Key 有效性、可用模型列表、延迟及额度（`/v1/models` + `/v1/dashboard/billing/*`）
@@ -1030,6 +1167,12 @@ impl ZhudongClient {
         let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| "API Key 包含非法请求头字符".to_string())?;
         let base = base_url.trim_end_matches('/');
+
+        let mut active_secrets = vec![key.as_str()];
+        let trimmed_raw = raw_key.trim();
+        if !trimmed_raw.is_empty() && trimmed_raw != key {
+            active_secrets.push(trimmed_raw);
+        }
 
         // 1. 测速并拉取 /v1/models
         let models_url = format!("{base}/v1/models");
@@ -1051,73 +1194,66 @@ impl ZhudongClient {
 
         match models_resp {
             Ok(resp) => match read_response_text(resp).await {
-                Ok((status, _headers, body)) => match parse_probe_models_response(status, &body) {
-                    Ok(parsed_models) => {
-                        valid = true;
-                        models = parsed_models;
-                        status_msg = format!("密钥有效，可用模型 {} 个", models.len());
-                    }
-                    Err(detail) => {
-                        status_msg = format!("模型探测未通过: {detail}");
-                    }
-                },
-                Err(err) => {
-                    status_msg = format!("读取模型探测响应失败: {err}");
-                }
-            },
-            Err(err) => {
-                status_msg = format!("连接网关失败: {err}");
-            }
-        }
-
-        // 2. 查询 /v1/dashboard/billing/subscription 与 usage（部分场景下 /v1/models 被限但 billing 仍可验证）
-        let sub_url = format!("{base}/v1/dashboard/billing/subscription");
-        let mut hard_limit_usd = 0.0_f64;
-        if let Ok(resp) = client
-            .get(&sub_url)
-            .header(ACCEPT, "application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .header(AUTHORIZATION, bearer.clone())
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
-        {
-            if let Ok((status, _headers, body)) = read_response_text(resp).await {
-                if let Some(limit) = parse_probe_subscription_response(status, &body) {
-                    hard_limit_usd = limit;
-                    if !valid {
-                        valid = true;
-                        status_msg = "密钥已通过额度接口验证".to_string();
-                    }
-                }
-            }
-        }
-
-        let usage_url = format!("{base}/v1/dashboard/billing/usage");
-        let mut used_usd = 0.0_f64;
-        if let Ok(resp) = client
-            .get(&usage_url)
-            .header(ACCEPT, "application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .header(AUTHORIZATION, bearer)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
-        {
-            if let Ok((status, _headers, body)) = read_response_text(resp).await {
-                if (200..300).contains(&status) {
-                    if let Ok(json) = serde_json::from_str::<Value>(&body) {
-                        if json.get("success") != Some(&Value::Bool(false))
-                            && json.get("error").is_none()
-                        {
-                            // OpenAI / new-api billing usage 单位为美分（cents）
-                            let total_cents = f64_field(&json, &["total_usage"]);
-                            used_usd = (total_cents / 100.0 * 10_000.0).round() / 10_000.0;
+                Ok((status, _headers, body)) => {
+                    match parse_probe_models_response(status, &body, &active_secrets) {
+                        Ok(parsed_models) => {
+                            valid = true;
+                            models = parsed_models;
+                            status_msg = format!("密钥有效，可用模型 {} 个", models.len());
+                        }
+                        Err(detail) => {
+                            status_msg = format!("模型探测未通过: {detail}");
                         }
                     }
                 }
+                Err(err) => {
+                    let safe_err = sanitize_upstream_text(&err, &active_secrets);
+                    return Ok(ZhudongKeyBilling {
+                        valid: false,
+                        hard_limit_usd: 0.0,
+                        used_usd: 0.0,
+                        remaining_usd: 0.0,
+                        models: Vec::new(),
+                        latency_ms,
+                        message: format!("读取模型探测响应失败: {safe_err}"),
+                    });
+                }
+            },
+            Err(err) => {
+                // 传输/超时错误立即短路，避免再串联等待两个 12s billing 请求
+                let safe_err = sanitize_upstream_text(&err.to_string(), &active_secrets);
+                return Ok(ZhudongKeyBilling {
+                    valid: false,
+                    hard_limit_usd: 0.0,
+                    used_usd: 0.0,
+                    remaining_usd: 0.0,
+                    models: Vec::new(),
+                    latency_ms,
+                    message: format!("连接网关失败: {safe_err}"),
+                });
             }
         }
+
+        // 2. 查询 /v1/dashboard/billing/subscription 与 usage
+        //    - /v1/models 已通过时并发拉取 subscription 与 usage
+        //    - /v1/models 未通过时先查 subscription（部分场景下 models 被限但 billing 仍可验证），
+        //      若两者均失败则跳过 usage。
+        let sub_url = format!("{base}/v1/dashboard/billing/subscription");
+        let usage_url = format!("{base}/v1/dashboard/billing/usage");
+        let (hard_limit_usd, used_usd) = if valid {
+            let (sub_limit, usage) = tokio::join!(
+                fetch_probe_subscription(&client, &sub_url, &bearer),
+                fetch_probe_usage(&client, &usage_url, &bearer)
+            );
+            (sub_limit.unwrap_or(0.0), usage)
+        } else if let Some(limit) = fetch_probe_subscription(&client, &sub_url, &bearer).await {
+            valid = true;
+            status_msg = "密钥已通过额度接口验证".to_string();
+            let usage = fetch_probe_usage(&client, &usage_url, &bearer).await;
+            (limit, usage)
+        } else {
+            (0.0, 0.0)
+        };
 
         let remaining_usd = ((hard_limit_usd - used_usd).max(0.0) * 10_000.0).round() / 10_000.0;
         let hard_limit_usd = (hard_limit_usd * 10_000.0).round() / 10_000.0;
@@ -1226,8 +1362,59 @@ impl ZhudongClient {
     }
 }
 
+async fn fetch_probe_subscription(
+    client: &reqwest::Client,
+    sub_url: &str,
+    bearer: &HeaderValue,
+) -> Option<f64> {
+    let resp = client
+        .get(sub_url)
+        .header(ACCEPT, "application/json")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(AUTHORIZATION, bearer.clone())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    let (status, _headers, body) = read_response_text(resp).await.ok()?;
+    parse_probe_subscription_response(status, &body)
+}
+
+async fn fetch_probe_usage(client: &reqwest::Client, usage_url: &str, bearer: &HeaderValue) -> f64 {
+    let Ok(resp) = client
+        .get(usage_url)
+        .header(ACCEPT, "application/json")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(AUTHORIZATION, bearer.clone())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    else {
+        return 0.0;
+    };
+    let Ok((status, _headers, body)) = read_response_text(resp).await else {
+        return 0.0;
+    };
+    if !(200..300).contains(&status) {
+        return 0.0;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return 0.0;
+    };
+    if json.get("success") == Some(&Value::Bool(false)) || json.get("error").is_some() {
+        return 0.0;
+    }
+    // OpenAI / new-api billing usage 单位为美分（cents）
+    let total_cents = f64_field(&json, &["total_usage"]);
+    (total_cents / 100.0 * 10_000.0).round() / 10_000.0
+}
+
 /// 校验 `/v1/models` 响应体：必须为 2xx 合法 JSON、`success != false`、无 `error` 且包含 `data` 数组。
-pub(crate) fn parse_probe_models_response(status: u16, body: &str) -> Result<Vec<String>, String> {
+pub(crate) fn parse_probe_models_response(
+    status: u16,
+    body: &str,
+    active_secrets: &[&str],
+) -> Result<Vec<String>, String> {
     if !(200..300).contains(&status) {
         let detail = serde_json::from_str::<Value>(body)
             .ok()
@@ -1237,7 +1424,7 @@ pub(crate) fn parse_probe_models_response(status: u16, body: &str) -> Result<Vec
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                    .map(|raw| sanitize_upstream_text(raw, active_secrets))
             })
             .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(detail);
@@ -1250,8 +1437,9 @@ pub(crate) fn parse_probe_models_response(status: u16, body: &str) -> Result<Vec
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("服务端返回 success=false");
-        return Err(detail.to_string());
+            .map(|raw| sanitize_upstream_text(raw, active_secrets))
+            .unwrap_or_else(|| "服务端返回 success=false".to_string());
+        return Err(detail);
     }
     if let Some(err_val) = json.get("error") {
         let detail = err_val
@@ -1260,8 +1448,9 @@ pub(crate) fn parse_probe_models_response(status: u16, body: &str) -> Result<Vec
             .or_else(|| err_val.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("服务端返回 error 字段");
-        return Err(detail.to_string());
+            .map(|raw| sanitize_upstream_text(raw, active_secrets))
+            .unwrap_or_else(|| "服务端返回 error 字段".to_string());
+        return Err(detail);
     }
     let Some(arr) = json.get("data").and_then(Value::as_array) else {
         return Err("响应缺少 data 模型数组".to_string());
@@ -1704,15 +1893,19 @@ mod tests {
 
     #[test]
     fn probe_api_key_parsers_reject_html_and_error_envelopes() {
-        assert!(parse_probe_models_response(200, "<html><body>Login</body></html>").is_err());
+        assert!(parse_probe_models_response(200, "<html><body>Login</body></html>", &[]).is_err());
         assert!(
-            parse_probe_models_response(200, r#"{"success":false,"message":"bad key"}"#).is_err()
+            parse_probe_models_response(200, r#"{"success":false,"message":"bad key"}"#, &[])
+                .is_err()
         );
-        assert!(parse_probe_models_response(200, r#"{"error":{"message":"invalid"}}"#).is_err());
-        assert!(parse_probe_models_response(200, r#"{"object":"list"}"#).is_err());
+        assert!(
+            parse_probe_models_response(200, r#"{"error":{"message":"invalid"}}"#, &[]).is_err()
+        );
+        assert!(parse_probe_models_response(200, r#"{"object":"list"}"#, &[]).is_err());
         let ok = parse_probe_models_response(
             200,
             r#"{"object":"list","data":[{"id":"gpt-6.2-sol"},{"id":"claude-sonnet-5-5"}]}"#,
+            &[],
         )
         .unwrap();
         assert_eq!(ok, vec!["claude-sonnet-5-5", "gpt-6.2-sol"]);
@@ -1883,5 +2076,163 @@ mod tests {
         assert!(f64_field(&bad_floats, &["inf"]).abs() < 1e-9);
         assert!(f64_field(&bad_floats, &["neg_inf"]).abs() < 1e-9);
         assert!((f64_field(&bad_floats, &["ok"]) - 12.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zhudong_auth_debug_redacts_secrets() {
+        let web = ZhudongAuth::WebSession {
+            cookie: "session=super-secret-cookie-123".into(),
+            user_id: Some(7),
+        };
+        let web_dbg = format!("{web:?}");
+        assert!(!web_dbg.contains("super-secret-cookie-123"));
+        assert!(web_dbg.contains("[REDACTED]"));
+        assert!(web_dbg.contains("7"));
+
+        let at = ZhudongAuth::AccessToken {
+            token: "at-super-secret-token-456".into(),
+            user_id: Some(9),
+        };
+        let at_dbg = format!("{at:?}");
+        assert!(!at_dbg.contains("at-super-secret-token-456"));
+        assert!(at_dbg.contains("[REDACTED]"));
+        assert!(at_dbg.contains("9"));
+    }
+
+    #[test]
+    fn sanitize_upstream_text_redacts_active_secrets_and_credential_patterns() {
+        let raw = "Invalid request: Bearer tok_live_abc123; key=sk-secretKey987654; cookie session=sess_xyz_999; code=REDEEM-42; job=task-scheduler-01";
+        let sanitized = sanitize_upstream_text(raw, &["REDEEM-42"]);
+        assert!(!sanitized.contains("tok_live_abc123"), "{sanitized}");
+        assert!(!sanitized.contains("sk-secretKey987654"), "{sanitized}");
+        assert!(!sanitized.contains("sess_xyz_999"), "{sanitized}");
+        assert!(!sanitized.contains("REDEEM-42"), "{sanitized}");
+        assert!(sanitized.contains("Bearer [REDACTED]"), "{sanitized}");
+        assert!(sanitized.contains("session=[REDACTED]"), "{sanitized}");
+        assert!(sanitized.contains("task-scheduler-01"), "{sanitized}");
+
+        // Envelope & probe parsers redact echoed secrets
+        let env_err = check_new_api_envelope(
+            401,
+            &json!({ "success": false, "message": "Token Bearer my_access_tok_123 invalid" }),
+            "/api/user/self",
+            &["my_access_tok_123"],
+        )
+        .unwrap_err();
+        assert!(!env_err.contains("my_access_tok_123"), "{env_err}");
+        assert!(env_err.contains("[REDACTED]"), "{env_err}");
+
+        let probe_err = parse_probe_models_response(
+            401,
+            r#"{"error":{"message":"Incorrect API key provided: sk-abcdef1234567890"}}"#,
+            &["sk-abcdef1234567890"],
+        )
+        .unwrap_err();
+        assert!(!probe_err.contains("sk-abcdef1234567890"), "{probe_err}");
+        assert!(probe_err.contains("[REDACTED]"), "{probe_err}");
+    }
+
+    #[test]
+    fn parse_json_body_maps_non_2xx_status_and_get_self_attaches_401_hint() {
+        for (status, expected_phrase) in [
+            (302, "重定向"),
+            (401, "登录凭据无效或已过期"),
+            (403, "无权访问"),
+            (429, "频繁"),
+            (502, "暂时不可用"),
+        ] {
+            let err = parse_json_body(
+                status,
+                "<html><body>Error</body></html>",
+                "/api/user/self",
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(expected_phrase),
+                "status {status} got unexpected msg: {err}"
+            );
+            assert!(!err.contains("<html>"), "must not leak raw HTML: {err}");
+        }
+
+        // Non-JSON 401 with AccessToken { user_id: None } still gets the user_id hint
+        let auth = ZhudongAuth::AccessToken {
+            token: "at-secret-123".into(),
+            user_id: None,
+        };
+        let raw_err = parse_json_body(
+            401,
+            "Unauthorized",
+            "/api/user/self",
+            &auth.active_secrets(),
+        )
+        .unwrap_err();
+        let hinted = attach_self_access_token_hint(&auth, 401, raw_err);
+        assert!(hinted.contains("用户 ID"), "missing hint: {hinted}");
+
+        // 2xx non-JSON snippet redacts active secrets & patterns
+        let err_200 = parse_json_body(
+            200,
+            "<html>echo sk-leakySecret99999 and session=raw_sess_abc</html>",
+            "/api/user/self",
+            &["raw_sess_abc"],
+        )
+        .unwrap_err();
+        assert!(!err_200.contains("sk-leakySecret99999"), "{err_200}");
+        assert!(!err_200.contains("raw_sess_abc"), "{err_200}");
+    }
+
+    #[test]
+    fn parse_redeem_response_only_refreshes_cookie_on_2xx_success_and_redacts_key() {
+        let auth = ZhudongAuth::WebSession {
+            cookie: "session=orig_sess_123456".into(),
+            user_id: Some(1),
+        };
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("session=rotated_sess_999999; Path=/; HttpOnly"),
+        );
+
+        // 200 + success=false -> NO cookie refresh, redeem key redacted from message
+        let (fail_res, fail_cookie) = parse_redeem_response(
+            200,
+            &headers,
+            r#"{"success":false,"message":"兑换码 TOPUP-SECRET-999 无效"}"#,
+            &auth,
+            "TOPUP-SECRET-999",
+            500_000,
+        )
+        .unwrap();
+        assert!(!fail_res.success);
+        assert!(fail_cookie.is_none());
+        assert!(!fail_res.message.contains("TOPUP-SECRET-999"));
+        assert!(fail_res.message.contains("[REDACTED]"));
+
+        // Non-2xx even with success=true -> NO cookie refresh
+        let (_bad_status_res, bad_status_cookie) = parse_redeem_response(
+            401,
+            &headers,
+            r#"{"success":true,"message":"weird"}"#,
+            &auth,
+            "TOPUP-SECRET-999",
+            500_000,
+        )
+        .unwrap();
+        assert!(bad_status_cookie.is_none());
+
+        // 200 + success=true -> cookie refreshed
+        let (ok_res, ok_cookie) = parse_redeem_response(
+            200,
+            &headers,
+            r#"{"success":true,"data":500000,"message":"ok"}"#,
+            &auth,
+            "TOPUP-SECRET-999",
+            500_000,
+        )
+        .unwrap();
+        assert!(ok_res.success);
+        assert_eq!(ok_res.quota_added, 500_000);
+        assert_eq!(ok_cookie.as_deref(), Some("session=rotated_sess_999999"));
     }
 }

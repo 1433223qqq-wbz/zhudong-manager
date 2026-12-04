@@ -15,10 +15,10 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// 内置免安装 Node.js 固定 LTS 版本号。
-pub const MANAGED_NODE_VERSION: &str = "22.14.0";
+pub const MANAGED_NODE_VERSION: &str = "24.23.0";
 
-/// 判定系统已有 Node.js 可用的最低主版本号。
-const MIN_SYSTEM_NODE_MAJOR: u64 = 20;
+/// 判定系统已有 Node.js 可用的默认最低主版本号。
+pub const MIN_SYSTEM_NODE_MAJOR: u64 = 20;
 
 /// Node.js 分发包下载镜像（国内高速镜像优先，官方源兜底）。
 const NODE_MIRROR_BASES: [&str; 3] = [
@@ -75,32 +75,32 @@ struct ArchiveSpec {
     sha256: &'static str,
 }
 
-/// 跨平台官方校验表（已交叉核验 nodejs.org 与 npmmirror.com 的 SHASUMS256.txt）。
+/// 跨平台官方校验表（已交叉核验 nodejs.org、npmmirror.com 与 mirrors.cloud.tencent.com 的 SHASUMS256.txt）。
 fn archive_spec_for_target(os: &str, arch: &str) -> Option<ArchiveSpec> {
     match (os, arch) {
         ("windows", "x86_64") => Some(ArchiveSpec {
-            filename: "node-v22.14.0-win-x64.zip",
-            sha256: "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217",
+            filename: "node-v24.23.0-win-x64.zip",
+            sha256: "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
         }),
         ("windows", "aarch64") => Some(ArchiveSpec {
-            filename: "node-v22.14.0-win-arm64.zip",
-            sha256: "2d71f5f9b2fffa33baa108c07d74b0d24e0c3dd8f441d567772ae0e3dd4b1a22",
+            filename: "node-v24.23.0-win-arm64.zip",
+            sha256: "aae1d7736df4a9ba8d29aa4e15690b067f3444d19c1988ffddc9edfa7e9fc348",
         }),
         ("macos", "aarch64") => Some(ArchiveSpec {
-            filename: "node-v22.14.0-darwin-arm64.tar.gz",
-            sha256: "e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42",
+            filename: "node-v24.23.0-darwin-arm64.tar.gz",
+            sha256: "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6",
         }),
         ("macos", "x86_64") => Some(ArchiveSpec {
-            filename: "node-v22.14.0-darwin-x64.tar.gz",
-            sha256: "6698587713ab565a94a360e091df9f6d91c8fadda6d00f0cf6526e9b40bed250",
+            filename: "node-v24.23.0-darwin-x64.tar.gz",
+            sha256: "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666",
         }),
         ("linux", "x86_64") => Some(ArchiveSpec {
-            filename: "node-v22.14.0-linux-x64.tar.gz",
-            sha256: "9d942932535988091034dc94cc5f42b6dc8784d6366df3a36c4c9ccb3996f0c2",
+            filename: "node-v24.23.0-linux-x64.tar.gz",
+            sha256: "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
         }),
         ("linux", "aarch64") => Some(ArchiveSpec {
-            filename: "node-v22.14.0-linux-arm64.tar.gz",
-            sha256: "8cf30ff7250f9463b53c18f89c6c606dfda70378215b2c905d0a9a8b08bd45e0",
+            filename: "node-v24.23.0-linux-arm64.tar.gz",
+            sha256: "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd",
         }),
         _ => None,
     }
@@ -196,6 +196,98 @@ pub fn is_under_managed_npm_prefix(path: &Path) -> bool {
     false
 }
 
+/// 当可执行文件位于内置隔离 npm 全局前缀之下且内置 Node bin 目录存在时，
+/// 将内置 Node bin 目录前置到 `base_path` 首位（避免被系统旧版 Node 截胡）；
+/// 否则原样返回 `base_path`。
+pub fn path_env_for_tool_binary(tool_path: &Path, base_path: &str) -> String {
+    if !is_under_managed_npm_prefix(tool_path) {
+        return base_path.to_string();
+    }
+    let node_bin = managed_node_bin_dir();
+    if !node_bin.is_dir() {
+        return base_path.to_string();
+    }
+    let sep = if cfg!(target_os = "windows") {
+        ';'
+    } else {
+        ':'
+    };
+    let node_bin_str = node_bin.to_string_lossy();
+    if base_path.is_empty() {
+        node_bin_str.into_owned()
+    } else {
+        format!("{node_bin_str}{sep}{base_path}")
+    }
+}
+
+/// [`path_env_for_tool_binary`] 的 `OsStr` 版本，保留 Unix PATH 中可能存在的非 UTF-8 字节。
+pub fn path_os_for_tool_binary(
+    tool_path: &Path,
+    base_path: &std::ffi::OsStr,
+) -> std::ffi::OsString {
+    if !is_under_managed_npm_prefix(tool_path) {
+        return base_path.to_os_string();
+    }
+    let node_bin = managed_node_bin_dir();
+    if !node_bin.is_dir() {
+        return base_path.to_os_string();
+    }
+    let mut out = node_bin.into_os_string();
+    if !base_path.is_empty() {
+        out.push(if cfg!(target_os = "windows") {
+            ";"
+        } else {
+            ":"
+        });
+        out.push(base_path);
+    }
+    out
+}
+
+fn managed_builtin_npmrc_path() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        managed_node_root()
+            .join("node_modules")
+            .join("npm")
+            .join("npmrc")
+    } else {
+        managed_node_root()
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("npmrc")
+    }
+}
+
+fn format_npmrc_prefix_line(prefix: &Path) -> String {
+    let raw = prefix.to_string_lossy();
+    if raw.contains([';', '#', '"']) || raw != raw.trim() {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("prefix=\"{escaped}\"\n")
+    } else {
+        format!("prefix={raw}\n")
+    }
+}
+
+fn write_managed_builtin_npmrc() -> Result<(), String> {
+    let npmrc_path = managed_builtin_npmrc_path();
+    let Some(npm_dir) = npmrc_path.parent() else {
+        return Ok(());
+    };
+    if !npm_dir.is_dir() {
+        return Ok(());
+    }
+    let content = format_npmrc_prefix_line(&managed_npm_prefix());
+    if std::fs::read_to_string(&npmrc_path)
+        .ok()
+        .is_some_and(|existing| existing == content)
+    {
+        return Ok(());
+    }
+    std::fs::write(&npmrc_path, content)
+        .map_err(|e| format!("写入内置 npm 配置文件 {} 失败: {e}", npmrc_path.display()))
+}
+
 /// 工具安装/升级子进程所需的运行时环境覆盖项。
 #[derive(Debug, Clone, Default)]
 pub struct LifecycleRuntimeEnv {
@@ -207,14 +299,77 @@ pub struct LifecycleRuntimeEnv {
     pub npm_registry: Option<String>,
 }
 
-/// 为工具安装 / 升级准备 Node.js/npm 运行时环境与高速 npm registry。
-///
-/// - 当 `needs_npm` 为 `false` 时立即返回空环境。
-/// - 系统已存在 Node `>= 20` 且 `npm` 可用（且未强制使用内置运行时）时，仅探测高速 npm 源，不下载 Node。
-/// - 否则在进程级互斥锁保护下自动复用或下载/校验/解压内置 Node.js v22 LTS，并持久化到用户 PATH。
+/// 为工具安装 / 升级准备 Node.js/npm 运行时环境与高速 npm registry（按默认最低主版本要求）。
 pub async fn prepare_tool_runtime_env<F>(
     needs_npm: bool,
     force_managed_node: bool,
+    progress: F,
+) -> Result<LifecycleRuntimeEnv, String>
+where
+    F: Fn(&str) + Send + Sync,
+{
+    prepare_tool_runtime_env_for_min_version(
+        needs_npm,
+        force_managed_node,
+        MIN_SYSTEM_NODE_MAJOR,
+        0,
+        progress,
+    )
+    .await
+}
+
+/// 确保内置 Node.js 至少满足 `(min_major, min_minor)`（不足或缺失时自动下载/升级）。
+pub async fn ensure_managed_node_min_version<F>(
+    min_major: u64,
+    min_minor: u64,
+    progress: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) + Send + Sync,
+{
+    let (req_major, req_minor) = (min_major, min_minor).max((MIN_SYSTEM_NODE_MAJOR, 0));
+    let _guard = BOOTSTRAP_LOCK.lock().await;
+    let already_ready =
+        tokio::task::spawn_blocking(move || is_managed_runtime_ready_for(req_major, req_minor))
+            .await
+            .unwrap_or(false);
+
+    if already_ready {
+        progress(&format!(
+            "检测到内置 Node.js v{MANAGED_NODE_VERSION} LTS 运行环境已就绪..."
+        ));
+    } else {
+        install_managed_node(req_major, req_minor, &progress).await?;
+    }
+
+    ensure_managed_npm_dirs_and_npmrc().await
+}
+
+async fn ensure_managed_npm_dirs_and_npmrc() -> Result<(), String> {
+    let prefix = managed_npm_prefix();
+    let bin_dir = managed_npm_global_bin_dir();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&prefix).map_err(|e| format!("创建内置 npm 全局目录失败: {e}"))?;
+        std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建内置 npm bin 目录失败: {e}"))?;
+        if let Err(err) = write_managed_builtin_npmrc() {
+            log::warn!("[node_runtime] 写入内置 npmrc 失败（已忽略）: {err}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("初始化内置 npm 目录任务失败: {e}"))?
+}
+
+/// 为工具安装 / 升级准备满足 `(min_major, min_minor)` 要求的 Node.js/npm 运行时环境与高速 npm registry。
+///
+/// - 当 `needs_npm` 为 `false` 时立即返回空环境。
+/// - 系统已存在 Node `>= (min_major, min_minor)` 且 `npm` 可用（且未强制使用内置运行时）时，仅探测高速 npm 源，不下载 Node。
+/// - 否则在进程级互斥锁保护下自动复用或下载/校验/解压内置 Node.js v24 LTS，并持久化到用户 PATH。
+pub async fn prepare_tool_runtime_env_for_min_version<F>(
+    needs_npm: bool,
+    force_managed_node: bool,
+    min_major: u64,
+    min_minor: u64,
     progress: F,
 ) -> Result<LifecycleRuntimeEnv, String>
 where
@@ -224,11 +379,14 @@ where
         return Ok(LifecycleRuntimeEnv::default());
     }
 
+    let (req_major, req_minor) = (min_major, min_minor).max((MIN_SYSTEM_NODE_MAJOR, 0));
+
     if !force_managed_node {
-        let (system_node_ok, system_npm_ok) =
-            tokio::task::spawn_blocking(detect_system_node_and_npm)
-                .await
-                .unwrap_or((false, false));
+        let (system_node_ok, system_npm_ok) = tokio::task::spawn_blocking(move || {
+            detect_system_node_and_npm_for_min_version(req_major, req_minor)
+        })
+        .await
+        .unwrap_or((false, false));
         if system_node_ok && system_npm_ok {
             let npm_registry = resolve_fast_npm_registry().await;
             return Ok(LifecycleRuntimeEnv {
@@ -241,27 +399,20 @@ where
 
     {
         let _guard = BOOTSTRAP_LOCK.lock().await;
-        let already_ready = tokio::task::spawn_blocking(is_managed_runtime_ready)
-            .await
-            .unwrap_or(false);
+        let already_ready =
+            tokio::task::spawn_blocking(move || is_managed_runtime_ready_for(req_major, req_minor))
+                .await
+                .unwrap_or(false);
 
         if already_ready {
-            progress("检测到环境缺少可用 npm，自动启用已就绪的内置 Node.js v22 LTS 运行环境...");
+            progress(&format!(
+                "检测到当前环境缺少满足要求的 Node.js/npm，自动启用已就绪的内置 Node.js v{MANAGED_NODE_VERSION} LTS 运行环境..."
+            ));
         } else {
-            install_managed_node(&progress).await?;
+            install_managed_node(req_major, req_minor, &progress).await?;
         }
 
-        let prefix = managed_npm_prefix();
-        let bin_dir = managed_npm_global_bin_dir();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            std::fs::create_dir_all(&prefix)
-                .map_err(|e| format!("创建内置 npm 全局目录失败: {e}"))?;
-            std::fs::create_dir_all(&bin_dir)
-                .map_err(|e| format!("创建内置 npm bin 目录失败: {e}"))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| format!("初始化内置 npm 目录任务失败: {e}"))??;
+        ensure_managed_npm_dirs_and_npmrc().await?;
     }
 
     let npm_registry = resolve_fast_npm_registry().await;
@@ -272,21 +423,21 @@ where
     })
 }
 
-async fn install_managed_node<F>(progress: &F) -> Result<(), String>
+async fn install_managed_node<F>(min_major: u64, min_minor: u64, progress: &F) -> Result<(), String>
 where
     F: Fn(&str) + Send + Sync,
 {
     let spec =
         archive_spec_for_target(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
             format!(
-                "当前平台 ({}/{}) 暂不支持自动准备内置 Node.js，请先手动安装 Node.js v20+",
+                "当前平台 ({}/{}) 暂不支持自动准备内置 Node.js，请先手动安装 Node.js v{min_major}.{min_minor}+",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             )
         })?;
 
     progress(&format!(
-        "未检测到可用 Node.js/npm，正在自动准备内置免安装运行环境 (Node.js v{MANAGED_NODE_VERSION} LTS)..."
+        "未检测到满足要求的 Node.js/npm，正在自动准备内置免安装运行环境 (Node.js v{MANAGED_NODE_VERSION} LTS)..."
     ));
 
     let runtimes_dir = managed_runtimes_dir();
@@ -308,9 +459,10 @@ where
     .map_err(|e| format!("解压内置 Node.js 任务失败: {e}"))?;
     extract_result?;
 
-    let verified = tokio::task::spawn_blocking(is_managed_runtime_ready)
-        .await
-        .unwrap_or(false);
+    let verified =
+        tokio::task::spawn_blocking(move || is_managed_runtime_ready_for(min_major, min_minor))
+            .await
+            .unwrap_or(false);
     if !verified {
         return Err(
             "内置 Node.js 解压完成但无法正常执行，请检查磁盘空间或安全软件拦截".to_string(),
@@ -329,7 +481,9 @@ where
         }
     }
 
-    progress("内置 Node.js v22 LTS 就绪，正在继续安装工具...");
+    progress(&format!(
+        "内置 Node.js v{MANAGED_NODE_VERSION} LTS 就绪，正在继续安装工具..."
+    ));
     Ok(())
 }
 
@@ -466,13 +620,17 @@ where
             let interval_due =
                 last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL && last_pct != Some(pct);
             if pct_jumped || interval_due {
-                progress(&format!("正在下载内置 Node.js v22 LTS ({pct}%)..."));
+                progress(&format!(
+                    "正在下载内置 Node.js v{MANAGED_NODE_VERSION} LTS ({pct}%)..."
+                ));
                 last_pct = Some(pct);
                 last_emit = Instant::now();
             }
         } else if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             let mb = downloaded as f64 / (1024.0 * 1024.0);
-            progress(&format!("正在下载内置 Node.js v22 LTS ({mb:.1} MB)..."));
+            progress(&format!(
+                "正在下载内置 Node.js v{MANAGED_NODE_VERSION} LTS ({mb:.1} MB)..."
+            ));
             last_emit = Instant::now();
         }
     }
@@ -554,6 +712,7 @@ fn extract_and_install_managed_node(archive_path: &Path) -> Result<(), String> {
             .map_err(|e| format!("创建内置 npm 前缀目录失败: {e}"))?;
         std::fs::create_dir_all(managed_npm_global_bin_dir())
             .map_err(|e| format!("创建内置 npm bin 目录失败: {e}"))?;
+        write_managed_builtin_npmrc()?;
 
         Ok(())
     })();
@@ -635,33 +794,44 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn is_managed_runtime_ready() -> bool {
+fn is_managed_runtime_ready_for(min_major: u64, min_minor: u64) -> bool {
     let node_exe = managed_node_exe();
     let npm_exe = managed_npm_exe();
     if !node_exe.is_file() || !npm_exe.is_file() {
         return false;
     }
-    probe_node_major_at(&node_exe).is_some_and(|major| major >= MIN_SYSTEM_NODE_MAJOR)
+    let required = (min_major, min_minor).max((MIN_SYSTEM_NODE_MAJOR, 0));
+    probe_node_version_at(&node_exe).is_some_and(|version| version >= required)
 }
 
-/// 从 `node -v` 输出（如 `v22.14.0\n`）解析主版本号。
-pub(crate) fn parse_node_major(version_output: &str) -> Option<u64> {
+/// 从 `node -v` 输出（如 `v24.23.0\n`）解析 `(major, minor)`。
+pub(crate) fn parse_node_major_minor(version_output: &str) -> Option<(u64, u64)> {
     let trimmed = version_output.trim();
     let rest = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let (major_str, after_dot) = rest.split_once('.')?;
-    if major_str.is_empty()
-        || !major_str.chars().all(|c| c.is_ascii_digit())
-        || !after_dot.starts_with(|c: char| c.is_ascii_digit())
-    {
+    let (major_str, after_major) = rest.split_once('.')?;
+    if major_str.is_empty() || !major_str.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    major_str.parse::<u64>().ok()
+    let minor_str = after_major
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())?;
+    Some((
+        major_str.parse::<u64>().ok()?,
+        minor_str.parse::<u64>().ok()?,
+    ))
 }
 
-fn probe_node_major_at(node_exe: &Path) -> Option<u64> {
+/// 从 `node -v` 输出（如 `v24.23.0\n`）解析主版本号。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_node_major(version_output: &str) -> Option<u64> {
+    parse_node_major_minor(version_output).map(|(major, _)| major)
+}
+
+fn probe_node_version_at(node_exe: &Path) -> Option<(u64, u64)> {
     let mut cmd = Command::new(node_exe);
     cmd.arg("-v");
     #[cfg(target_os = "windows")]
@@ -674,17 +844,18 @@ fn probe_node_major_at(node_exe: &Path) -> Option<u64> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_node_major(&stdout)
+    parse_node_major_minor(&stdout)
 }
 
-fn detect_system_node_and_npm() -> (bool, bool) {
+fn detect_system_node_and_npm_for_min_version(min_major: u64, min_minor: u64) -> (bool, bool) {
+    let required = (min_major, min_minor).max((MIN_SYSTEM_NODE_MAJOR, 0));
     #[cfg(target_os = "windows")]
     {
-        detect_system_node_and_npm_windows()
+        detect_system_node_and_npm_windows(required)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        detect_system_node_and_npm_unix()
+        detect_system_node_and_npm_unix(required)
     }
 }
 
@@ -714,7 +885,7 @@ fn is_managed_runtime_dir(dir: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn detect_system_node_and_npm_windows() -> (bool, bool) {
+fn detect_system_node_and_npm_windows(min_version: (u64, u64)) -> (bool, bool) {
     use std::os::windows::process::CommandExt;
 
     let dirs = collect_external_system_path_dirs_windows();
@@ -731,8 +902,7 @@ fn detect_system_node_and_npm_windows() -> (bool, bool) {
     let Some(node_exe) = node_exe else {
         return (false, false);
     };
-    let node_ok =
-        probe_node_major_at(&node_exe).is_some_and(|major| major >= MIN_SYSTEM_NODE_MAJOR);
+    let node_ok = probe_node_version_at(&node_exe).is_some_and(|ver| ver >= min_version);
     if !node_ok {
         return (false, false);
     }
@@ -961,7 +1131,7 @@ fn expand_windows_env_vars(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_system_node_and_npm_unix() -> (bool, bool) {
+fn detect_system_node_and_npm_unix(min_version: (u64, u64)) -> (bool, bool) {
     use std::os::unix::fs::PermissionsExt;
 
     let is_exec = |path: &Path| -> bool {
@@ -980,8 +1150,7 @@ fn detect_system_node_and_npm_unix() -> (bool, bool) {
     let Some(node_exe) = node_exe else {
         return (false, false);
     };
-    let node_ok =
-        probe_node_major_at(&node_exe).is_some_and(|major| major >= MIN_SYSTEM_NODE_MAJOR);
+    let node_ok = probe_node_version_at(&node_exe).is_some_and(|ver| ver >= min_version);
     if !node_ok {
         return (false, false);
     }
@@ -1038,6 +1207,15 @@ fn collect_external_system_path_dirs_unix() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn login_shell_path_query_script(shell_name: &str, marker: &str) -> String {
+    if shell_name == "fish" {
+        format!("printf '\\n{marker}\\n%s\\n' (string join : -- $PATH)")
+    } else {
+        format!("printf '\\n{marker}\\n%s\\n' \"$PATH\"")
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn query_login_shell_path_unix() -> Option<String> {
     const MARKER: &str = "__ZHUDONG_LOGIN_PATH__";
@@ -1050,14 +1228,15 @@ fn query_login_shell_path_unix() -> Option<String> {
             )
         })
         .unwrap_or_else(|| "sh".to_string());
-    let flag = match shell.rsplit('/').next().unwrap_or(&shell) {
+    let shell_name = shell.rsplit('/').next().unwrap_or(&shell);
+    let flag = match shell_name {
         "dash" | "sh" => "-c",
         "fish" => "-lc",
         _ => "-lic",
     };
     let mut cmd = Command::new(&shell);
     cmd.arg(flag)
-        .arg(format!("printf '\\n{MARKER}\\n%s\\n' \"$PATH\""));
+        .arg(login_shell_path_query_script(shell_name, MARKER));
     let output = run_command_with_timeout(cmd, PROBE_TIMEOUT)?;
     if !output.status.success() {
         return None;
@@ -1598,7 +1777,7 @@ mod tests {
 
     #[test]
     fn parse_node_major_handles_standard_and_prerelease() {
-        assert_eq!(parse_node_major("v22.14.0\n"), Some(22));
+        assert_eq!(parse_node_major("v24.23.0\n"), Some(24));
         assert_eq!(parse_node_major("v18.20.4"), Some(18));
         assert_eq!(parse_node_major("v24.0.0-nightly20250101\r\n"), Some(24));
         assert_eq!(parse_node_major("20.11.1"), Some(20));
@@ -1606,17 +1785,22 @@ mod tests {
         assert_eq!(parse_node_major("v"), None);
         assert_eq!(parse_node_major("not-a-version"), None);
         assert_eq!(parse_node_major("v22."), None);
+
+        assert_eq!(parse_node_major_minor("v24.23.0\n"), Some((24, 23)));
+        assert_eq!(parse_node_major_minor("v24.16.0-rc.1\r\n"), Some((24, 16)));
+        assert_eq!(parse_node_major_minor("22.19"), Some((22, 19)));
+        assert_eq!(parse_node_major_minor("v22.a"), None);
     }
 
     #[test]
     fn archive_spec_for_supported_targets_has_valid_sha256() {
         let targets = [
-            ("windows", "x86_64", "node-v22.14.0-win-x64.zip"),
-            ("windows", "aarch64", "node-v22.14.0-win-arm64.zip"),
-            ("macos", "aarch64", "node-v22.14.0-darwin-arm64.tar.gz"),
-            ("macos", "x86_64", "node-v22.14.0-darwin-x64.tar.gz"),
-            ("linux", "x86_64", "node-v22.14.0-linux-x64.tar.gz"),
-            ("linux", "aarch64", "node-v22.14.0-linux-arm64.tar.gz"),
+            ("windows", "x86_64", "node-v24.23.0-win-x64.zip"),
+            ("windows", "aarch64", "node-v24.23.0-win-arm64.zip"),
+            ("macos", "aarch64", "node-v24.23.0-darwin-arm64.tar.gz"),
+            ("macos", "x86_64", "node-v24.23.0-darwin-x64.tar.gz"),
+            ("linux", "x86_64", "node-v24.23.0-linux-x64.tar.gz"),
+            ("linux", "aarch64", "node-v24.23.0-linux-arm64.tar.gz"),
         ];
         for (os, arch, expected_filename) in targets {
             let spec = archive_spec_for_target(os, arch)
@@ -1632,6 +1816,83 @@ mod tests {
             );
         }
         assert!(archive_spec_for_target("freebsd", "x86_64").is_none());
+    }
+
+    #[test]
+    fn login_shell_path_query_script_handles_fish_and_posix() {
+        assert_eq!(
+            login_shell_path_query_script("fish", "__M__"),
+            "printf '\\n__M__\\n%s\\n' (string join : -- $PATH)"
+        );
+        assert_eq!(
+            login_shell_path_query_script("zsh", "__M__"),
+            "printf '\\n__M__\\n%s\\n' \"$PATH\""
+        );
+        assert_eq!(
+            login_shell_path_query_script("bash", "__M__"),
+            "printf '\\n__M__\\n%s\\n' \"$PATH\""
+        );
+    }
+
+    #[test]
+    fn format_npmrc_prefix_line_quotes_only_when_needed() {
+        assert_eq!(
+            format_npmrc_prefix_line(Path::new(r"C:\Users\Alice\.cc-switch\npm-global")),
+            "prefix=C:\\Users\\Alice\\.cc-switch\\npm-global\n"
+        );
+        assert_eq!(
+            format_npmrc_prefix_line(Path::new(r"C:\Users\My Name\.cc-switch\npm-global")),
+            "prefix=C:\\Users\\My Name\\.cc-switch\\npm-global\n"
+        );
+        assert_eq!(
+            format_npmrc_prefix_line(Path::new(r"C:\Users\a;b#c\.cc-switch\npm-global")),
+            "prefix=\"C:\\\\Users\\\\a;b#c\\\\.cc-switch\\\\npm-global\"\n"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn path_env_for_tool_binary_prepends_managed_node_only_for_managed_prefix() {
+        let _home = crate::test_support::TempUserHome::new();
+        let node_bin = managed_node_bin_dir();
+        let npm_bin = managed_npm_global_bin_dir();
+        std::fs::create_dir_all(&node_bin).unwrap();
+        std::fs::create_dir_all(&npm_bin).unwrap();
+
+        let managed_tool = npm_bin.join(if cfg!(target_os = "windows") {
+            "codex.cmd"
+        } else {
+            "codex"
+        });
+        let external_tool = PathBuf::from(if cfg!(target_os = "windows") {
+            r"C:\Tools\codex.cmd"
+        } else {
+            "/usr/local/bin/codex"
+        });
+        let base = if cfg!(target_os = "windows") {
+            r"C:\Program Files\nodejs;C:\Windows\System32"
+        } else {
+            "/usr/local/bin:/usr/bin:/bin"
+        };
+        let sep = if cfg!(target_os = "windows") {
+            ';'
+        } else {
+            ':'
+        };
+
+        assert_eq!(
+            path_env_for_tool_binary(&managed_tool, base),
+            format!("{}{sep}{base}", node_bin.display())
+        );
+        assert_eq!(path_env_for_tool_binary(&external_tool, base), base);
+        assert_eq!(
+            path_os_for_tool_binary(&managed_tool, std::ffi::OsStr::new(base)),
+            std::ffi::OsString::from(format!("{}{sep}{base}", node_bin.display()))
+        );
+        assert_eq!(
+            path_os_for_tool_binary(&external_tool, std::ffi::OsStr::new(base)),
+            std::ffi::OsString::from(base)
+        );
     }
 
     #[test]
@@ -1822,7 +2083,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(file);
         writer
             .add_symlink(
-                "node-v22.14.0-win-x64/link",
+                "node-v24.23.0-win-x64/link",
                 "../../outside.txt",
                 zip::write::SimpleFileOptions::default(),
             )

@@ -91,6 +91,10 @@ export function ZhudongLoginGate({
   const openLoginMutation = useZhudongOpenLoginWindow();
   const accessTokenMutation = useZhudongLoginWithAccessToken();
   const apiKeyMutation = useZhudongLoginWithApiKey();
+  const isAuthSubmitting =
+    openLoginMutation.isPending ||
+    accessTokenMutation.isPending ||
+    apiKeyMutation.isPending;
 
   const onAuthenticatedRef = useRef(onAuthenticated);
   onAuthenticatedRef.current = onAuthenticated;
@@ -111,7 +115,7 @@ export function ZhudongLoginGate({
     }
   }, [open]);
 
-  // Auto-close LoginGate when web safe login finishes and emits zhudong-auth-changed
+  // Auto-close LoginGate when web safe login finishes and emits zhudong-web-login-completed
   useEffect(() => {
     if (!open) return;
     let active = true;
@@ -120,7 +124,7 @@ export function ZhudongLoginGate({
 
     const setup = async () => {
       try {
-        const off = await zhudongApi.onAuthChanged((payload) => {
+        const off = await zhudongApi.onWebLoginCompleted((payload) => {
           if (
             !active ||
             handled ||
@@ -134,15 +138,18 @@ export function ZhudongLoginGate({
             | null
             | undefined;
           if (
-            snapshot?.authenticated === true &&
-            snapshot.authMode === "web_session"
+            snapshot &&
+            typeof snapshot === "object" &&
+            "authenticated" in snapshot &&
+            snapshot.authenticated !== true
           ) {
-            handled = true;
-            webLoginPendingRef.current = false;
-            onAuthenticatedRef.current?.();
-            toast.success("已完成网页安全登录");
-            onOpenChangeRef.current(false);
+            return;
           }
+          handled = true;
+          webLoginPendingRef.current = false;
+          onAuthenticatedRef.current?.();
+          toast.success("已完成网页安全登录");
+          onOpenChangeRef.current(false);
         });
         if (!active) {
           off();
@@ -150,7 +157,10 @@ export function ZhudongLoginGate({
           unlisten = off;
         }
       } catch (error) {
-        console.debug("[ZhudongLoginGate] Failed to listen auth change", error);
+        console.debug(
+          "[ZhudongLoginGate] Failed to listen web login completion",
+          error,
+        );
       }
     };
 
@@ -162,6 +172,7 @@ export function ZhudongLoginGate({
   }, [open]);
 
   const handleOpenWebLogin = async (path: "/sign-in" | "/sign-up") => {
+    if (isAuthSubmitting) return;
     webLoginPendingRef.current = true;
     try {
       const result = await openLoginMutation.mutateAsync(path);
@@ -185,6 +196,7 @@ export function ZhudongLoginGate({
 
   const handleAccessTokenLogin = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (localSubmitRef.current || isAuthSubmitting) return;
     const token = accessToken.trim();
     if (!token) {
       toast.error("请先输入系统访问令牌（Access Token）");
@@ -229,6 +241,7 @@ export function ZhudongLoginGate({
 
   const handleApiKeyLogin = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (localSubmitRef.current || isAuthSubmitting) return;
     const cleaned = apiKey.trim();
     if (!cleaned) {
       toast.error("请先粘贴 sk- 开头的 API Key");
@@ -260,7 +273,7 @@ export function ZhudongLoginGate({
   const siteLatency = siteStatusQuery.data?.latencyMs;
 
   const handleClose = () => {
-    if (!allowSkip) return;
+    if (!allowSkip || isAuthSubmitting) return;
     onSkip?.();
     onOpenChange(false);
   };
@@ -280,12 +293,12 @@ export function ZhudongLoginGate({
         zIndex="nested"
         className="max-h-[90vh] max-w-[820px] overflow-y-auto border border-border p-0"
         onInteractOutside={(e) => {
-          if (!allowSkip) {
+          if (!allowSkip || isAuthSubmitting) {
             e.preventDefault();
           }
         }}
         onEscapeKeyDown={(e) => {
-          if (!allowSkip) {
+          if (!allowSkip || isAuthSubmitting) {
             e.preventDefault();
           }
         }}
@@ -370,6 +383,7 @@ export function ZhudongLoginGate({
                     variant="neutral"
                     size="compact"
                     aria-label="关闭登录窗口"
+                    disabled={isAuthSubmitting}
                     onClick={handleClose}
                     className="gap-1 px-2.5 text-fg-1"
                   >
@@ -393,9 +407,13 @@ export function ZhudongLoginGate({
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => setTab(item.id)}
+                      disabled={isAuthSubmitting}
+                      onClick={() => {
+                        if (isAuthSubmitting) return;
+                        setTab(item.id);
+                      }}
                       className={cn(
-                        "flex items-center justify-center gap-1 rounded-[7px] px-2 py-2 text-[12.5px] font-medium transition-all",
+                        "flex items-center justify-center gap-1 rounded-[7px] px-2 py-2 text-[12.5px] font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50",
                         active
                           ? "bg-surface text-fg-1 shadow-v7-sm font-semibold"
                           : "text-fg-2 hover:text-fg-1",
@@ -453,7 +471,7 @@ export function ZhudongLoginGate({
                       variant="solid"
                       size="lg"
                       className="w-full"
-                      disabled={openLoginMutation.isPending}
+                      disabled={isAuthSubmitting}
                       onClick={() => void handleOpenWebLogin("/sign-in")}
                     >
                       {openLoginMutation.isPending ? (
@@ -470,7 +488,7 @@ export function ZhudongLoginGate({
                       variant="neutral"
                       size="regular"
                       className="w-full"
-                      disabled={openLoginMutation.isPending}
+                      disabled={isAuthSubmitting}
                       onClick={() => void handleOpenWebLogin("/sign-up")}
                     >
                       <UserPlus className="h-4 w-4" />
@@ -529,7 +547,7 @@ export function ZhudongLoginGate({
                     variant="solid"
                     size="lg"
                     className="w-full"
-                    disabled={accessTokenMutation.isPending}
+                    disabled={isAuthSubmitting}
                   >
                     {accessTokenMutation.isPending ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -612,7 +630,7 @@ export function ZhudongLoginGate({
                     variant="solid"
                     size="lg"
                     className="w-full"
-                    disabled={apiKeyMutation.isPending}
+                    disabled={isAuthSubmitting}
                   >
                     {apiKeyMutation.isPending ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -637,6 +655,7 @@ export function ZhudongLoginGate({
                   type="button"
                   variant="neutral"
                   size="regular"
+                  disabled={isAuthSubmitting}
                   onClick={handleClose}
                   className="shrink-0 gap-1.5 font-medium"
                 >

@@ -9,6 +9,7 @@ use regex::Regex;
 use serde::Serialize;
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,12 @@ pub(super) const TOOL_LIFECYCLE_PROGRESS_EVENT: &str = "tool-lifecycle-progress"
 const MAX_LINE_CHARS: usize = 200;
 /// 两次推送输出之间的最短间隔：带 `\r` 的进度条一秒能刷几十行。
 const OUTPUT_THROTTLE: Duration = Duration::from_millis(150);
+/// 单次安装 / 升级 / 卸载命令的最长执行时间（10 分钟），防止交互提示或卡死脚本永久锁死 `TOOL_LIFECYCLE`。
+const LIFECYCLE_EXECUTION_TIMEOUT: Duration = Duration::from_secs(600);
+/// 子进程退出后等待 stdout/stderr 管道读尽的宽限期，防止后台守护进程继承管道句柄导致死锁。
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(3);
+/// 轮询子进程与管道读取线程状态的间隔。
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,16 +116,36 @@ impl ToolLifecycleProgress {
 
 /// 和 `Command::output()` 一样执行到结束并收齐 stdout / stderr，
 /// 同时把清洗后的每一行（按 `\n` 或 `\r` 断行）节流后交给 `progress`。
+/// 内置 10 分钟总执行超时（超时后整树终止）与 3 秒退出后管道排空宽限，
+/// 防止卡死脚本或后台子进程继承管道句柄永久死锁 `TOOL_LIFECYCLE`。
 pub(super) fn run_with_progress(
+    command: Command,
+    progress: &ToolLifecycleProgress,
+) -> std::io::Result<Output> {
+    run_with_progress_with_limits(
+        command,
+        progress,
+        LIFECYCLE_EXECUTION_TIMEOUT,
+        PIPE_DRAIN_GRACE,
+    )
+}
+
+fn run_with_progress_with_limits(
     mut command: Command,
     progress: &ToolLifecycleProgress,
+    execution_timeout: Duration,
+    pipe_drain_grace: Duration,
 ) -> std::io::Result<Output> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(not(target_os = "windows"))]
+    super::tool_process::isolate_child_process_group(&mut command);
+
     let mut child = command.spawn()?;
     let throttle = Arc::new(LineThrottle::new(OUTPUT_THROTTLE));
+    let stopped = Arc::new(AtomicBool::new(false));
     let readers = [
         child
             .stdout
@@ -133,14 +160,79 @@ pub(super) fn run_with_progress(
         pipe.map(|pipe| {
             let progress = progress.clone();
             let throttle = throttle.clone();
-            std::thread::spawn(move || read_lines(pipe, &progress, &throttle))
+            let stopped = stopped.clone();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let captured_for_thread = captured.clone();
+            let handle = std::thread::spawn(move || {
+                read_lines(pipe, &progress, &throttle, &captured_for_thread, &stopped)
+            });
+            (handle, captured)
         })
     });
-    let status = child.wait()?;
-    let [stdout, stderr] = readers.map(|reader| {
-        reader
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default()
+
+    let deadline = Instant::now() + execution_timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let Some(remaining) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|r| !r.is_zero())
+                else {
+                    stopped.store(true, Ordering::Relaxed);
+                    if super::tool_process::terminate_child_tree(&mut child) {
+                        let _ = child.wait();
+                    }
+                    drop(readers);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "命令执行超时（超过 {} 秒），已终止进程树",
+                            execution_timeout.as_secs()
+                        ),
+                    ));
+                };
+                std::thread::sleep(remaining.min(WAIT_POLL_INTERVAL));
+            }
+            Err(err) => {
+                stopped.store(true, Ordering::Relaxed);
+                if super::tool_process::terminate_child_tree(&mut child) {
+                    let _ = child.wait();
+                }
+                drop(readers);
+                return Err(err);
+            }
+        }
+    };
+
+    let drain_deadline = Instant::now() + pipe_drain_grace;
+    while readers
+        .iter()
+        .flatten()
+        .any(|(handle, _)| !handle.is_finished())
+    {
+        let Some(remaining) = drain_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|r| !r.is_zero())
+        else {
+            log::warn!(
+                "[tool-lifecycle] 子进程已退出，但 stdout/stderr 管道在 {}s 内未关闭（可能有后台子进程继承了句柄），放弃继续等待",
+                pipe_drain_grace.as_secs()
+            );
+            break;
+        };
+        std::thread::sleep(remaining.min(WAIT_POLL_INTERVAL));
+    }
+    stopped.store(true, Ordering::Relaxed);
+
+    let [stdout, stderr] = readers.map(|reader| match reader {
+        Some((handle, captured)) => {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            captured.lock_recover().clone()
+        }
+        None => Vec::new(),
     });
     // 最后一行可能因节流还没推出去；命令结束前补发，界面停在真正的最后一句。
     throttle.flush(progress);
@@ -151,13 +243,14 @@ pub(super) fn run_with_progress(
     })
 }
 
-/// 读完整个管道并返回全部字节（失败时拼错误详情要用），边读边按行上报。
+/// 读完整个管道并持续写入 `captured`（失败时拼错误详情要用），边读边按行上报。
 fn read_lines(
     mut pipe: Box<dyn Read + Send>,
     progress: &ToolLifecycleProgress,
     throttle: &LineThrottle,
-) -> Vec<u8> {
-    let mut all = Vec::new();
+    captured: &Mutex<Vec<u8>>,
+    stopped: &AtomicBool,
+) {
     let mut pending = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -165,7 +258,10 @@ fn read_lines(
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
-        all.extend_from_slice(&chunk[..read]);
+        if stopped.load(Ordering::Relaxed) {
+            break;
+        }
+        captured.lock_recover().extend_from_slice(&chunk[..read]);
         for &byte in &chunk[..read] {
             if byte == b'\n' || byte == b'\r' {
                 offer_line(&pending, progress, throttle);
@@ -175,8 +271,9 @@ fn read_lines(
             }
         }
     }
-    offer_line(&pending, progress, throttle);
-    all
+    if !stopped.load(Ordering::Relaxed) {
+        offer_line(&pending, progress, throttle);
+    }
 }
 
 fn offer_line(bytes: &[u8], progress: &ToolLifecycleProgress, throttle: &LineThrottle) {
@@ -385,5 +482,76 @@ mod tests {
         assert!(!events.is_empty());
         let last = events.last().unwrap().line.as_deref().unwrap();
         assert!(last == "oops" || last == "downloading 90%", "{last}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_progress_times_out_and_terminates_hung_child() {
+        let (progress, _) = recording(&["claude"]);
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let err = run_with_progress_with_limits(
+            command,
+            &progress,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout should kill child promptly instead of waiting out sleep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_progress_returns_after_grace_when_background_child_holds_pipe() {
+        let (progress, _) = recording(&["openclaw"]);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo installer-done; (sleep 5) & exit 0"]);
+        let started = Instant::now();
+        let output = run_with_progress_with_limits(
+            command,
+            &progress,
+            Duration::from_secs(10),
+            Duration::from_millis(250),
+        )
+        .expect("installer that leaves a background child should not deadlock");
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("installer-done"),
+            "captured stdout before pipe drain cutoff should be preserved"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "should return after pipe drain grace instead of waiting for background child"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn run_with_progress_times_out_and_terminates_hung_child_windows() {
+        use std::os::windows::process::CommandExt;
+
+        let (progress, _) = recording(&["claude"]);
+        let mut command = Command::new(crate::zhudong::node_runtime::system32_exe("ping.exe"));
+        command
+            .args(["-n", "30", "127.0.0.1"])
+            .creation_flags(super::super::CREATE_NO_WINDOW);
+        let started = Instant::now();
+        let err = run_with_progress_with_limits(
+            command,
+            &progress,
+            Duration::from_millis(250),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout should terminate child tree promptly on Windows"
+        );
     }
 }

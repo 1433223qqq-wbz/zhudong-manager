@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Copy,
@@ -72,9 +72,22 @@ export function WalletAndBillingView({
   const [probeResult, setProbeResult] = useState<ZhudongKeyBilling | null>(
     null,
   );
+  const mountedRef = useRef(true);
+  const redeemingRef = useRef(false);
+  const probingRef = useRef(false);
+  const probeRunIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Reset per-account sensitive inputs & ephemeral UI state whenever user / auth mode changes
   useEffect(() => {
+    probeRunIdRef.current += 1;
+    probingRef.current = false;
     setProbeKeyInput("");
     setRedeemKey("");
     setProbeResult(null);
@@ -107,6 +120,16 @@ export function WalletAndBillingView({
             : "¥ —"
         : "¥ —";
 
+  const handleOpenExternal = async (url: string) => {
+    try {
+      await settingsApi.openExternal(url);
+    } catch (error) {
+      toast.error("打开外部链接失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
   const handleRefresh = async () => {
     try {
       await refreshMutation.mutateAsync();
@@ -120,16 +143,18 @@ export function WalletAndBillingView({
 
   const handleRedeem = async (event: React.FormEvent) => {
     event.preventDefault();
-    const cleaned = redeemKey.trim();
-    if (!cleaned) {
-      toast.error("请输入兑换码");
-      return;
-    }
+    if (redeemingRef.current) return;
     if (!isAccountLoggedIn) {
       toast.info("请先登录诛冬账户后再核销兑换码");
       onOpenLogin();
       return;
     }
+    const cleaned = redeemKey.trim();
+    if (!cleaned) {
+      toast.error("请输入兑换码");
+      return;
+    }
+    redeemingRef.current = true;
     try {
       const result = await redeemMutation.mutateAsync(cleaned);
       if (result.success) {
@@ -139,11 +164,12 @@ export function WalletAndBillingView({
             : result.quotaAdded > 0
               ? formatCny(quotaToCurrency(result.quotaAdded, quotaPerUnit))
               : "";
-        toast.success(
-          result.message ||
-            (added ? `兑换成功！到账 ${added}` : "兑换码核销成功"),
-        );
-        setRedeemKey("");
+        toast.success(result.message || "兑换码核销成功", {
+          description: added ? `到账 ${added}` : undefined,
+        });
+        if (mountedRef.current) {
+          setRedeemKey("");
+        }
       } else {
         toast.warning(result.message || "兑换未能完成，请检查兑换码状态");
       }
@@ -151,18 +177,24 @@ export function WalletAndBillingView({
       toast.error("兑换码核销失败", {
         description: extractErrorMessage(error) || undefined,
       });
+    } finally {
+      redeemingRef.current = false;
     }
   };
 
   const handleProbeKey = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (probingRef.current) return;
     const cleanedKey = probeKeyInput.trim();
     if (!cleanedKey && !isApiKeyMode) {
       toast.error("请先粘贴要探测的 sk- API Key");
       return;
     }
+    const runId = ++probeRunIdRef.current;
+    probingRef.current = true;
     try {
       const result = await probeMutation.mutateAsync(cleanedKey || undefined);
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       setProbeResult(result);
       if (result.valid) {
         toast.success("密钥有效，已获取实时额度与可用模型");
@@ -170,9 +202,15 @@ export function WalletAndBillingView({
         toast.warning(result.message || "密钥校验未通过");
       }
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
+      setProbeResult(null);
       toast.error("探测 API Key 失败", {
         description: extractErrorMessage(error) || undefined,
       });
+    } finally {
+      if (probeRunIdRef.current === runId) {
+        probingRef.current = false;
+      }
     }
   };
 
@@ -207,7 +245,7 @@ export function WalletAndBillingView({
               type="button"
               variant="solid"
               size="compact"
-              onClick={() => void settingsApi.openExternal(ZHUDONG_TOPUP_URL)}
+              onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
             >
               <ExternalLink className="h-3.5 w-3.5" />
               前往官网在线充值
@@ -283,9 +321,7 @@ export function WalletAndBillingView({
                   type="button"
                   variant="neutral"
                   size="regular"
-                  onClick={() =>
-                    void settingsApi.openExternal(ZHUDONG_TOKEN_URL)
-                  }
+                  onClick={() => void handleOpenExternal(ZHUDONG_TOKEN_URL)}
                 >
                   <KeyRound className="h-4 w-4" />
                   官网密钥控制台
@@ -319,6 +355,7 @@ export function WalletAndBillingView({
                     value={redeemKey}
                     onChange={(e) => setRedeemKey(e.target.value)}
                     placeholder="粘贴兑换码..."
+                    disabled={redeemMutation.isPending}
                     className="font-mono"
                   />
                   <div className="flex flex-wrap items-center gap-2">
@@ -339,9 +376,7 @@ export function WalletAndBillingView({
                       type="button"
                       variant="quiet"
                       size="regular"
-                      onClick={() =>
-                        void settingsApi.openExternal(ZHUDONG_TOPUP_URL)
-                      }
+                      onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
                     >
                       获取兑换码 / 在线充值
                       <ExternalLink className="h-3.5 w-3.5" />
@@ -358,9 +393,15 @@ export function WalletAndBillingView({
                 <button
                   type="button"
                   onClick={() => {
-                    void copyText(ZHUDONG_QQ_GROUP).then(() =>
-                      toast.success(`已复制 QQ 群号：${ZHUDONG_QQ_GROUP}`),
-                    );
+                    void copyText(ZHUDONG_QQ_GROUP)
+                      .then(() =>
+                        toast.success(`已复制 QQ 群号：${ZHUDONG_QQ_GROUP}`),
+                      )
+                      .catch((error) => {
+                        toast.error("复制失败", {
+                          description: extractErrorMessage(error) || undefined,
+                        });
+                      });
                   }}
                   className="inline-flex items-center gap-1 font-medium text-action-text hover:underline"
                 >
@@ -479,9 +520,7 @@ export function WalletAndBillingView({
                   type="button"
                   variant="quiet"
                   size="compact"
-                  onClick={() =>
-                    void settingsApi.openExternal(ZHUDONG_CONSOLE_URL)
-                  }
+                  onClick={() => void handleOpenExternal(ZHUDONG_CONSOLE_URL)}
                 >
                   打开官网控制台总览
                   <ExternalLink className="h-3.5 w-3.5" />

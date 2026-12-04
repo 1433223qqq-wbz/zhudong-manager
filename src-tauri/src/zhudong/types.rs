@@ -10,6 +10,8 @@ pub const DEFAULT_QUOTA_PER_UNIT: i64 = 500_000;
 pub const LOGIN_WINDOW_LABEL: &str = "zhudong-login";
 /// 前端认证状态变更事件名
 pub const AUTH_CHANGED_EVENT: &str = "zhudong-auth-changed";
+/// 独立网页安全登录弹窗登录完成事件名（仅由 `poll_login_window` 在真实登录成功后广播）
+pub const WEB_LOGIN_COMPLETED_EVENT: &str = "zhudong-web-login-completed";
 
 /// 登录认证模式
 pub const AUTH_MODE_WEB_SESSION: &str = "web_session";
@@ -107,7 +109,7 @@ pub struct ZhudongLoginWindowResult {
 }
 
 /// Access Token 登录入参
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessTokenLoginInput {
     pub base_url: Option<String>,
@@ -115,14 +117,35 @@ pub struct AccessTokenLoginInput {
     pub user_id: Option<i64>,
 }
 
+impl std::fmt::Debug for AccessTokenLoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessTokenLoginInput")
+            .field("base_url", &self.base_url)
+            .field("access_token", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .finish()
+    }
+}
+
 /// 免登 API Key 极速接入入参
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiKeyLoginInput {
     pub base_url: Option<String>,
     pub api_key: String,
     pub group: Option<String>,
     pub label: Option<String>,
+}
+
+impl std::fmt::Debug for ApiKeyLoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyLoginInput")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("group", &self.group)
+            .field("label", &self.label)
+            .finish()
+    }
 }
 
 /// 令牌列表分页响应
@@ -136,7 +159,7 @@ pub struct ZhudongTokenListResponse {
 }
 
 /// 站内 API 令牌
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongToken {
     pub id: i64,
@@ -156,6 +179,29 @@ pub struct ZhudongToken {
     pub accessed_time: i64,
     pub model_limits_enabled: bool,
     pub model_limits: String,
+}
+
+impl std::fmt::Debug for ZhudongToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZhudongToken")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key", &"[REDACTED]")
+            .field("masked_key", &self.masked_key)
+            .field("status", &self.status)
+            .field("remain_quota", &self.remain_quota)
+            .field("used_quota", &self.used_quota)
+            .field("remain_cny", &self.remain_cny)
+            .field("used_cny", &self.used_cny)
+            .field("unlimited_quota", &self.unlimited_quota)
+            .field("group", &self.group)
+            .field("expired_time", &self.expired_time)
+            .field("created_time", &self.created_time)
+            .field("accessed_time", &self.accessed_time)
+            .field("model_limits_enabled", &self.model_limits_enabled)
+            .field("model_limits", &self.model_limits)
+            .finish()
+    }
 }
 
 /// 新建令牌入参
@@ -311,7 +357,7 @@ pub struct ZhudongBridgedProvider {
 }
 
 /// 向目标 AI 应用一键注入/更新诛冬供应商入参
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongInjectRequest {
     pub app: String,
@@ -327,6 +373,26 @@ pub struct ZhudongInjectRequest {
     pub activate: bool,
     pub enable_proxy_route: Option<bool>,
     pub extra_models: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for ZhudongInjectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZhudongInjectRequest")
+            .field("app", &self.app)
+            .field("token_id", &self.token_id)
+            .field("api_key", &"[REDACTED]")
+            .field("token_name", &self.token_name)
+            .field("group", &self.group)
+            .field("model", &self.model)
+            .field("haiku_model", &self.haiku_model)
+            .field("sonnet_model", &self.sonnet_model)
+            .field("opus_model", &self.opus_model)
+            .field("api_format", &self.api_format)
+            .field("activate", &self.activate)
+            .field("enable_proxy_route", &self.enable_proxy_route)
+            .field("extra_models", &self.extra_models)
+            .finish()
+    }
 }
 
 /// 注入/切换结果
@@ -1259,5 +1325,68 @@ mod tests {
         assert!(snapshot.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
         assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.2-astra"));
         assert!(snapshot.models.iter().any(|m| m.id == "deepseek-v4-pro"));
+    }
+
+    #[test]
+    fn secret_bearing_types_redact_credentials_in_debug() {
+        let at = AccessTokenLoginInput {
+            base_url: Some(DEFAULT_BASE_URL.into()),
+            access_token: "at-super-secret-token-999".into(),
+            user_id: Some(42),
+        };
+        let at_dbg = format!("{at:?}");
+        assert!(!at_dbg.contains("at-super-secret-token-999"));
+        assert!(at_dbg.contains("[REDACTED]"));
+
+        let api = ApiKeyLoginInput {
+            base_url: Some(DEFAULT_BASE_URL.into()),
+            api_key: "sk-super-secret-api-key-999".into(),
+            group: Some("deepseek".into()),
+            label: Some("测试".into()),
+        };
+        let api_dbg = format!("{api:?}");
+        assert!(!api_dbg.contains("sk-super-secret-api-key-999"));
+        assert!(api_dbg.contains("[REDACTED]"));
+
+        let tok = ZhudongToken {
+            id: 1,
+            name: "主力".into(),
+            key: "sk-token-plaintext-secret-888".into(),
+            masked_key: "sk-toke****-888".into(),
+            status: 1,
+            remain_quota: 500_000,
+            used_quota: 0,
+            remain_cny: 1.0,
+            used_cny: 0.0,
+            unlimited_quota: false,
+            group: "deepseek".into(),
+            expired_time: -1,
+            created_time: 0,
+            accessed_time: 0,
+            model_limits_enabled: false,
+            model_limits: String::new(),
+        };
+        let tok_dbg = format!("{tok:?}");
+        assert!(!tok_dbg.contains("sk-token-plaintext-secret-888"));
+        assert!(tok_dbg.contains("[REDACTED]"));
+
+        let inject = ZhudongInjectRequest {
+            app: "claude".into(),
+            token_id: Some(1),
+            api_key: "sk-inject-plaintext-secret-777".into(),
+            token_name: "主力".into(),
+            group: "deepseek".into(),
+            model: None,
+            haiku_model: None,
+            sonnet_model: None,
+            opus_model: None,
+            api_format: None,
+            activate: true,
+            enable_proxy_route: None,
+            extra_models: None,
+        };
+        let inject_dbg = format!("{inject:?}");
+        assert!(!inject_dbg.contains("sk-inject-plaintext-secret-777"));
+        assert!(inject_dbg.contains("[REDACTED]"));
     }
 }

@@ -78,6 +78,8 @@ export function UsageCenterView({
     Boolean(session?.authenticated) &&
     (session?.authMode === "web_session" ||
       session?.authMode === "access_token");
+  const isApiKeyMode =
+    Boolean(session?.authenticated) && session?.authMode === "api_key";
 
   const logsQuery = useZhudongLogs(
     {
@@ -100,11 +102,24 @@ export function UsageCenterView({
     totalRequests: 0,
   };
 
+  useEffect(() => {
+    if (!logsQuery.isPlaceholderData && logsQuery.data && page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [logsQuery.isPlaceholderData, logsQuery.data, page, totalPages]);
+
   const handleApplyFilter = (event: React.FormEvent) => {
     event.preventDefault();
+    const nextModel = modelInput.trim();
+    const nextToken = tokenInput.trim();
+    const unchanged =
+      page === 1 && nextModel === appliedModel && nextToken === appliedToken;
     setPage(1);
-    setAppliedModel(modelInput.trim());
-    setAppliedToken(tokenInput.trim());
+    setAppliedModel(nextModel);
+    setAppliedToken(nextToken);
+    if (unchanged) {
+      void logsQuery.refetch();
+    }
   };
 
   return (
@@ -154,17 +169,30 @@ export function UsageCenterView({
                 </span>
                 <div className="space-y-1">
                   <h3 className="m-0 text-section text-fg-1">
-                    登录后即可查看站内真实计费账单
+                    {isApiKeyMode
+                      ? "单 Key 极速模式暂不支持查看站内消费账单"
+                      : "登录后即可查看站内真实计费账单"}
                   </h3>
                   <p className="m-0 max-w-md text-caption text-fg-2">
-                    站内消费账单直接同步{" "}
-                    <span className="font-mono">/api/log/self</span>{" "}
-                    精确扣费明细；未登录时您也可以切换到右上角「本地代理统计」查看本机会话日志。
+                    {isApiKeyMode ? (
+                      <>
+                        当前处于单 Key 极速模式，站内消费账单{" "}
+                        <span className="font-mono">/api/log/self</span>{" "}
+                        需使用完整诛冬账户（网页登录或 Access
+                        Token）认证后才可拉取；您也可以切换到右上角「本地代理统计」查看本机会话日志。
+                      </>
+                    ) : (
+                      <>
+                        站内消费账单直接同步{" "}
+                        <span className="font-mono">/api/log/self</span>{" "}
+                        精确扣费明细；未登录时您也可以切换到右上角「本地代理统计」查看本机会话日志。
+                      </>
+                    )}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 pt-1">
                   <Button type="button" variant="solid" onClick={onOpenLogin}>
-                    立即登录账户
+                    {isApiKeyMode ? "切换为完整账户登录" : "立即登录账户"}
                   </Button>
                   <Button
                     type="button"

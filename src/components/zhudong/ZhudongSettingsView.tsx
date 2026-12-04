@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getVersion } from "@tauri-apps/api/app";
 import {
@@ -97,11 +97,17 @@ export function ZhudongSettingsView({
   const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, true);
   const logoutMutation = useZhudongLogout();
 
-  const { settings, isLoading, isPortable, updateSettings, autoSaveSettings } =
-    useSettings({
-      loadDirectories: false,
-      loadMetadata: true,
-    });
+  const {
+    settings,
+    isLoading,
+    isSaving,
+    isPortable,
+    updateSettings,
+    autoSaveSettings,
+  } = useSettings({
+    loadDirectories: false,
+    loadMetadata: true,
+  });
 
   const {
     hasUpdate,
@@ -145,37 +151,64 @@ export function ZhudongSettingsView({
     };
   }, []);
 
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const autoSaveSettingsRef = useRef(autoSaveSettings);
+  autoSaveSettingsRef.current = autoSaveSettings;
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const autoUpdateToggleSeqRef = useRef(0);
+
   const handleAutoSave = useCallback(
-    async (updates: Partial<SettingsFormState>): Promise<boolean> => {
-      if (!settings) return false;
-      const previous = Object.fromEntries(
-        Object.keys(updates).map((k) => [
-          k,
-          settings[k as keyof SettingsFormState],
-        ]),
-      ) as Partial<SettingsFormState>;
-      updateSettings(updates);
-      try {
-        await autoSaveSettings(updates);
-        return true;
-      } catch {
-        updateSettings(previous);
-        return false;
-      }
+    (updates: Partial<SettingsFormState>): Promise<boolean> => {
+      const run = async (): Promise<boolean> => {
+        const current = settingsRef.current;
+        if (!current) return false;
+        const previous = Object.fromEntries(
+          Object.keys(updates).map((k) => [
+            k,
+            current[k as keyof SettingsFormState],
+          ]),
+        ) as Partial<SettingsFormState>;
+        updateSettings(updates);
+        try {
+          await autoSaveSettingsRef.current(updates);
+          return true;
+        } catch {
+          updateSettings(previous);
+          return false;
+        }
+      };
+      const queued = saveQueueRef.current.then(run, run);
+      saveQueueRef.current = queued;
+      return queued;
     },
-    [autoSaveSettings, settings, updateSettings],
+    [updateSettings],
   );
 
   const handleAutoUpdateToggle = useCallback(
     async (enabled: boolean) => {
+      const seq = ++autoUpdateToggleSeqRef.current;
       const saved = await handleAutoSave({ autoUpdateEnabled: enabled });
-      if (!saved) return;
+      if (!saved || seq !== autoUpdateToggleSeqRef.current) return;
       await refreshAutoUpdate();
+      if (seq !== autoUpdateToggleSeqRef.current) return;
       providersApi.updateTrayMenu().catch(() => undefined);
-      if (enabled) void startAutoDownload();
+      if (enabled && seq === autoUpdateToggleSeqRef.current) {
+        void startAutoDownload();
+      }
     },
     [handleAutoSave, refreshAutoUpdate, startAutoDownload],
   );
+
+  const handleOpenExternal = useCallback(async (url: string, label: string) => {
+    try {
+      await settingsApi.openExternal(url);
+    } catch (error) {
+      toast.error(`打开${label}失败`, {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  }, []);
 
   const handleCheckUpdate = useCallback(async () => {
     if (hasUpdate) {
@@ -213,6 +246,7 @@ export function ZhudongSettingsView({
       return;
     }
 
+    if (isCheckingUpdate) return;
     try {
       const available = await checkUpdate();
       if (!available) {
@@ -229,6 +263,7 @@ export function ZhudongSettingsView({
     checkUpdate,
     hasUpdate,
     installUpdateNow,
+    isCheckingUpdate,
     isInstallingUpdate,
     isPortable,
     updateInfo?.availableVersion,
@@ -357,6 +392,7 @@ export function ZhudongSettingsView({
                   control={
                     <Select
                       value={settings.language}
+                      disabled={isSaving}
                       onValueChange={(value) =>
                         void handleAutoSave({ language: value as Language })
                       }
@@ -501,6 +537,7 @@ export function ZhudongSettingsView({
                       body: t("settings.general.checkToolUpdatesHelp"),
                     }}
                     checked={settings.checkToolUpdatesOnStartup ?? false}
+                    disabled={isSaving}
                     onCheckedChange={(value) =>
                       void handleAutoSave({ checkToolUpdatesOnStartup: value })
                     }
@@ -508,6 +545,7 @@ export function ZhudongSettingsView({
                   <SettingsSwitchRow
                     label={t("settings.launchOnStartup")}
                     checked={!!settings.launchOnStartup}
+                    disabled={isSaving}
                     onCheckedChange={(value) =>
                       void handleAutoSave({ launchOnStartup: value })
                     }
@@ -520,6 +558,7 @@ export function ZhudongSettingsView({
                         body: t("settings.silentStartupDescription"),
                       }}
                       checked={!!settings.silentStartup}
+                      disabled={isSaving}
                       onCheckedChange={(value) =>
                         void handleAutoSave({ silentStartup: value })
                       }
@@ -532,6 +571,7 @@ export function ZhudongSettingsView({
                       body: t("settings.general.minimizeToTrayHelp"),
                     }}
                     checked={settings.minimizeToTrayOnClose}
+                    disabled={isSaving}
                     onCheckedChange={(value) =>
                       void handleAutoSave({ minimizeToTrayOnClose: value })
                     }
@@ -557,10 +597,12 @@ export function ZhudongSettingsView({
                             {
                               value: "panel",
                               label: t("settings.general.trayStylePanel"),
+                              disabled: isSaving,
                             },
                             {
                               value: "menu",
                               label: t("settings.general.trayStyleMenu"),
+                              disabled: isSaving,
                             },
                           ]}
                         />
@@ -575,6 +617,7 @@ export function ZhudongSettingsView({
                         body: t("settings.useAppWindowControlsDescription"),
                       }}
                       checked={!!settings.useAppWindowControls}
+                      disabled={isSaving}
                       onCheckedChange={(value) =>
                         void handleAutoSave({ useAppWindowControls: value })
                       }
@@ -733,7 +776,7 @@ export function ZhudongSettingsView({
                         Boolean(settings.autoUpdateEnabled) &&
                         autoUpdateSupported
                       }
-                      disabled={!autoUpdateSupported}
+                      disabled={!autoUpdateSupported || isSaving}
                       onCheckedChange={(value) =>
                         void handleAutoUpdateToggle(value)
                       }
@@ -749,7 +792,7 @@ export function ZhudongSettingsView({
                   variant="neutral"
                   size="compact"
                   onClick={() =>
-                    void settingsApi.openExternal(ZHUDONG_SITE_ORIGIN)
+                    void handleOpenExternal(ZHUDONG_SITE_ORIGIN, "诛冬官网")
                   }
                 >
                   <Globe className="h-3.5 w-3.5 text-action-text" />
@@ -761,7 +804,7 @@ export function ZhudongSettingsView({
                   variant="neutral"
                   size="compact"
                   onClick={() =>
-                    void settingsApi.openExternal(ZHUDONG_DOCS_URL)
+                    void handleOpenExternal(ZHUDONG_DOCS_URL, "官方接入文档")
                   }
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
@@ -800,7 +843,7 @@ export function ZhudongSettingsView({
                 <button
                   type="button"
                   onClick={() =>
-                    void settingsApi.openExternal(UPSTREAM_GITHUB_URL)
+                    void handleOpenExternal(UPSTREAM_GITHUB_URL, "开源项目页面")
                   }
                   className="inline-flex items-center gap-1 font-medium text-action-text hover:underline"
                 >

@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import {
+  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
@@ -202,6 +203,7 @@ export function useZhudongLogs(input?: ZhudongLogsQuery, enabled = true) {
     queryKey: zhudongKeys.logs(normalizedInput),
     queryFn: () => zhudongApi.fetchLogs(normalizedInput),
     enabled,
+    placeholderData: keepPreviousData,
     staleTime: 15_000,
     retry: 1,
   });

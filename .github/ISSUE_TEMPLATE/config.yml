@@ -1,12 +1,17 @@
 blank_issues_enabled: false
 contact_links:
   - name: "Security Vulnerabilities / 安全漏洞"
-    url: "https://github.com/farion1231/cc-switch/security/advisories/new"
+    url: "https://github.com/1433223qqq-wbz/zhudong-manager/security/advisories/new"
     about: |
       Report security vulnerabilities through GitHub Security Advisories.
-      请通过 GitHub 安全公告报告安全漏洞。
+      请通过 GitHub 安全公告私密报告安全漏洞。
   - name: "Discussions / 讨论区"
-    url: "https://github.com/farion1231/cc-switch/discussions"
+    url: "https://github.com/1433223qqq-wbz/zhudong-manager/discussions"
     about: |
       General discussions and community help.
       一般讨论和社区帮助。
+  - name: "Official Website & Downloads / 官网与下载中心"
+    url: "https://zzz.wbzai.cn"
+    about: |
+      Visit the official Zhudong AI portal for downloads, documentation, and account support.
+      访问诛冬官网获取客户端下载、接入文档与账户支持。

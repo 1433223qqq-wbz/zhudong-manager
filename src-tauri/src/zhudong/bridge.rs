@@ -30,6 +30,7 @@ use super::types::{
 
 const CLAUDE_OFFICIAL_SEED_ID: &str = "claude-official";
 const GEMINI_OFFICIAL_SEED_ID: &str = "gemini-official";
+const AGY_OFFICIAL_SEED_ID: &str = "agy-official";
 const KIMI_DEFAULT_CONTEXT_SIZE: u64 = 131_072;
 const ZHUDONG_GROUP_TAG_PREFIX: &str = "[zhudong-group:";
 
@@ -1215,6 +1216,89 @@ pub async fn inject_provider(
     })
 }
 
+fn resolve_or_ensure_official_provider(
+    state: &AppState,
+    app_type: &AppType,
+) -> Result<(String, String, bool), String> {
+    let is_proxy_now = app_type.spec().route_mode && crate::mode::current::is_proxy(app_type);
+    let providers = ProviderService::list(state, app_type.clone()).map_err(|e| e.to_string())?;
+    if let Some((id, p)) = providers
+        .iter()
+        .find(|(id, p)| is_official_provider_entry(app_type, id, p))
+    {
+        return Ok((id.clone(), p.name.clone(), is_proxy_now));
+    }
+
+    if *app_type == AppType::Agy {
+        let mut official = Provider::with_id(
+            AGY_OFFICIAL_SEED_ID.to_string(),
+            "Google Official".to_string(),
+            json!({ "env": {}, "config": {} }),
+            None,
+        );
+        official.category = Some("official".to_string());
+        ProviderService::add_without_switching(state, AppType::Agy, official.clone())
+            .map_err(|e| e.to_string())?;
+        return Ok((official.id, official.name, is_proxy_now));
+    }
+
+    let Some(seed_id) = official_seed_id_for_app(app_type) else {
+        return Err(format!(
+            "{} 暂未找到内置官方账号条目，请先在专家模式中配置官方登录",
+            app_type.display_name()
+        ));
+    };
+
+    state
+        .db
+        .ensure_official_seed_by_id(seed_id, app_type.clone())
+        .map_err(|e| e.to_string())?;
+    let seeded = state
+        .db
+        .get_provider_by_id(seed_id, app_type)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("补齐 {} 官方入口失败", app_type.display_name()))?;
+    Ok((seeded.id, seeded.name, is_proxy_now))
+}
+
+fn validate_non_additive_deactivate(
+    state: &AppState,
+    app_type: &AppType,
+    base_url: &str,
+    requested_id: Option<&str>,
+) -> Result<(), String> {
+    let current_id =
+        ProviderService::current(state, app_type.clone()).map_err(|e| e.to_string())?;
+    if let Some(id) = requested_id {
+        if current_id != id {
+            return Err(format!(
+                "该密钥当前未在 {} 中启用，无需关闭",
+                app_type.display_name()
+            ));
+        }
+    } else {
+        if current_id.is_empty() {
+            return Err(format!(
+                "{} 当前没有已启用的诛冬配置",
+                app_type.display_name()
+            ));
+        }
+        let base_host = host_of_url(base_url);
+        let current_provider = state
+            .db
+            .get_provider_by_id(&current_id, app_type)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{} 当前没有已启用的诛冬配置", app_type.display_name()))?;
+        if !is_zhudong_provider(app_type, &current_provider, base_host.as_deref()) {
+            return Err(format!(
+                "{} 当前启用的并非诛冬配置，已取消关闭",
+                app_type.display_name()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 切回目标应用的官方账号（缺失官方种子时自动补齐，处于本地代理模式且不允许官方接管时先平滑退出代理）
 pub async fn switch_official(
     app_handle: &AppHandle,
@@ -1233,41 +1317,15 @@ pub async fn switch_official(
     let state_clone = state.clone();
     let app_type_clone = app_type.clone();
     let (official_id, official_name, is_proxy_now) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(String, String, bool), String> {
-            let is_proxy_now =
-                app_type_clone.spec().route_mode && crate::mode::current::is_proxy(&app_type_clone);
-            let providers = ProviderService::list(&state_clone, app_type_clone.clone())
-                .map_err(|e| e.to_string())?;
-            if let Some((id, p)) = providers
-                .iter()
-                .find(|(id, p)| is_official_provider_entry(&app_type_clone, id, p))
-            {
-                return Ok((id.clone(), p.name.clone(), is_proxy_now));
-            }
-
-            let Some(seed_id) = official_seed_id_for_app(&app_type_clone) else {
-                return Err(format!(
-                    "{} 暂未找到内置官方账号条目，请先在专家模式中配置官方登录",
-                    app_type_clone.display_name()
-                ));
-            };
-
-            state_clone
-                .db
-                .ensure_official_seed_by_id(seed_id, app_type_clone.clone())
-                .map_err(|e| e.to_string())?;
-            let seeded = state_clone
-                .db
-                .get_provider_by_id(seed_id, &app_type_clone)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("补齐 {} 官方入口失败", app_type_clone.display_name()))?;
-            Ok((seeded.id, seeded.name, is_proxy_now))
+        tauri::async_runtime::spawn_blocking(move || {
+            resolve_or_ensure_official_provider(&state_clone, &app_type_clone)
         })
         .await
         .map_err(|e| format!("查找官方供应商任务失败: {e}"))??;
 
-    // 2. 除 Codex 外，若该应用当前处于代理路由模式，先退出代理再切回官方，避免触发 switch.official_blocked_by_proxy
-    if app_type != AppType::Codex && is_proxy_now {
+    // 2. 若该应用当前处于代理路由模式，先退出代理再切回官方（含 Codex），
+    //    避免触发 switch.official_blocked_by_proxy 或后续退出代理时误将直连切回诛冬。
+    if is_proxy_now {
         crate::mode::controller::exit(state, &app_type).await?;
     }
 
@@ -1390,19 +1448,17 @@ pub async fn deactivate_provider(
         });
     }
 
-    if let Some(id) = requested_id {
+    {
         let state_clone = state.clone();
         let app_type_clone = app_type.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let current_id = ProviderService::current(&state_clone, app_type_clone.clone())
-                .map_err(|e| e.to_string())?;
-            if !current_id.is_empty() && current_id != id {
-                return Err(format!(
-                    "该密钥当前未在 {} 中启用，无需关闭",
-                    app_type_clone.display_name()
-                ));
-            }
-            Ok(())
+        let base_url_owned = base_url.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            validate_non_additive_deactivate(
+                &state_clone,
+                &app_type_clone,
+                &base_url_owned,
+                requested_id.as_deref(),
+            )
         })
         .await
         .map_err(|e| format!("校验当前激活配置任务失败: {e}"))??;
@@ -1746,5 +1802,112 @@ mod tests {
         let mut req = sample_request("pi", "GLM");
         req.model = Some("$MY_MODEL".into());
         assert!(build_bridged_provider(&AppType::Pi, DEFAULT_BASE_URL, &req).is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn switch_official_synthesizes_agy_official_when_missing() {
+        let _home = crate::test_support::TestHome::new();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db);
+
+        let (id, name, _is_proxy) =
+            resolve_or_ensure_official_provider(&state, &AppType::Agy).unwrap();
+        assert_eq!(id, AGY_OFFICIAL_SEED_ID);
+        assert_eq!(name, "Google Official");
+
+        let saved = state
+            .db
+            .get_provider_by_id(AGY_OFFICIAL_SEED_ID, &AppType::Agy)
+            .unwrap()
+            .expect("agy-official should be persisted");
+        assert_eq!(saved.category.as_deref(), Some("official"));
+        assert_eq!(saved.settings_config, json!({ "env": {}, "config": {} }));
+        assert!(is_official_provider_entry(&AppType::Agy, &saved.id, &saved));
+        let proj = crate::services::provider::agy_direct::projection(&saved).unwrap();
+        assert!(proj.is_login());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn non_additive_deactivate_guard_rejects_empty_mismatched_or_non_zhudong_active() {
+        let _home = crate::test_support::TestHome::new();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db);
+
+        // 1. Empty current_id: both Some(id) and None must be rejected
+        assert!(validate_non_additive_deactivate(
+            &state,
+            &AppType::Claude,
+            DEFAULT_BASE_URL,
+            Some("zhudong-tok-99"),
+        )
+        .is_err());
+        assert!(
+            validate_non_additive_deactivate(&state, &AppType::Claude, DEFAULT_BASE_URL, None,)
+                .is_err()
+        );
+
+        // 2. Active provider is a non-Zhudong third-party provider -> None and mismatched Some both rejected
+        let third_party = Provider::with_id(
+            "other-third-party".into(),
+            "Other Provider".into(),
+            json!({ "env": { "ANTHROPIC_BASE_URL": "https://other.example.com", "ANTHROPIC_AUTH_TOKEN": "sk-other" } }),
+            Some("https://other.example.com".into()),
+        );
+        state
+            .db
+            .save_provider(&AppType::Claude, &third_party)
+            .unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Claude, "other-third-party")
+            .unwrap();
+        assert!(
+            validate_non_additive_deactivate(&state, &AppType::Claude, DEFAULT_BASE_URL, None,)
+                .is_err()
+        );
+        assert!(validate_non_additive_deactivate(
+            &state,
+            &AppType::Claude,
+            DEFAULT_BASE_URL,
+            Some("zhudong-tok-99"),
+        )
+        .is_err());
+
+        // 3. Active provider is a Zhudong provider -> both None and matching Some succeed
+        let (zd_provider, _, _) = build_bridged_provider(
+            &AppType::Claude,
+            DEFAULT_BASE_URL,
+            &sample_request("claude", "Claude Code官方纯血max-可外接"),
+        )
+        .unwrap();
+        let zd_id = zd_provider.id.clone();
+        state
+            .db
+            .save_provider(&AppType::Claude, &zd_provider)
+            .unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Claude, &zd_id)
+            .unwrap();
+        assert!(
+            validate_non_additive_deactivate(&state, &AppType::Claude, DEFAULT_BASE_URL, None,)
+                .is_ok()
+        );
+        assert!(validate_non_additive_deactivate(
+            &state,
+            &AppType::Claude,
+            DEFAULT_BASE_URL,
+            Some(&zd_id),
+        )
+        .is_ok());
+        assert!(validate_non_additive_deactivate(
+            &state,
+            &AppType::Claude,
+            DEFAULT_BASE_URL,
+            Some("zhudong-tok-other"),
+        )
+        .is_err());
     }
 }

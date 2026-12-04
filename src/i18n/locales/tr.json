@@ -1150,7 +1150,7 @@
     "copyToolUninstallCommand": "{{tool}} için kaldırma komutunu kopyala",
     "uninstallCommandCopied": "Kaldırma komutu kopyalandı",
     "uninstallCommandCopyFailed": "Kopyalama başarısız. Komutu seçip elle kopyalayın.",
-    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code'yi yükleyin veya yükseltin",
+    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / DeepSeek Harness / Kimi Code / Antigravity CLI / Oh My Pi / GitHub Copilot CLI / CodeBuddy / Qoder CLI araçlarını yükleyin veya yükseltin",
     "localEnvCheck": "Yerel ortam kontrolü",
     "updateAllTools": "Tümünü Güncelle ({{count}})",
     "currentVersion": "Güncel Sürüm",
@@ -1199,7 +1199,7 @@
     "toolUpgradeConfirmBtn": "Yükseltmeyi onayla",
     "toolUpgradeUnanchoredHint": "Komut satırınızın hangi yüklemeyi kullandığı belirlenemiyor; varsayılan yükseltme komutunu çalıştıracaktır (PATH'deki ilk npm'ye yüklenebilir).",
     "toolUpgradeUnmanagedTitle": "Bu araçların yükseltilmesi atlandı",
-    "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}), npm veya tanınan bir yükleyici tarafından kurulmadığından CC Switch, onu nasıl yükselteceğini söyleyemez. Kurulum şeklinizi yükseltin (örn. Winget, Scoop veya resmi kurulum betiğini yeniden çalıştırın).",
+    "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}), npm veya tanınan bir yükleyici tarafından kurulmadığından Zhudong AI Manager, onu nasıl yükselteceğini söyleyemez. Kurulum şeklinizi yükseltin (örn. Winget, Scoop veya resmi kurulum betiğini yeniden çalıştırın).",
     "toolUpgradeDesktopManagedDetail": "Bu OpenCode CLI, OpenCode Desktop ile birlikte gelir ve Desktop uygulamasıyla güncellenir.",
     "envBadge": {
       "wsl": "WSL",
@@ -4112,7 +4112,7 @@
   "backgroundTask": {
     "updateCheckFailed": {
       "title": "CC Switch güncellemeleri denetlenemedi",
-      "description": "CC Switch başlangıçta yeni sürüm olup olmadığını dl.ccswitch.io'ya (yedek olarak github.com'a) sorar; bu sefer başarısız oldu: {{detail}}. Diğer özellikler etkilenmez; ağınız ya da güvenlik duvarınız bunu engelliyorsa yok sayabilirsiniz."
+      "description": "Zhudong AI Manager başlangıçta yeni sürüm olup olmadığını zzz.wbzai.cn'ye sorar; bu sefer başarısız oldu: {{detail}}. Diğer özellikler etkilenmez; ağınız ya da güvenlik duvarınız bunu engelliyorsa yok sayabilirsiniz."
     },
     "modelsDevSyncFailed": {
       "title": "Model fiyatları eşitlenemedi",
@@ -4477,7 +4477,7 @@
     "columnVersion": "Sürüm",
     "columnVisible": "Göster",
     "visibleHelp": "Kapalıyken uygulama artık kenar çubuğunda, tepsi menüsünde, MCP / Skills uygulama sütunlarında veya İstemler ve Oturumlar'daki uygulama seçicilerde görünmez. Yalnızca gizlenir: sağlayıcıları, MCP sunucuları ve diğer ayarları yerinde kalır, kendi yapılandırma dosyalarına da dokunulmaz.",
-    "desktopHelp": "Claude Desktop bir masaüstü uygulamasıdır ve buraya yüklenemez veya yükseltilemez; CC Switch, yapılandırma dosyası aracılığıyla ona bağlanır.",
+    "desktopHelp": "Claude Desktop bir masaüstü uygulamasıdır ve buraya yüklenemez veya yükseltilemez; Zhudong AI Manager, yapılandırma dosyası aracılığıyla ona bağlanır.",
     "desktopUnsupported": "Bu sistemde desteklenmiyor",
     "desktopConnected": "Bağlı",
     "desktopNotConnected": "Bağlı değil",
@@ -4490,22 +4490,28 @@
     "installsFound": "{{count}} kurulum bulundu",
     "wslFlag": "Bayrak",
     "installHint": {
-      "claude": "Tek tıkla kurulum (önce resmî betik, başarısız olursa yerleşik çalışma zamanına otomatik geçiş)",
+      "claude": "Tek tıkla kurulum (macOS/Linux'ta önce resmî betik ve npm yedeği; Windows'ta npm ile kurulur, npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
       "codex": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
       "gemini": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
-      "grok": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
-      "opencode": "Tek tıkla kurulum (önce resmî betik, başarısız olursa yerleşik çalışma zamanına otomatik geçiş)",
+      "grok": "Tek tıkla kurulum (önce resmî kurulum betiği, başarısız olursa npm / yerleşik Node.js çalışma zamanına otomatik geçiş)",
+      "opencode": "Tek tıkla kurulum (macOS/Linux'ta önce resmî betik ve npm yedeği; Windows'ta npm ile kurulur, npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
       "openclaw": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
       "hermes": "Tek tıkla kurulum (resmî bağımsız yükleyici, npm gerekmez)",
       "pi": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
       "mcode": "Tek tıkla kurulum (önce resmî betik, başarısız olursa yerleşik çalışma zamanına otomatik geçiş)",
+      "kimi": "Tek tıkla kurulum (resmî bağımsız yükleyici, npm gerekmez)",
+      "dsh": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
       "agy": "Tek tıkla kurulum (resmî bağımsız yükleyici, npm gerekmez)",
       "omp": "Tek tıkla kurulum (resmî bağımsız yükleyici, npm gerekmez)",
-      "copilot": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)"
+      "copilot": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
+      "codebuddy": "Tek tıkla kurulum (npm yoksa yerleşik Node.js çalışma zamanını otomatik kurar)",
+      "qoder": "Tek tıkla kurulum (resmî bağımsız yükleyici, npm gerekmez)",
+      "qodercn": "Tek tıkla kurulum (resmî bağımsız yükleyici, Çin sürümü, npm gerekmez)"
     },
-    "workbuddyHelp": "WorkBuddy bir masaüstü uygulamasıdır; buradan kurulamaz veya yükseltilemez, kendini günceller. CC Switch ona yapılandırma dosyası (~/.workbuddy/models.json) üzerinden bağlanır.",
+    "workbuddyHelp": "WorkBuddy bir masaüstü uygulamasıdır; buradan kurulamaz veya yükseltilemez, kendini günceller. Zhudong AI Manager ona yapılandırma dosyası (~/.workbuddy/models.json) üzerinden bağlanır.",
     "agyDesktopHelp": "Antigravity Desktop kendini günceller; buradan kurulamaz veya kaldırılamaz. ~/.gemini/config altındaki MCP, Skills ve istem yapılandırmasını Antigravity CLI ile ve kenar çubuğundaki aynı Antigravity girişini paylaşır.",
-    "zcodeHelp": "ZCode bir masaüstü uygulamasıdır; buradan kurulamaz veya güncellenemez, kendini günceller. CC Switch ona yapılandırma dosyası (~/.zcode/v2/provider_config.json) üzerinden bağlanır."
+    "zcodeHelp": "ZCode bir masaüstü uygulamasıdır; buradan kurulamaz veya güncellenemez, kendini günceller. Zhudong AI Manager ona yapılandırma dosyası (~/.zcode/v2/provider_config.json) üzerinden bağlanır.",
+    "checkUpdateFailed": "Araç güncellemeleri denetlenemedi. Lütfen daha sonra tekrar deneyin."
   },
   "appPage": {
     "moreActions": "{{name}} için diğer işlemler",

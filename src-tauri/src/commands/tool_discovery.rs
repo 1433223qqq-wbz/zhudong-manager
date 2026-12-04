@@ -646,6 +646,10 @@ pub(super) fn build_tool_search_paths(tool: &str) -> Vec<std::path::PathBuf> {
                 // Antigravity CLI official install.ps1 location.
                 push_unique_path(&mut search_paths, local_data.join("agy").join("bin"));
             }
+            if tool == "omp" {
+                // Oh My Pi official install.ps1 location (`%LOCALAPPDATA%\omp\omp.exe`).
+                push_unique_path(&mut search_paths, local_data.join("omp"));
+            }
         }
         if tool == "agy" && !home.as_os_str().is_empty() {
             // The Antigravity desktop installer ships `agy.exe` here without
@@ -885,7 +889,7 @@ pub(super) fn build_windows_tool_command(
                 format!(" {args}")
             }
         );
-        let mut cmd = Command::new("cmd");
+        let mut cmd = Command::new(crate::zhudong::node_runtime::system32_exe("cmd.exe"));
         cmd.args(["/D", "/S", "/C"])
             .raw_arg(&command)
             .env("PATH", new_path)
@@ -937,7 +941,10 @@ pub(super) fn probe_path_default_version(tool: &str) -> ShellProbe {
         Ok(Some(p)) => p,
         _ => return ShellProbe::NotFound(NOT_INSTALLED.to_string()),
     };
-    let current_path = effective_path_string();
+    let current_path = crate::zhudong::node_runtime::path_env_for_tool_binary(
+        &path_default,
+        &effective_path_string(),
+    );
     match run_windows_tool_version_command(&path_default, &current_path) {
         Ok(out) => {
             let stdout = decode_command_output(&out.stdout).trim().to_string();
@@ -990,10 +997,10 @@ pub(super) fn scan_cli_version_in(tool: &str, search_paths: &[std::path::PathBuf
 
     for path in search_paths {
         #[cfg(target_os = "windows")]
-        let new_path = format!("{};{}", path.display(), current_path);
+        let dir_path = format!("{};{}", path.display(), current_path);
 
         #[cfg(not(target_os = "windows"))]
-        let new_path = prepend_search_dir_to_path(path, &current_path);
+        let dir_path = prepend_search_dir_to_path(path, &current_path);
 
         for tool_path in tool_executable_candidates(tool, path) {
             // 只认文件：与工具同名的目录不是安装，否则启动失败会被当成「装了跑不起来」
@@ -1002,10 +1009,16 @@ pub(super) fn scan_cli_version_in(tool: &str, search_paths: &[std::path::PathBuf
             }
 
             #[cfg(target_os = "windows")]
-            let output = run_windows_tool_version_command(&tool_path, &new_path);
+            let output = {
+                let new_path =
+                    crate::zhudong::node_runtime::path_env_for_tool_binary(&tool_path, &dir_path);
+                run_windows_tool_version_command(&tool_path, &new_path)
+            };
 
             #[cfg(not(target_os = "windows"))]
             let output = {
+                let new_path =
+                    crate::zhudong::node_runtime::path_os_for_tool_binary(&tool_path, &dir_path);
                 Command::new(&tool_path)
                     .arg("--version")
                     .env("PATH", &new_path)
@@ -1627,9 +1640,15 @@ pub(super) fn enumerate_tool_installations(tool: &str) -> Vec<ToolInstallation> 
             // 重新选版本，可能找不到或选错 Node）。
             let dir = install.path.parent().unwrap_or(Path::new(""));
             #[cfg(target_os = "windows")]
-            let new_path = format!("{};{}", dir.display(), current_path);
+            let new_path = crate::zhudong::node_runtime::path_env_for_tool_binary(
+                &install.path,
+                &format!("{};{}", dir.display(), current_path),
+            );
             #[cfg(not(target_os = "windows"))]
-            let new_path = prepend_search_dir_to_path(dir, &current_path);
+            let new_path = crate::zhudong::node_runtime::path_os_for_tool_binary(
+                &install.path,
+                &prepend_search_dir_to_path(dir, &current_path),
+            );
 
             let output = run_probe_version_command(&install.path, &new_path);
 

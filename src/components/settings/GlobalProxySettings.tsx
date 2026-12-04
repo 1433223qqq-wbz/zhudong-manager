@@ -102,19 +102,30 @@ export function GlobalProxySettings() {
   }, [savedUrl]);
 
   const handleSave = async () => {
-    await setMutation.mutateAsync(fullUrl);
-    setDirty(false);
+    try {
+      await setMutation.mutateAsync(fullUrl);
+      setDirty(false);
+    } catch {
+      // Error toast is handled by useSetGlobalProxyUrl onError
+    }
   };
 
   const handleTest = async () => {
-    if (fullUrl) {
+    if (!fullUrl) return;
+    try {
       await testMutation.mutateAsync(fullUrl);
+    } catch {
+      // Error toast is handled by useTestProxy onError
     }
   };
 
   const handleScan = async () => {
-    const result = await scanMutation.mutateAsync();
-    setDetected(result);
+    try {
+      const result = await scanMutation.mutateAsync();
+      setDetected(result);
+    } catch {
+      // Error toast is handled by useScanProxies onError
+    }
   };
 
   const handleSelect = (proxyUrl: string) => {

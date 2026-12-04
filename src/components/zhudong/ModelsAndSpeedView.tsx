@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -90,16 +90,29 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     reachable: boolean;
     siteLatencyMs?: number | null;
     error?: string;
+    keyWarning?: string;
     keyLatencyMs?: number | null;
     modelCount?: number;
     checkedAt: string;
   } | null>(null);
+  const mountedRef = useRef(true);
+  const speedTestingRef = useRef(false);
+  const speedTestRunIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const sessionQuery = useZhudongSession();
   const session = sessionQuery.data;
 
   // Clear per-account speed test results whenever user / auth mode changes
   useEffect(() => {
+    speedTestRunIdRef.current += 1;
+    speedTestingRef.current = false;
     setSpeedResult(null);
   }, [
     session?.authenticated,
@@ -249,7 +262,42 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     });
   }, [models, search, vendorFilter, groupFilter]);
 
+  const handleRefreshPricing = async () => {
+    try {
+      const res = await pricingQuery.refetch();
+      if (!mountedRef.current) return;
+      if (res.error) {
+        toast.error("刷新模型价格失败", {
+          description: extractErrorMessage(res.error) || undefined,
+        });
+        return;
+      }
+      if (res.data?.source === "live") {
+        const modelCount = res.data.models.length;
+        const groupCount = res.data.groups.length;
+        toast.success("已同步站点实时定价目录", {
+          description:
+            modelCount > 0
+              ? `已获取 ${groupCount} 个分组与 ${modelCount} 个模型最新倍率`
+              : undefined,
+        });
+      } else {
+        toast.warning("实时价格拉取未成功，当前使用内置静态参考价", {
+          description: "请检查网络连接或稍后重试",
+        });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      toast.error("刷新模型价格失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
   const handleRunSpeedTest = async () => {
+    if (speedTestingRef.current) return;
+    const runId = ++speedTestRunIdRef.current;
+    speedTestingRef.current = true;
     try {
       const firstEnabledToken = tokensQuery.data?.items.find(
         (t) => t.status === 1 && Boolean(t.key),
@@ -267,47 +315,78 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
           : Promise.resolve(null),
       ]);
 
+      if (!mountedRef.current || speedTestRunIdRef.current !== runId) {
+        return;
+      }
+
       const statusData =
         statusRes.status === "fulfilled" ? statusRes.value.data : undefined;
+      const statusError =
+        statusRes.status === "fulfilled" && statusRes.value.error
+          ? extractErrorMessage(statusRes.value.error)
+          : statusRes.status === "rejected"
+            ? extractErrorMessage(statusRes.reason)
+            : undefined;
       const reachable = statusData?.reachable === true;
       const siteLatency = reachable ? (statusData?.latencyMs ?? null) : null;
-      const errorMsg =
-        statusData?.error ||
-        (statusRes.status === "rejected"
-          ? extractErrorMessage(statusRes.reason)
-          : undefined);
+      const errorMsg = statusData?.error || statusError;
       const keyRes = probeRes.status === "fulfilled" ? probeRes.value : null;
+      const keyProbeError =
+        shouldProbeKey && !keyRes?.valid
+          ? probeRes.status === "rejected"
+            ? extractErrorMessage(probeRes.reason) || "API Key 探测请求失败"
+            : keyRes?.message || "当前 API Key 鉴权未通过或不可用"
+          : undefined;
 
       setSpeedResult({
         reachable,
         siteLatencyMs: siteLatency,
         error: reachable ? undefined : errorMsg,
+        keyWarning: reachable ? keyProbeError : undefined,
         keyLatencyMs: keyRes?.valid ? keyRes.latencyMs : null,
         modelCount: keyRes?.valid ? keyRes.models?.length : undefined,
         checkedAt: new Date().toLocaleTimeString("zh-CN"),
       });
 
       if (reachable) {
-        toast.success(
-          siteLatency != null
-            ? `诛冬网关连通正常：延迟 ${siteLatency}ms`
-            : "诛冬网关连通正常",
-          {
-            description:
-              keyRes?.valid && keyRes.models.length > 0
-                ? `已探测到 ${keyRes.models.length} 个可用模型（密钥响应 ${keyRes.latencyMs}ms）`
-                : undefined,
-          },
-        );
+        if (shouldProbeKey && !keyRes?.valid) {
+          toast.warning(
+            siteLatency != null
+              ? `诛冬网关连通正常（${siteLatency}ms），但密钥探测未通过`
+              : "诛冬网关连通正常，但密钥探测未通过",
+            {
+              description: keyProbeError,
+            },
+          );
+        } else {
+          toast.success(
+            siteLatency != null
+              ? `诛冬网关连通正常：延迟 ${siteLatency}ms`
+              : "诛冬网关连通正常",
+            {
+              description:
+                keyRes?.valid && keyRes.models.length > 0
+                  ? `已探测到 ${keyRes.models.length} 个可用模型（密钥响应 ${keyRes.latencyMs}ms）`
+                  : undefined,
+            },
+          );
+        }
       } else {
         toast.error("诛冬网关不可达", {
           description: errorMsg || "请检查网络连接或本地代理配置",
         });
       }
     } catch (error) {
+      if (!mountedRef.current || speedTestRunIdRef.current !== runId) {
+        return;
+      }
       toast.error("测速失败", {
         description: extractErrorMessage(error) || undefined,
       });
+    } finally {
+      if (speedTestRunIdRef.current === runId) {
+        speedTestingRef.current = false;
+      }
     }
   };
 
@@ -337,7 +416,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
               variant="neutral"
               size="compact"
               disabled={pricingQuery.isFetching}
-              onClick={() => void pricingQuery.refetch()}
+              onClick={() => void handleRefreshPricing()}
             >
               <RefreshCw
                 className={cn(
@@ -410,13 +489,18 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                 )}
               </div>
               {speedResult?.checkedAt && (
-                <div className="border-s border-border ps-4 text-end">
+                <div
+                  className="border-s border-border ps-4 text-end"
+                  title={speedResult.keyWarning || undefined}
+                >
                   <div className="text-fg-3">上次实测</div>
                   <div className="font-mono text-[12px] text-fg-1">
                     {speedResult.checkedAt}
                     {speedResult.modelCount
                       ? ` · ${speedResult.modelCount} 模型`
-                      : ""}
+                      : speedResult.keyWarning
+                        ? " · 密钥未通过"
+                        : ""}
                   </div>
                 </div>
               )}
@@ -582,9 +666,17 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                                 variant="quiet"
                                 size="compact"
                                 onClick={() => {
-                                  void copyText(m.id).then(() =>
-                                    toast.success(`已复制模型 ID：${m.id}`),
-                                  );
+                                  void copyText(m.id)
+                                    .then(() =>
+                                      toast.success(`已复制模型 ID：${m.id}`),
+                                    )
+                                    .catch((error) => {
+                                      toast.error("复制失败", {
+                                        description:
+                                          extractErrorMessage(error) ||
+                                          undefined,
+                                      });
+                                    });
                                 }}
                               >
                                 <Copy className="h-3.5 w-3.5" />

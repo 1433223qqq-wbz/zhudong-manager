@@ -706,7 +706,7 @@ fn try_get_version_wsl(
     force_shell: Option<&str>,
     force_shell_flag: Option<&str>,
 ) -> ShellProbe {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     // 防御性断言：tool 只能是预定义的值
     debug_assert!(known_tool(tool).is_some(), "unexpected tool name: {tool}");
@@ -747,7 +747,17 @@ fn try_get_version_wsl(
     let output = Command::new("wsl.exe")
         .args(["-d", distro, "--", &shell, flag, &cmd])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())
+        .and_then(|child| {
+            wait_child_output(
+                child,
+                CommandDeadline::from_timeout(Some(INSTALL_PROBE_TIMEOUT)),
+            )
+        });
 
     match output {
         Ok(out) => {
@@ -786,6 +796,9 @@ fn try_get_version_wsl(
                     ))
                 }
             }
+        }
+        Err(e) if e.starts_with("Command timed out") => {
+            ShellProbe::NotFound(format!("[WSL:{distro}] {e}"))
         }
         Err(e) => ShellProbe::NotFound(format!("[WSL:{distro}] exec failed: {e}")),
     }

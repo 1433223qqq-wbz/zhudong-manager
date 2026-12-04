@@ -173,14 +173,8 @@ export function AutoFailoverConfigPanel({
         circuitErrorRateThreshold: raw.circuitErrorRateThreshold / 100,
         circuitMinRequests: raw.circuitMinRequests,
       });
-      toast.success(
-        t("proxy.autoFailover.configSaved", "自动故障转移配置已保存"),
-        { closeButton: true },
-      );
-    } catch (e) {
-      toast.error(
-        t("proxy.autoFailover.configSaveFailed", "保存失败") + ":" + String(e),
-      );
+    } catch {
+      // useUpdateAppProxyConfig already handles success and error toasts
     }
   };
 
@@ -211,7 +205,7 @@ export function AutoFailoverConfigPanel({
     );
   }
 
-  const isDisabled = disabled || updateConfig.isPending;
+  const isDisabled = disabled || updateConfig.isPending || !config;
 
   return (
     <div className="border-0 rounded-none shadow-none bg-transparent">

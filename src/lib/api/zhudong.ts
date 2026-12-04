@@ -401,6 +401,14 @@ export const zhudongApi = {
     });
   },
 
+  async onWebLoginCompleted(
+    handler: (payload: unknown) => void,
+  ): Promise<UnlistenFn> {
+    return await listen("zhudong-web-login-completed", (event) => {
+      handler(event.payload);
+    });
+  },
+
   async onSynced(handler: (payload: unknown) => void): Promise<UnlistenFn> {
     return await listen("zhudong-synced", (event) => {
       handler(event.payload);

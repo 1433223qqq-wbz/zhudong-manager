@@ -16,6 +16,7 @@ use super::types::{
     normalize_api_key, normalize_base_url, validate_same_origin_path, AccessTokenLoginInput,
     ApiKeyLoginInput, ZhudongLoginWindowResult, ZhudongSessionSnapshot, AUTH_CHANGED_EVENT,
     AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY, AUTH_MODE_WEB_SESSION, LOGIN_WINDOW_LABEL,
+    WEB_LOGIN_COMPLETED_EVENT,
 };
 use super::ZhudongState;
 
@@ -438,6 +439,7 @@ async fn poll_login_window(app: AppHandle, base_url: String, generation: u64) {
                     snapshot.user.as_ref().map(|u| u.id),
                 );
                 emit_auth_changed(&app, &snapshot);
+                let _ = app.emit(WEB_LOGIN_COMPLETED_EVENT, &snapshot);
                 let _ = webview.close();
                 return;
             }
@@ -594,21 +596,30 @@ pub async fn refresh_profile(
             if !probe.valid {
                 return Err(format!("API Key 状态异常：{}", probe.message));
             }
-            if state.current_session_generation() != session_gen {
-                let store_latest = state.store.clone();
-                return tauri::async_runtime::spawn_blocking(move || store_latest.snapshot())
-                    .await
-                    .map_err(|e| format!("读取本地会话失败: {e}"));
-            }
             let store_touch = state.store.clone();
-            let updated = tauri::async_runtime::spawn_blocking(move || {
-                store_touch.touch_last_synced(Some(quota_per_unit))
+            let session_gen_arc = state.session_generation.clone();
+            let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
+                store_touch.touch_last_synced_if_current(
+                    &session_gen_arc,
+                    session_gen,
+                    Some(quota_per_unit),
+                )
             })
             .await
             .map_err(|e| format!("更新同步时间任务失败: {e}"))?
             .map_err(|e| format!("更新同步时间失败: {e}"))?;
-            emit_auth_changed(app, &updated);
-            Ok(updated)
+            match maybe_updated {
+                Some(updated) => {
+                    emit_auth_changed(app, &updated);
+                    Ok(updated)
+                }
+                None => {
+                    let store_latest = state.store.clone();
+                    tauri::async_runtime::spawn_blocking(move || store_latest.snapshot())
+                        .await
+                        .map_err(|e| format!("读取本地会话失败: {e}"))
+                }
+            }
         }
         Some(AUTH_MODE_WEB_SESSION) => {
             let store_sec = state.store.clone();
@@ -631,23 +642,33 @@ pub async fn refresh_profile(
                     Ok((user, cookie2)) => {
                         persist_refreshed_cookie(state, session_gen, cookie2.or(refreshed_cookie))
                             .await;
-                        if state.current_session_generation() != session_gen {
-                            let store_latest = state.store.clone();
-                            return tauri::async_runtime::spawn_blocking(move || {
-                                store_latest.snapshot()
-                            })
-                            .await
-                            .map_err(|e| format!("读取本地会话失败: {e}"));
-                        }
                         let store_upd = state.store.clone();
-                        let updated = tauri::async_runtime::spawn_blocking(move || {
-                            store_upd.update_user_profile(user, Some(quota_per_unit))
+                        let session_gen_arc = state.session_generation.clone();
+                        let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
+                            store_upd.update_user_profile_if_current(
+                                &session_gen_arc,
+                                session_gen,
+                                user,
+                                Some(quota_per_unit),
+                            )
                         })
                         .await
                         .map_err(|e| format!("更新用户画像任务失败: {e}"))?
                         .map_err(|e| format!("更新用户画像失败: {e}"))?;
-                        emit_auth_changed(app, &updated);
-                        return Ok(updated);
+                        return match maybe_updated {
+                            Some(updated) => {
+                                emit_auth_changed(app, &updated);
+                                Ok(updated)
+                            }
+                            None => {
+                                let store_latest = state.store.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    store_latest.snapshot()
+                                })
+                                .await
+                                .map_err(|e| format!("读取本地会话失败: {e}"))
+                            }
+                        };
                     }
                     Err(web_err) => {
                         if let Some(token) = secrets.access_token {
@@ -662,31 +683,38 @@ pub async fn refresh_profile(
                             )
                             .await
                             {
-                                if state.current_session_generation() != session_gen {
-                                    let store_latest = state.store.clone();
-                                    return tauri::async_runtime::spawn_blocking(move || {
-                                        store_latest.snapshot()
+                                let store_promote = state.store.clone();
+                                let session_gen_arc = state.session_generation.clone();
+                                let promote_base = current.base_url.clone();
+                                let maybe_updated =
+                                    tauri::async_runtime::spawn_blocking(move || {
+                                        store_promote.promote_access_token_session_if_current(
+                                            &session_gen_arc,
+                                            session_gen,
+                                            &promote_base,
+                                            quota_per_unit,
+                                            &token,
+                                            user,
+                                        )
                                     })
                                     .await
-                                    .map_err(|e| format!("读取本地会话失败: {e}"));
-                                }
-                                state.bump_session_generation();
-                                let store_promote = state.store.clone();
-                                let promote_base = current.base_url.clone();
-                                let updated = tauri::async_runtime::spawn_blocking(move || {
-                                    store_promote.save_access_token_session(
-                                        &promote_base,
-                                        quota_per_unit,
-                                        &token,
-                                        user,
-                                    )
-                                })
-                                .await
-                                .map_err(|e| format!("提升为 Access Token 模式任务失败: {e}"))?
-                                .map_err(|e| format!("提升为 Access Token 模式失败: {e}"))?;
-                                log::info!("[ZhudongAuth] 网页 Cookie 已失效，已清理死 Cookie 并切换为 Access Token 模式");
-                                emit_auth_changed(app, &updated);
-                                return Ok(updated);
+                                    .map_err(|e| format!("提升为 Access Token 模式任务失败: {e}"))?
+                                    .map_err(|e| format!("提升为 Access Token 模式失败: {e}"))?;
+                                return match maybe_updated {
+                                    Some(updated) => {
+                                        log::info!("[ZhudongAuth] 网页 Cookie 已失效，已清理死 Cookie 并切换为 Access Token 模式");
+                                        emit_auth_changed(app, &updated);
+                                        Ok(updated)
+                                    }
+                                    None => {
+                                        let store_latest = state.store.clone();
+                                        tauri::async_runtime::spawn_blocking(move || {
+                                            store_latest.snapshot()
+                                        })
+                                        .await
+                                        .map_err(|e| format!("读取本地会话失败: {e}"))
+                                    }
+                                };
                             }
                         }
                         return Err(web_err);
@@ -701,17 +729,13 @@ pub async fn refresh_profile(
                 };
                 let (user, _) =
                     ZhudongClient::get_self(&current.base_url, &auth, quota_per_unit).await?;
-                if state.current_session_generation() != session_gen {
-                    let store_latest = state.store.clone();
-                    return tauri::async_runtime::spawn_blocking(move || store_latest.snapshot())
-                        .await
-                        .map_err(|e| format!("读取本地会话失败: {e}"));
-                }
-                state.bump_session_generation();
                 let store_promote = state.store.clone();
+                let session_gen_arc = state.session_generation.clone();
                 let promote_base = current.base_url.clone();
-                let updated = tauri::async_runtime::spawn_blocking(move || {
-                    store_promote.save_access_token_session(
+                let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
+                    store_promote.promote_access_token_session_if_current(
+                        &session_gen_arc,
+                        session_gen,
                         &promote_base,
                         quota_per_unit,
                         &token,
@@ -721,8 +745,18 @@ pub async fn refresh_profile(
                 .await
                 .map_err(|e| format!("提升为 Access Token 模式任务失败: {e}"))?
                 .map_err(|e| format!("提升为 Access Token 模式失败: {e}"))?;
-                emit_auth_changed(app, &updated);
-                return Ok(updated);
+                return match maybe_updated {
+                    Some(updated) => {
+                        emit_auth_changed(app, &updated);
+                        Ok(updated)
+                    }
+                    None => {
+                        let store_latest = state.store.clone();
+                        tauri::async_runtime::spawn_blocking(move || store_latest.snapshot())
+                            .await
+                            .map_err(|e| format!("读取本地会话失败: {e}"))
+                    }
+                };
             }
 
             Err("会话凭据已失效，请重新登录".to_string())
@@ -730,21 +764,31 @@ pub async fn refresh_profile(
         Some(AUTH_MODE_ACCESS_TOKEN) => {
             let (base_url, _, auth, resolved_gen) = resolve_account_auth(state).await?;
             let (user, _) = ZhudongClient::get_self(&base_url, &auth, quota_per_unit).await?;
-            if state.current_session_generation() != resolved_gen {
-                let store_latest = state.store.clone();
-                return tauri::async_runtime::spawn_blocking(move || store_latest.snapshot())
-                    .await
-                    .map_err(|e| format!("读取本地会话失败: {e}"));
-            }
             let store_upd = state.store.clone();
-            let updated = tauri::async_runtime::spawn_blocking(move || {
-                store_upd.update_user_profile(user, Some(quota_per_unit))
+            let session_gen_arc = state.session_generation.clone();
+            let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
+                store_upd.update_user_profile_if_current(
+                    &session_gen_arc,
+                    resolved_gen,
+                    user,
+                    Some(quota_per_unit),
+                )
             })
             .await
             .map_err(|e| format!("更新用户画像任务失败: {e}"))?
             .map_err(|e| format!("更新用户画像失败: {e}"))?;
-            emit_auth_changed(app, &updated);
-            Ok(updated)
+            match maybe_updated {
+                Some(updated) => {
+                    emit_auth_changed(app, &updated);
+                    Ok(updated)
+                }
+                None => {
+                    let store_latest = state.store.clone();
+                    tauri::async_runtime::spawn_blocking(move || store_latest.snapshot())
+                        .await
+                        .map_err(|e| format!("读取本地会话失败: {e}"))
+                }
+            }
         }
         _ => Ok(current),
     }

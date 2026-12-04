@@ -65,6 +65,20 @@ pub(super) async fn ensure_update_node(tool: &str) -> Result<(), String> {
     }
 }
 
+fn probe_node_semver_at(node: &Path) -> Option<String> {
+    let dir = node.parent()?;
+    #[cfg(not(target_os = "windows"))]
+    let path = prepend_search_dir_to_path(dir, &effective_path_os().unwrap_or_default());
+    #[cfg(target_os = "windows")]
+    let path = format!("{};{}", dir.display(), effective_path_string());
+    let output = run_probe_version_command(node, &path).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = decode_command_output(&output.stdout);
+    VERSION_RE.find(&text).map(|m| m.as_str().to_string())
+}
+
 /// 升级默认那处时用到的 node 版本：与锚定升级同源，先找安装旁边的 node，再按 PATH 找。
 /// 默认那处不由 node 运行（原生二进制、Homebrew 管、bun）时返回 None。
 fn update_node_version(tool: &str) -> Option<String> {
@@ -79,23 +93,34 @@ fn update_node_version(tool: &str) -> Option<String> {
         return None;
     }
 
-    let managed_node =
-        crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(&inst.path))
-            .then(crate::zhudong::node_runtime::managed_node_exe)
-            .filter(|node| node.is_file());
-
-    let sibling = managed_node.or_else(|| {
-        Path::new(&inst.path)
-            .parent()
-            .map(|dir| {
-                dir.join(if cfg!(target_os = "windows") {
-                    "node.exe"
-                } else {
-                    "node"
+    // 位于内置隔离 npm 前缀下的工具在升级时会自动把内置 Node 升级到 MANAGED_NODE_VERSION，
+    // 因此旧版内置 Node（如 22.14.0）不应阻止用户升级需要 Node 24+ 的工具（如 OpenClaw）。
+    if crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(&inst.path)) {
+        let managed_target = crate::zhudong::node_runtime::MANAGED_NODE_VERSION;
+        let managed_node = crate::zhudong::node_runtime::managed_node_exe();
+        let current = managed_node
+            .is_file()
+            .then(|| probe_node_semver_at(&managed_node))
+            .flatten();
+        return Some(
+            current
+                .filter(|ver| {
+                    compare_semver(ver, managed_target) == Some(std::cmp::Ordering::Greater)
                 })
+                .unwrap_or_else(|| managed_target.to_string()),
+        );
+    }
+
+    let sibling = Path::new(&inst.path)
+        .parent()
+        .map(|dir| {
+            dir.join(if cfg!(target_os = "windows") {
+                "node.exe"
+            } else {
+                "node"
             })
-            .filter(|node| node.is_file())
-    });
+        })
+        .filter(|node| node.is_file());
     let node = match sibling {
         Some(node) => node,
         None => resolve_path_default(
@@ -105,17 +130,7 @@ fn update_node_version(tool: &str) -> Option<String> {
         .ok()
         .flatten()?,
     };
-    let dir = node.parent()?;
-    #[cfg(not(target_os = "windows"))]
-    let path = prepend_search_dir_to_path(dir, &effective_path_os().unwrap_or_default());
-    #[cfg(target_os = "windows")]
-    let path = format!("{};{}", dir.display(), effective_path_string());
-    let output = run_probe_version_command(&node, &path).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = decode_command_output(&output.stdout);
-    VERSION_RE.find(&text).map(|m| m.as_str().to_string())
+    probe_node_semver_at(&node)
 }
 
 /// 读 `<package>@<version>` 的 `engines.node`。单个版本的元数据，不是整份 packument。

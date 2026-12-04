@@ -329,7 +329,12 @@ export function ZhudongShell({
   useEffect(() => {
     if (!externalNavRequest) return;
     if (lastHandledNonceRef.current === externalNavRequest.nonce) return;
-    if (navBlocked) return;
+    if (navBlocked) {
+      lastHandledNonceRef.current = externalNavRequest.nonce;
+      onExternalNavHandledRef.current?.();
+      toast.info("当前有进行中的安装或同步任务，请稍候切换页面");
+      return;
+    }
     lastHandledNonceRef.current = externalNavRequest.nonce;
     const req = externalNavRequest;
     const applyNav = () => {
@@ -502,7 +507,17 @@ export function ZhudongShell({
                       session?.authenticated ? "bg-success" : "bg-control-off",
                     )}
                   />
-                  <span>{authModeBadge}</span>
+                  {session?.authenticated ? (
+                    <span>{authModeBadge}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setLoginOpen(true)}
+                      className="text-left font-medium text-action-text hover:underline"
+                    >
+                      {authModeBadge}
+                    </button>
+                  )}
                 </div>
               </div>
               {session?.authenticated && (

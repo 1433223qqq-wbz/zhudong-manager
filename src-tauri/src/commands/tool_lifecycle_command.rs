@@ -149,17 +149,41 @@ fn qoder_install_unix(tool: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
+const POWERSHELL_INSTALLER_PRELUDE: &str = concat!(
+    "$ErrorActionPreference = 'Stop'; ",
+    "$ProgressPreference = 'SilentlyContinue'; ",
+    "[Net.ServicePointManager]::SecurityProtocol = ",
+    "[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; ",
+    "$__p = if ($env:HTTPS_PROXY) { $env:HTTPS_PROXY } ",
+    "elseif ($env:HTTP_PROXY) { $env:HTTP_PROXY } else { $null }; ",
+    "if ($__p) { try { $__u = [System.Uri]$__p; ",
+    "if ($__u.Scheme -eq 'http' -or $__u.Scheme -eq 'https') { ",
+    "$__w = New-Object System.Net.WebProxy(\"$($__u.Scheme)://$($__u.Host):$($__u.Port)\"); ",
+    "if ($__u.UserInfo) { $__c = $__u.UserInfo.Split(':', 2); ",
+    "$__w.Credentials = New-Object System.Net.NetworkCredential(",
+    "[System.Uri]::UnescapeDataString($__c[0]), ",
+    "$(if ($__c.Length -gt 1) { [System.Uri]::UnescapeDataString($__c[1]) } else { '' })) }; ",
+    "[System.Net.WebRequest]::DefaultWebProxy = $__w } } catch {} }; ",
+);
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_encoded_command(script: &str) -> String {
+    let full_script = format!("{POWERSHELL_INSTALLER_PRELUDE}{script}");
+    format!(
+        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
+        powershell_encoded_command(&full_script)
+    )
+}
+
+#[cfg(target_os = "windows")]
 fn qoder_install_windows_command(tool: &str) -> String {
     // 从 pwsh 启动的 GUI 会继承 PowerShell 7 的模块路径；Windows PowerShell 5.1 要先找到
     // 自己的 Utility（Get-FileHash）和 Archive。只改 installer 这个进程，用户的其余模块路径保留。
     let script = format!(
-        r#"$ErrorActionPreference = 'Stop'; $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"; irm {} | iex"#,
+        r#"$env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"; irm {} | iex"#,
         qoder_install_url(tool, true)
     );
-    format!(
-        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(&script)
-    )
+    windows_powershell_encoded_command(&script)
 }
 
 const AGY_INSTALL_UNIX: &str =
@@ -191,50 +215,32 @@ fn powershell_encoded_command(script: &str) -> String {
 
 #[cfg(target_os = "windows")]
 fn hermes_install_windows_command() -> String {
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(HERMES_INSTALL_WINDOWS_SCRIPT)
-    )
+    windows_powershell_encoded_command(HERMES_INSTALL_WINDOWS_SCRIPT)
 }
 
 #[cfg(target_os = "windows")]
 fn grok_install_windows_command() -> String {
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(GROK_INSTALL_WINDOWS_SCRIPT)
-    )
+    windows_powershell_encoded_command(GROK_INSTALL_WINDOWS_SCRIPT)
 }
 
 #[cfg(target_os = "windows")]
 fn agy_install_windows_command() -> String {
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(AGY_INSTALL_WINDOWS_SCRIPT)
-    )
+    windows_powershell_encoded_command(AGY_INSTALL_WINDOWS_SCRIPT)
 }
 
 #[cfg(target_os = "windows")]
 fn mcode_install_windows_command() -> String {
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(MCODE_INSTALL_WINDOWS_SCRIPT)
-    )
+    windows_powershell_encoded_command(MCODE_INSTALL_WINDOWS_SCRIPT)
 }
 
 #[cfg(target_os = "windows")]
 fn kimi_install_windows_command() -> String {
-    format!(
-        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(KIMI_INSTALL_WINDOWS_SCRIPT)
-    )
+    windows_powershell_encoded_command(KIMI_INSTALL_WINDOWS_SCRIPT)
 }
 
 #[cfg(target_os = "windows")]
 fn omp_install_windows_command() -> String {
-    format!(
-        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(OMP_INSTALL_WINDOWS_SCRIPT)
-    )
+    windows_powershell_encoded_command(OMP_INSTALL_WINDOWS_SCRIPT)
 }
 
 /// 重跑官方 installer 升级「脚本安装」那一处。显式传 `MCODE_INSTALL_DIR`，保证写回
@@ -254,10 +260,7 @@ pub(super) fn mcode_installer_update_command(install_root: &str) -> String {
         "$env:MCODE_INSTALL_DIR = '{}'; {MCODE_INSTALL_WINDOWS_SCRIPT}",
         install_root.replace('\'', "''")
     );
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(&script)
-    )
+    windows_powershell_encoded_command(&script)
 }
 
 /// 重跑 Kimi Code 官方 installer 升级原生安装那一处。显式传 `KIMI_INSTALL_DIR`，
@@ -277,10 +280,7 @@ pub(super) fn kimi_installer_update_command(install_root: &str) -> String {
         "$env:KIMI_INSTALL_DIR = '{}'; {KIMI_INSTALL_WINDOWS_SCRIPT}",
         install_root.replace('\'', "''")
     );
-    format!(
-        "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(&script)
-    )
+    windows_powershell_encoded_command(&script)
 }
 
 /// Codex 官方独立安装器（`install.sh` / `install.ps1`）装出的一处安装。
@@ -360,10 +360,7 @@ fn codex_installer_update_command(install: &CodexStandaloneInstall) -> String {
         script.push_str(&format!("$env:CODEX_HOME = '{}'; ", quote(home)));
     }
     script.push_str(CODEX_INSTALL_WINDOWS_SCRIPT);
-    format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
-        powershell_encoded_command(&script)
-    )
+    windows_powershell_encoded_command(&script)
 }
 
 #[cfg(target_os = "windows")]
@@ -1158,12 +1155,34 @@ fn prefers_official_update(tool: &str, shell: LifecycleCommandShell) -> bool {
 /// （实测用户原始错误即如此），强加该条件反而漏修真实缺包；对 npm 全局安装，uninstall+install
 /// 对各类损坏都是合理且不会更糟的修复。
 #[cfg(not(target_os = "windows"))]
+fn managed_npm_anchored_command(subcmd: &str, pkg_args: &str) -> Option<String> {
+    let npm = crate::zhudong::node_runtime::managed_npm_exe();
+    if !npm.is_file() {
+        return None;
+    }
+    let node_bin = crate::zhudong::node_runtime::managed_node_bin_dir();
+    let prefix = crate::zhudong::node_runtime::managed_npm_prefix();
+    Some(format!(
+        "PATH={}:\"$PATH\" {} {subcmd} --prefix {} {pkg_args}",
+        shell_single_quote(&node_bin.to_string_lossy()),
+        quote_path_if_spaced(&npm.to_string_lossy()),
+        quote_path_if_spaced(&prefix.to_string_lossy()),
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
 fn codex_repair_command(bin_path: &str, real: &str) -> Option<String> {
     // brew formula / cask（real 在 Cellar 或 Caskroom）→ 不归 npm 管，交回 anchored 走 brew upgrade。
     // 官方独立安装同理：`CODEX_INSTALL_DIR` 可以指到 Homebrew / nvm 的 bin 目录，入口来源
     // 会被判成 homebrew / nvm，但真身在 standalone 发布包里，交回 anchored 重跑 installer。
     if is_brew_managed_path(real) || codex_standalone_install(bin_path, real).is_some() {
         return None;
+    }
+    let pkg = "@openai/codex";
+    if crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(bin_path)) {
+        let uninstall = managed_npm_anchored_command("uninstall -g", pkg)?;
+        let install = managed_npm_anchored_command("i -g", &format!("{pkg}@latest"))?;
+        return Some(format!("{uninstall} || true; {install}"));
     }
     // 只认会落到 sibling npm 的 node 管理器来源；volta/bun/system/未知交回 anchored。
     if !matches!(
@@ -1172,7 +1191,6 @@ fn codex_repair_command(bin_path: &str, real: &str) -> Option<String> {
     ) {
         return None;
     }
-    let pkg = "@openai/codex";
     let uninstall = anchored_npm_command(bin_path, &format!("uninstall -g {pkg}"))?;
     let install = anchored_npm_command(bin_path, &format!("i -g {pkg}@latest"))?;
     Some(format!("{uninstall} || true; {install}"))
@@ -1213,6 +1231,13 @@ fn package_manager_anchored_command_from_paths(
     // omp 的 npm 包只能由 bun 运行：除 bun 外的 node 管理器装不出能跑的 omp。
     if tool == "omp" && source != "bun" {
         return None;
+    }
+    if crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(bin_path)) {
+        if let Some(cmd) =
+            managed_npm_anchored_command("i -g", &format!("{pkg}@latest{install_args}"))
+        {
+            return Some(cmd);
+        }
     }
     match source {
         "volta" => {
@@ -1344,6 +1369,15 @@ pub(super) fn anchored_command_from_paths(
                 update = format!("{}{update}", npm_scripts_env_prefix(pkg));
             }
         }
+        if crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(bin_path)) {
+            let node_bin = crate::zhudong::node_runtime::managed_node_bin_dir();
+            if node_bin.is_dir() {
+                update = format!(
+                    "PATH={}:\"$PATH\" {update}",
+                    shell_single_quote(&node_bin.to_string_lossy())
+                );
+            }
+        }
         return Some(match package_command {
             Some(fallback) => chain_update_commands(update, fallback, LifecycleCommandShell::Posix),
             None => update,
@@ -1362,6 +1396,20 @@ fn package_manager_anchored_command_from_paths(tool: &str, bin_path: &str) -> Op
         name: pkg,
         install_args,
     } = npm_package_for_install(tool, bin_path, bin_path)?;
+
+    if crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(bin_path)) {
+        let npm = crate::zhudong::node_runtime::managed_npm_exe();
+        if npm.is_file() {
+            let npm_compat = windows_shell_compatible_path(&npm);
+            let prefix_compat =
+                windows_shell_compatible_path(&crate::zhudong::node_runtime::managed_npm_prefix());
+            return Some(format!(
+                "{} i -g --prefix {} {pkg}@latest{install_args}",
+                win_quote_path_for_batch(&npm_compat.to_string_lossy()),
+                win_quote_path_for_batch(&prefix_compat.to_string_lossy()),
+            ));
+        }
+    }
 
     match infer_install_source(Path::new(bin_path)) {
         "volta" => {
@@ -1858,7 +1906,9 @@ mod tests {
                             panic!("{id}: PowerShell installer must use -EncodedCommand: {cmd}")
                         });
                         assert!(
-                            !prefix.contains("-Command") && !prefix.contains("pip"),
+                            prefix.contains("-NonInteractive")
+                                && !prefix.contains("-Command")
+                                && !prefix.contains("pip"),
                             "{id}: PowerShell prefix invalid: {cmd}"
                         );
                     } else {
@@ -2093,6 +2143,55 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    #[serial_test::serial]
+    fn posix_managed_npm_prefix_anchors_updates_with_explicit_prefix() {
+        let _home = crate::test_support::TempUserHome::new();
+        let prefix = crate::zhudong::node_runtime::managed_npm_prefix();
+        let npm_bin_dir = crate::zhudong::node_runtime::managed_npm_global_bin_dir();
+        let node_bin_dir = crate::zhudong::node_runtime::managed_node_bin_dir();
+        let managed_npm = crate::zhudong::node_runtime::managed_npm_exe();
+        std::fs::create_dir_all(&npm_bin_dir).unwrap();
+        std::fs::create_dir_all(&node_bin_dir).unwrap();
+        std::fs::write(&managed_npm, "#!/bin/sh\n").unwrap();
+
+        let node_bin_q = shell_single_quote(&node_bin_dir.to_string_lossy());
+        let npm_q = quote_path_if_spaced(&managed_npm.to_string_lossy());
+        let prefix_q = quote_path_if_spaced(&prefix.to_string_lossy());
+
+        let codex_bin = npm_bin_dir.join("codex");
+        let codex_real = prefix.join("lib/node_modules/@openai/codex/bin/codex.js");
+        let expected_codex = format!(
+            "PATH={node_bin_q}:\"$PATH\" {npm_q} i -g --prefix {prefix_q} @openai/codex@latest"
+        );
+        assert_eq!(
+            anchored_command_from_paths(
+                "codex",
+                &codex_bin.to_string_lossy(),
+                &codex_real.to_string_lossy(),
+            )
+            .as_deref(),
+            Some(expected_codex.as_str())
+        );
+
+        let openclaw_bin = npm_bin_dir.join("openclaw");
+        let openclaw_real = prefix.join("lib/node_modules/openclaw/openclaw.mjs");
+        let openclaw_q = quote_path_if_spaced(&openclaw_bin.to_string_lossy());
+        let expected_openclaw = format!(
+            "PATH={node_bin_q}:\"$PATH\" {openclaw_q} update --yes || PATH={node_bin_q}:\"$PATH\" {npm_q} i -g --prefix {prefix_q} openclaw@latest"
+        );
+        assert_eq!(
+            anchored_command_from_paths(
+                "openclaw",
+                &openclaw_bin.to_string_lossy(),
+                &openclaw_real.to_string_lossy(),
+            )
+            .as_deref(),
+            Some(expected_openclaw.as_str())
+        );
+    }
+
     #[cfg(target_os = "windows")]
     mod windows {
         use super::super::*;
@@ -2231,9 +2330,10 @@ mod tests {
             assert!(!mcode.contains("npm"), "{mcode}");
 
             let mcode_quoted = mcode_installer_update_command(r"C:\Users\o'brien\.minimax-code");
-            let expected_mcode = powershell_encoded_command(
-                "$env:MCODE_INSTALL_DIR = 'C:\\Users\\o''brien\\.minimax-code'; irm https://filecdn.minimax.chat/public/install.ps1 | iex",
-            );
+            let expected_mcode = powershell_encoded_command(&format!(
+                "{POWERSHELL_INSTALLER_PRELUDE}$env:MCODE_INSTALL_DIR = 'C:\\Users\\o''brien\\.minimax-code'; irm https://filecdn.minimax.chat/public/install.ps1 | iex"
+            ));
+            assert!(mcode_quoted.contains("-NonInteractive"), "{mcode_quoted}");
             assert_eq!(
                 mcode_quoted.split_once("-EncodedCommand ").map(|(_, e)| e),
                 Some(expected_mcode.as_str())
@@ -2242,14 +2342,52 @@ mod tests {
             let codex_bin = r"C:\Users\o'brien\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe";
             let codex_real = r"\\?\C:\Users\o'brien\.codex\packages\standalone\releases\0.157.0-x86_64-pc-windows-msvc\bin\codex.exe";
             let codex = anchored_command_from_paths("codex", codex_bin, codex_real).unwrap();
-            let expected_codex = powershell_encoded_command(
-                "$env:CODEX_NON_INTERACTIVE = '1'; $env:CODEX_INSTALL_DIR = 'C:\\Users\\o''brien\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin'; $env:CODEX_HOME = 'C:\\Users\\o''brien\\.codex'; irm https://chatgpt.com/codex/install.ps1 | iex",
-            );
+            let expected_codex = powershell_encoded_command(&format!(
+                "{POWERSHELL_INSTALLER_PRELUDE}$env:CODEX_NON_INTERACTIVE = '1'; $env:CODEX_INSTALL_DIR = 'C:\\Users\\o''brien\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin'; $env:CODEX_HOME = 'C:\\Users\\o''brien\\.codex'; irm https://chatgpt.com/codex/install.ps1 | iex"
+            ));
+            assert!(codex.contains("-NonInteractive"), "{codex}");
             assert_eq!(
                 codex.split_once("-EncodedCommand ").map(|(_, e)| e),
                 Some(expected_codex.as_str())
             );
             assert!(!codex.contains("npm"), "{codex}");
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn windows_managed_npm_prefix_anchors_updates_with_explicit_prefix() {
+            let _home = crate::test_support::TempUserHome::new();
+            let prefix = crate::zhudong::node_runtime::managed_npm_prefix();
+            let managed_npm = crate::zhudong::node_runtime::managed_npm_exe();
+            std::fs::create_dir_all(&prefix).unwrap();
+            std::fs::create_dir_all(managed_npm.parent().unwrap()).unwrap();
+            std::fs::write(&managed_npm, "@echo off\r\n").unwrap();
+
+            let npm_compat = windows_shell_compatible_path(&managed_npm);
+            let npm_q = win_quote_path_for_batch(&npm_compat.to_string_lossy());
+            let prefix_compat = windows_shell_compatible_path(&prefix);
+            let prefix_q = win_quote_path_for_batch(&prefix_compat.to_string_lossy());
+
+            let codex_bin = prefix.join("codex.cmd");
+            std::fs::write(&codex_bin, "").unwrap();
+            let codex_str = codex_bin.to_string_lossy().into_owned();
+            let expected_codex = format!("{npm_q} i -g --prefix {prefix_q} @openai/codex@latest");
+            assert_eq!(
+                anchored_command_from_paths("codex", &codex_str, &codex_str).as_deref(),
+                Some(expected_codex.as_str())
+            );
+
+            let openclaw_bin = prefix.join("openclaw.cmd");
+            std::fs::write(&openclaw_bin, "").unwrap();
+            let openclaw_str = openclaw_bin.to_string_lossy().into_owned();
+            let expected_openclaw = format!(
+                "{} update --yes || call {npm_q} i -g --prefix {prefix_q} openclaw@latest",
+                win_quote_path_for_batch(&openclaw_str)
+            );
+            assert_eq!(
+                anchored_command_from_paths("openclaw", &openclaw_str, &openclaw_str).as_deref(),
+                Some(expected_openclaw.as_str())
+            );
         }
 
         #[test]

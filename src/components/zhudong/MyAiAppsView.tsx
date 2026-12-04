@@ -248,17 +248,29 @@ export function MyAiAppsView({
   >({});
 
   const [deleteTarget, setDeleteTarget] = useState<ZhudongToken | null>(null);
-  const [injectingKey, setInjectingKey] = useState<string | null>(null);
-  const [deactivatingKey, setDeactivatingKey] = useState<string | null>(null);
+  const [injectingKeys, setInjectingKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [deactivatingKeys, setDeactivatingKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [quickCreating, setQuickCreating] = useState(false);
   const [launchingTerminal, setLaunchingTerminal] = useState(false);
   const [probingGateway, setProbingGateway] = useState(false);
+
+  const userTouchedProxyAppsRef = useRef<Set<AppId>>(new Set());
+  const deletingRef = useRef(false);
+  const createSubmittingRef = useRef(false);
+  const batchSubmittingRef = useRef(false);
+  const injectingKeysRef = useRef<Set<string>>(new Set());
+  const deactivatingKeysRef = useRef<Set<string>>(new Set());
 
   // Clear per-account ephemeral selections and targets whenever user / auth state changes
   useEffect(() => {
     setSelectedModels({});
     setDeleteTarget(null);
     setBatchTokenByApp({});
+    userTouchedProxyAppsRef.current.clear();
   }, [
     session?.authenticated,
     session?.authMode,
@@ -430,11 +442,18 @@ export function MyAiAppsView({
           : hasUnmatchedActiveZhudongProvider)));
 
   const currentAppActionPrefix = `${selectedApp.id}:`;
+  const hasPendingInjectCurrentApp = Array.from(injectingKeys).some((key) =>
+    key.startsWith(currentAppActionPrefix),
+  );
+  const hasPendingDeactivateCurrentApp = Array.from(deactivatingKeys).some(
+    (key) => key.startsWith(currentAppActionPrefix),
+  );
   const anyActionPendingCurrentApp =
-    Boolean(injectingKey?.startsWith(currentAppActionPrefix)) ||
-    Boolean(deactivatingKey?.startsWith(currentAppActionPrefix)) ||
+    hasPendingInjectCurrentApp ||
+    hasPendingDeactivateCurrentApp ||
     quickCreating ||
-    switchOfficialMutation.isPending;
+    switchOfficialMutation.isPending ||
+    batchInjectMutation.isPending;
 
   const primaryRecommendedGroup =
     selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name;
@@ -448,6 +467,10 @@ export function MyAiAppsView({
   const selectedToolInfo = selectedApp.toolName
     ? toolVersionByName.get(selectedApp.toolName)
     : undefined;
+  const selectedToolDetecting = Boolean(
+    selectedApp.toolName && installReports === null && !selectedToolInfo,
+  );
+  const selectedToolBroken = Boolean(selectedToolInfo?.installed_but_broken);
   const selectedToolInstalled = Boolean(
     (selectedToolInfo?.version && !selectedToolInfo.installed_but_broken) ||
       (!selectedToolInfo?.installed_but_broken &&
@@ -500,6 +523,9 @@ export function MyAiAppsView({
       !appModeQuery.data ||
       appModeQuery.isPlaceholderData
     ) {
+      return;
+    }
+    if (userTouchedProxyAppsRef.current.has(selectedAppId)) {
       return;
     }
     const isRouted =
@@ -555,6 +581,7 @@ export function MyAiAppsView({
 
   const handleCreateTokenSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (createSubmittingRef.current || createTokenMutation.isPending) return;
     const name = newTokenName.trim();
     if (!name) {
       toast.error("请输入密钥名称");
@@ -568,6 +595,7 @@ export function MyAiAppsView({
           Math.round((Number.isFinite(cny) ? cny : 10) * quotaPerUnit),
         );
 
+    createSubmittingRef.current = true;
     try {
       const created = await createTokenMutation.mutateAsync({
         name,
@@ -589,6 +617,8 @@ export function MyAiAppsView({
       toast.error("创建密钥失败", {
         description: extractErrorMessage(error) || undefined,
       });
+    } finally {
+      createSubmittingRef.current = false;
     }
   };
 
@@ -597,31 +627,33 @@ export function MyAiAppsView({
       onOpenLogin();
       return;
     }
+    const targetApp = selectedApp;
     setQuickCreating(true);
     try {
       const created = await createTokenMutation.mutateAsync({
-        name: `${selectedApp.shortName}-${primaryRecommendedGroup.slice(0, 12)}`,
+        name: `${targetApp.shortName}-${primaryRecommendedGroup.slice(0, 12)}`,
         group: primaryRecommendedGroup,
         unlimitedQuota: true,
         expiredTime: -1,
       });
       const group = created.group || primaryRecommendedGroup;
       const model =
-        getModelOptionsFor(selectedApp, group)[0] ?? selectedApp.defaultModel;
+        getModelOptionsFor(targetApp, group)[0] ?? targetApp.defaultModel;
       const result = await injectMutation.mutateAsync({
-        app: selectedApp.id,
+        app: targetApp.id,
         tokenId: created.id > 0 ? created.id : null,
         apiKey: created.key,
         tokenName: created.name,
         group,
         model,
-        apiFormat: deriveApiFormat(selectedApp.id, model),
+        apiFormat: deriveApiFormat(targetApp.id, model),
         activate: true,
         enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
       });
+      userTouchedProxyAppsRef.current.delete(targetApp.id);
       toast.success(
         result.configSummary ||
-          `已自动创建「${primaryRecommendedGroup}」密钥并启用到 ${selectedApp.name}`,
+          `已自动创建「${primaryRecommendedGroup}」密钥并启用到 ${targetApp.name}`,
       );
     } catch (error) {
       toast.error("一键创建并接入失败", {
@@ -634,8 +666,23 @@ export function MyAiAppsView({
 
   const handleInjectToken = async (token: ZhudongToken, model: string) => {
     const targetApp = selectedApp;
+    const prefix = `${targetApp.id}:`;
+    if (
+      Array.from(injectingKeysRef.current).some((k) => k.startsWith(prefix)) ||
+      Array.from(deactivatingKeysRef.current).some((k) =>
+        k.startsWith(prefix),
+      ) ||
+      batchSubmittingRef.current
+    ) {
+      return;
+    }
     const keyId = `${targetApp.id}:tok-${token.id}`;
-    setInjectingKey(keyId);
+    injectingKeysRef.current.add(keyId);
+    setInjectingKeys((prev) => {
+      const next = new Set(prev);
+      next.add(keyId);
+      return next;
+    });
     try {
       const result = await injectMutation.mutateAsync({
         app: targetApp.id,
@@ -648,6 +695,7 @@ export function MyAiAppsView({
         activate: true,
         enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
       });
+      userTouchedProxyAppsRef.current.delete(targetApp.id);
       toast.success(
         result.configSummary ||
           `已将「${token.name}」同步并启用至 ${targetApp.name}`,
@@ -657,16 +705,37 @@ export function MyAiAppsView({
         description: extractErrorMessage(error) || undefined,
       });
     } finally {
-      setInjectingKey((prev) => (prev === keyId ? null : prev));
+      injectingKeysRef.current.delete(keyId);
+      setInjectingKeys((prev) => {
+        if (!prev.has(keyId)) return prev;
+        const next = new Set(prev);
+        next.delete(keyId);
+        return next;
+      });
     }
   };
 
   const handleDeactivateToken = async (token?: ZhudongToken) => {
     const targetApp = selectedApp;
+    const prefix = `${targetApp.id}:`;
+    if (
+      Array.from(injectingKeysRef.current).some((k) => k.startsWith(prefix)) ||
+      Array.from(deactivatingKeysRef.current).some((k) =>
+        k.startsWith(prefix),
+      ) ||
+      batchSubmittingRef.current
+    ) {
+      return;
+    }
     const keyId = token
       ? `${targetApp.id}:tok-${token.id}`
       : `${targetApp.id}:__active__`;
-    setDeactivatingKey(keyId);
+    deactivatingKeysRef.current.add(keyId);
+    setDeactivatingKeys((prev) => {
+      const next = new Set(prev);
+      next.add(keyId);
+      return next;
+    });
     try {
       const result = await deactivateMutation.mutateAsync({
         app: targetApp.id,
@@ -676,6 +745,7 @@ export function MyAiAppsView({
             : `zhudong-quick-${targetApp.id}`
           : undefined,
       });
+      userTouchedProxyAppsRef.current.delete(targetApp.id);
       toast.success(
         result.configSummary ||
           (targetApp.supportsOfficialSwitch
@@ -687,15 +757,23 @@ export function MyAiAppsView({
         description: extractErrorMessage(error) || undefined,
       });
     } finally {
-      setDeactivatingKey((prev) => (prev === keyId ? null : prev));
+      deactivatingKeysRef.current.delete(keyId);
+      setDeactivatingKeys((prev) => {
+        if (!prev.has(keyId)) return prev;
+        const next = new Set(prev);
+        next.delete(keyId);
+        return next;
+      });
     }
   };
 
   const handleSwitchOfficial = async () => {
+    const targetApp = selectedApp;
     try {
-      const result = await switchOfficialMutation.mutateAsync(selectedApp.id);
+      const result = await switchOfficialMutation.mutateAsync(targetApp.id);
+      userTouchedProxyAppsRef.current.delete(targetApp.id);
       toast.success(
-        result.configSummary || `${selectedApp.name} 已还原至官方账号配置`,
+        result.configSummary || `${targetApp.name} 已还原至官方账号配置`,
       );
     } catch (error) {
       toast.error("切回官方账号失败", {
@@ -703,6 +781,28 @@ export function MyAiAppsView({
       });
     }
   };
+
+  useEffect(() => {
+    if (!batchOpen || enabledTokens.length === 0) return;
+    const enabledIds = new Set(enabledTokens.map((t) => t.id));
+    setBatchTokenByApp((prev) => {
+      let changed = false;
+      const next: Partial<Record<AppId, number>> = { ...prev };
+      for (const app of ZHUDONG_APPS) {
+        const existing = next[app.id];
+        if (existing === undefined || !enabledIds.has(existing)) {
+          const match =
+            enabledTokens.find((t) => isRecommendedGroup(t.group, app)) ??
+            enabledTokens[0];
+          if (match) {
+            next[app.id] = match.id;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [batchOpen, enabledTokens]);
 
   const handleOpenBatchModal = () => {
     if (!isAuthenticated) {
@@ -724,6 +824,7 @@ export function MyAiAppsView({
   };
 
   const handleConfirmBatchInject = async () => {
+    if (batchSubmittingRef.current || batchInjectMutation.isPending) return;
     if (batchSelectedApps.length === 0) {
       toast.warning("请至少选择一个要配置的 AI 应用");
       return;
@@ -759,6 +860,7 @@ export function MyAiAppsView({
       return;
     }
 
+    batchSubmittingRef.current = true;
     try {
       const results = await batchInjectMutation.mutateAsync(requests);
       const okCount = results.filter(
@@ -772,6 +874,8 @@ export function MyAiAppsView({
       toast.error("一键全家桶配置失败", {
         description: extractErrorMessage(error) || undefined,
       });
+    } finally {
+      batchSubmittingRef.current = false;
     }
   };
 
@@ -831,15 +935,18 @@ export function MyAiAppsView({
   };
 
   const handleDeleteToken = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deletingRef.current) return;
+    const target = deleteTarget;
+    deletingRef.current = true;
     try {
-      await deleteTokenMutation.mutateAsync(deleteTarget.id);
-      toast.success(`已删除密钥「${deleteTarget.name}」`);
+      await deleteTokenMutation.mutateAsync(target.id);
+      toast.success(`已删除密钥「${target.name}」`);
     } catch (error) {
       toast.error("删除密钥失败", {
         description: extractErrorMessage(error) || undefined,
       });
     } finally {
+      deletingRef.current = false;
       setDeleteTarget(null);
     }
   };
@@ -863,7 +970,15 @@ export function MyAiAppsView({
               type="button"
               variant="quiet"
               size="compact"
-              onClick={() => void settingsApi.openExternal(ZHUDONG_DOCS_URL)}
+              onClick={() => {
+                void settingsApi
+                  .openExternal(ZHUDONG_DOCS_URL)
+                  .catch((error) => {
+                    toast.error("打开官网文档失败", {
+                      description: extractErrorMessage(error) || undefined,
+                    });
+                  });
+              }}
               className="hidden lg:inline-flex"
             >
               <BookOpen className="h-3.5 w-3.5" />
@@ -964,10 +1079,16 @@ export function MyAiAppsView({
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-3">
                         {app.toolName ? (
-                          isInstalled ? (
+                          toolVer?.installed_but_broken ? (
+                            <span className="font-medium text-warning-text">
+                              CLI 异常
+                            </span>
+                          ) : isInstalled ? (
                             <span className="font-medium text-success-text">
                               已安装
                             </span>
+                          ) : installReports === null && !toolVer ? (
+                            <span>检测 CLI...</span>
                           ) : (
                             <span>未检测 CLI</span>
                           )
@@ -1041,18 +1162,27 @@ export function MyAiAppsView({
                     type="button"
                     variant="neutral"
                     size="compact"
-                    disabled={Boolean(selectedToolBusyAction)}
+                    disabled={
+                      Boolean(selectedToolBusyAction) || selectedToolDetecting
+                    }
                     title={
-                      selectedToolNodeGap
-                        ? `需要 Node ${selectedToolNodeGap.required}（当前 ${selectedToolNodeGap.current}），点击前往工具安装中心查看`
-                        : selectedToolDesktopManaged
-                          ? "由 OpenCode Desktop 管理更新，点击前往工具安装中心查看"
-                          : selectedToolInstalled && !selectedToolUpdatable
-                            ? "已是最新或已安装，点击前往工具安装中心管理"
-                            : undefined
+                      selectedToolDetecting
+                        ? "正在检测本机 CLI 安装状态"
+                        : selectedToolBroken
+                          ? "检测到 CLI 安装异常或无法运行，点击前往工具安装中心排查"
+                          : selectedToolNodeGap
+                            ? `需要 Node ${selectedToolNodeGap.required}（当前 ${selectedToolNodeGap.current}），点击前往工具安装中心查看`
+                            : selectedToolDesktopManaged
+                              ? "由 OpenCode Desktop 管理更新，点击前往工具安装中心查看"
+                              : selectedToolInstalled && !selectedToolUpdatable
+                                ? "已是最新或已安装，点击前往工具安装中心管理"
+                                : undefined
                     }
                     onClick={() => {
-                      if (selectedToolUpdatable) {
+                      if (selectedToolDetecting) return;
+                      if (selectedToolBroken) {
+                        onNavigateTools();
+                      } else if (selectedToolUpdatable) {
                         void handleRunToolAction(
                           [selectedApp.toolName!],
                           "update",
@@ -1067,8 +1197,10 @@ export function MyAiAppsView({
                       }
                     }}
                   >
-                    {selectedToolBusyAction ? (
+                    {selectedToolBusyAction || selectedToolDetecting ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : selectedToolBroken ? (
+                      <AlertTriangle className="h-3.5 w-3.5 text-warning-text" />
                     ) : selectedToolUpdatable ? (
                       <ArrowUpCircle className="h-3.5 w-3.5 text-action-text" />
                     ) : selectedToolInstalled ? (
@@ -1078,19 +1210,23 @@ export function MyAiAppsView({
                     )}
                     {selectedToolBusyAction
                       ? "处理中..."
-                      : selectedToolUpdatable
-                        ? `升级 CLI (${selectedToolInfo?.latest_version})`
-                        : selectedToolInstalled
-                          ? selectedToolNodeGap
-                            ? `CLI v${selectedToolInfo?.version} (需升级 Node)`
-                            : selectedToolDesktopManaged
-                              ? selectedToolInfo?.version
-                                ? `CLI v${selectedToolInfo.version} (桌面端管理)`
-                                : "已安装 CLI (桌面端管理)"
-                              : selectedToolInfo?.version
-                                ? `CLI v${selectedToolInfo.version}`
-                                : "已安装 CLI"
-                          : "安装 CLI"}
+                      : selectedToolDetecting
+                        ? "检测 CLI..."
+                        : selectedToolBroken
+                          ? "CLI 异常"
+                          : selectedToolUpdatable
+                            ? `升级 CLI (${selectedToolInfo?.latest_version})`
+                            : selectedToolInstalled
+                              ? selectedToolNodeGap
+                                ? `CLI v${selectedToolInfo?.version} (需升级 Node)`
+                                : selectedToolDesktopManaged
+                                  ? selectedToolInfo?.version
+                                    ? `CLI v${selectedToolInfo.version} (桌面端管理)`
+                                    : "已安装 CLI (桌面端管理)"
+                                  : selectedToolInfo?.version
+                                    ? `CLI v${selectedToolInfo.version}`
+                                    : "已安装 CLI"
+                              : "安装 CLI"}
                   </Button>
                 )}
 
@@ -1140,7 +1276,7 @@ export function MyAiAppsView({
                     onClick={() => void handleDeactivateToken()}
                     className="text-danger-text hover:bg-danger-soft"
                   >
-                    {deactivatingKey === `${selectedApp.id}:__active__` ? (
+                    {deactivatingKeys.has(`${selectedApp.id}:__active__`) ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <PowerOff className="h-3.5 w-3.5" />
@@ -1204,20 +1340,36 @@ export function MyAiAppsView({
                 </span>
               </div>
 
-              {supportsLocalProxy && (
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-control border border-border bg-surface px-2.5 py-1 text-caption">
+              {supportsLocalProxy && isAuthenticated && (
+                <label
+                  title="勾选后将在点击下方「启用」或「更新」时经由本地反代路由转发请求"
+                  className={cn(
+                    "inline-flex items-center gap-2 rounded-control border border-border bg-surface px-2.5 py-1 text-caption",
+                    anyActionPendingCurrentApp
+                      ? "cursor-not-allowed opacity-60"
+                      : "cursor-pointer",
+                  )}
+                >
                   <Switch
                     size="sm"
+                    disabled={!isAuthenticated || anyActionPendingCurrentApp}
                     checked={localProxyEnabled}
-                    onCheckedChange={(checked) =>
+                    onCheckedChange={(checked) => {
+                      userTouchedProxyAppsRef.current.add(selectedAppId);
                       setProxyModeByApp((prev) => ({
                         ...prev,
                         [selectedAppId]: checked,
-                      }))
-                    }
+                      }));
+                      if (currentAppSync?.isActive) {
+                        toast.info("已切换路由选项，点击下方「更新」即可生效");
+                      }
+                    }}
                   />
                   <span className="font-medium text-fg-1">
-                    经由本地反代路由
+                    启用时经由本地反代
+                  </span>
+                  <span className="hidden text-[11px] text-fg-3 sm:inline">
+                    （点击启用/更新生效）
                   </span>
                 </label>
               )}
@@ -1397,8 +1549,8 @@ export function MyAiAppsView({
                       const quotaLabel = token.unlimitedQuota
                         ? "无限额度"
                         : `剩余 ${formatCny(token.remainCny)}`;
-                      const busyThis = injectingKey === cardKey;
-                      const busyDeactivate = deactivatingKey === cardKey;
+                      const busyThis = injectingKeys.has(cardKey);
+                      const busyDeactivate = deactivatingKeys.has(cardKey);
 
                       return (
                         <div
@@ -1635,8 +1787,22 @@ export function MyAiAppsView({
       </div>
 
       {/* Create New Group Token Modal */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="max-w-md">
+      <Dialog
+        open={createOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && createTokenMutation.isPending) return;
+          setCreateOpen(nextOpen);
+        }}
+      >
+        <DialogContent
+          className="max-w-md"
+          onInteractOutside={(e) => {
+            if (createTokenMutation.isPending) e.preventDefault();
+          }}
+          onEscapeKeyDown={(e) => {
+            if (createTokenMutation.isPending) e.preventDefault();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>新建诛冬分组密钥</DialogTitle>
             <DialogDescription>
@@ -1719,6 +1885,7 @@ export function MyAiAppsView({
               <Button
                 type="button"
                 variant="neutral"
+                disabled={createTokenMutation.isPending}
                 onClick={() => setCreateOpen(false)}
               >
                 取消
@@ -1739,8 +1906,22 @@ export function MyAiAppsView({
       </Dialog>
 
       {/* One-Click Batch Inject Modal */}
-      <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
-        <DialogContent className="max-w-xl">
+      <Dialog
+        open={batchOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && batchInjectMutation.isPending) return;
+          setBatchOpen(nextOpen);
+        }}
+      >
+        <DialogContent
+          className="max-w-xl"
+          onInteractOutside={(e) => {
+            if (batchInjectMutation.isPending) e.preventDefault();
+          }}
+          onEscapeKeyDown={(e) => {
+            if (batchInjectMutation.isPending) e.preventDefault();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>一键全家桶配置</DialogTitle>
             <DialogDescription>
@@ -1749,6 +1930,33 @@ export function MyAiAppsView({
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[55vh] space-y-2 overflow-y-auto px-6 py-1">
+            {!tokensQuery.isLoading && enabledTokens.length === 0 && (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 px-3.5 py-2.5 text-caption">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-fg-1">
+                    当前暂无可用的已启用 API 密钥
+                  </div>
+                  <div className="text-fg-2">
+                    请先创建一把分组密钥，或检查账户密钥是否已启用。
+                  </div>
+                </div>
+                {isAccountLoggedIn && (
+                  <Button
+                    type="button"
+                    variant="solid"
+                    size="compact"
+                    disabled={batchInjectMutation.isPending}
+                    onClick={() => {
+                      setBatchOpen(false);
+                      handleOpenCreateModal();
+                    }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    立即新建密钥
+                  </Button>
+                )}
+              </div>
+            )}
             {ZHUDONG_APPS.map((app) => {
               const checked = batchSelectedApps.includes(app.id);
               return (
@@ -1824,6 +2032,7 @@ export function MyAiAppsView({
             <Button
               type="button"
               variant="neutral"
+              disabled={batchInjectMutation.isPending}
               onClick={() => setBatchOpen(false)}
             >
               取消
@@ -1858,8 +2067,13 @@ export function MyAiAppsView({
         }
         variant="destructive"
         confirmText="确认删除"
+        pending={deleteTokenMutation.isPending}
         onConfirm={() => void handleDeleteToken()}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          if (!deleteTokenMutation.isPending) {
+            setDeleteTarget(null);
+          }
+        }}
       />
 
       {/* CLI Upgrade Confirmation if triggered from MyAiAppsView */}

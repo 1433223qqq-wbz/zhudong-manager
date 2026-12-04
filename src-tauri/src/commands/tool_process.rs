@@ -31,7 +31,7 @@ pub(crate) fn terminate_child_tree(child: &mut std::process::Child) -> bool {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let status = Command::new("taskkill")
+    let status = Command::new(crate::zhudong::node_runtime::system32_exe("taskkill.exe"))
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
@@ -214,10 +214,14 @@ pub(crate) fn run_detected_tool_command_with_timeout(
             .parent()
             .ok_or_else(|| format!("Invalid {tool} executable path"))?;
         let current_path = effective_path_string();
+        let new_path = crate::zhudong::node_runtime::path_env_for_tool_binary(
+            &tool_path,
+            &format!("{};{current_path}", dir.display()),
+        );
         run_windows_tool_command_capture(
             &tool_path,
             args,
-            &format!("{};{current_path}", dir.display()),
+            &new_path,
             deadline,
             extra_env,
             working_dir,
@@ -281,7 +285,10 @@ pub(crate) fn detected_tool_command(
         let dir = tool_path
             .parent()
             .ok_or_else(|| format!("Invalid {tool} executable path"))?;
-        let new_path = format!("{};{}", dir.display(), effective_path_string());
+        let new_path = crate::zhudong::node_runtime::path_env_for_tool_binary(
+            &tool_path,
+            &format!("{};{}", dir.display(), effective_path_string()),
+        );
         Ok(build_windows_tool_command(&tool_path, args, &new_path))
     }
 
@@ -305,9 +312,12 @@ fn detected_unix_tool_command(
         Some(login_path) => merge_path_segments(login_path, &inherited.to_string_lossy()).into(),
         None => inherited,
     };
+    let tool_env_path = crate::zhudong::node_runtime::path_os_for_tool_binary(
+        &tool_path,
+        &prepend_search_dir_to_path(dir, &path),
+    );
     let mut cmd = std::process::Command::new(&tool_path);
-    cmd.args(args)
-        .env("PATH", prepend_search_dir_to_path(dir, &path));
+    cmd.args(args).env("PATH", tool_env_path);
     if let Some(env) = login_env {
         apply_login_shell_vars(&mut cmd, &env.vars);
     }

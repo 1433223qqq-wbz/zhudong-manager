@@ -253,9 +253,11 @@ export function useUpdateGlobalProxyConfig() {
       queryClient.invalidateQueries({ queryKey: proxyKeys.globalConfig });
       queryClient.invalidateQueries({ queryKey: proxyKeys.status });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast.error(
-        t("proxy.settings.toast.saveFailed", { error: error.message }),
+        t("proxy.settings.toast.saveFailed", {
+          error: extractErrorMessage(error),
+        }),
       );
     },
   });
@@ -283,9 +285,11 @@ export function useSetProxyClientHost() {
     onSuccess: () => {
       toast.success(t("proxy.settings.toast.saved"), { closeButton: true });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast.error(
-        t("proxy.settings.toast.saveFailed", { error: error.message }),
+        t("proxy.settings.toast.saveFailed", {
+          error: extractErrorMessage(error),
+        }),
       );
     },
     // 重写失败时地址也已经存下了，两种情况都刷新
@@ -327,9 +331,11 @@ export function useUpdateAppProxyConfig() {
       queryClient.invalidateQueries({ queryKey: ["circuitBreakerConfig"] });
       queryClient.invalidateQueries({ queryKey: proxyKeys.status });
     },
-    onError: (error: Error) => {
+    onError: (error: unknown) => {
       toast.error(
-        t("proxy.settings.toast.saveFailed", { error: error.message }),
+        t("proxy.settings.toast.saveFailed", {
+          error: extractErrorMessage(error),
+        }),
       );
     },
   });

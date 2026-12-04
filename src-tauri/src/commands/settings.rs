@@ -459,6 +459,9 @@ async fn install_and_restart(
         crate::destroy_single_instance_lock(&app);
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         update.install(bytes).map_err(|e| {
+            if let Some(tray) = app.tray_by_id(crate::tray::TRAY_ID) {
+                let _ = tray.set_visible(true);
+            }
             format!(
                 "Windows 更新安装失败: {e}。已执行退出前清理，代理或 Live 接管可能已暂停；请重启应用或重新开启代理后再试。"
             )
@@ -497,7 +500,9 @@ pub async fn get_auto_update_status(
 pub async fn download_app_update(
     app: AppHandle,
 ) -> Result<Option<crate::app_update::ReadyUpdate>, String> {
-    if !crate::app_update::auto_install_supported() {
+    if !crate::settings::get_settings().auto_update_enabled
+        || !crate::app_update::auto_install_supported()
+    {
         return Ok(None);
     }
     crate::app_update::download_latest(&app).await
@@ -510,6 +515,9 @@ pub async fn download_app_update(
 /// 升级无法解决，而不是让其反复尝试。
 #[tauri::command]
 pub async fn check_app_update_available(app: AppHandle) -> Result<Option<String>, String> {
+    if !crate::app_update::plugin_initialized() {
+        return Err("更新器插件未初始化".to_string());
+    }
     let updater = app
         .updater_builder()
         .build()

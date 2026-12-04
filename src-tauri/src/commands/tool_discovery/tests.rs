@@ -1401,3 +1401,12 @@ fn opencode_desktop_sidecar_needs_the_gui_layout() {
         "system"
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_omp_search_paths_include_local_appdata_omp() {
+    if let Some(local_data) = dirs::data_local_dir() {
+        let paths = build_tool_search_paths("omp");
+        assert!(paths.contains(&local_data.join("omp")));
+    }
+}

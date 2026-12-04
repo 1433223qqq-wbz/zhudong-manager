@@ -1150,7 +1150,7 @@
     "copyToolUninstallCommand": "Deinstallationsbefehl für {{tool}} kopieren",
     "uninstallCommandCopied": "Deinstallationsbefehl kopiert",
     "uninstallCommandCopyFailed": "Kopieren fehlgeschlagen. Bitte markieren und kopieren Sie den Befehl manuell.",
-    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / Oh My Pi installieren oder aktualisieren",
+    "oneClickInstallHint": "Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / DeepSeek Harness / Kimi Code / Antigravity CLI / Oh My Pi / GitHub Copilot CLI / CodeBuddy / Qoder CLI installieren oder aktualisieren",
     "localEnvCheck": "Prüfung der lokalen Umgebung",
     "updateAllTools": "Alle aktualisieren ({{count}})",
     "currentVersion": "Aktuelle Version",
@@ -1199,7 +1199,7 @@
     "toolUpgradeConfirmBtn": "Upgrade bestätigen",
     "toolUpgradeUnanchoredHint": "Es lässt sich nicht bestimmen, welche Installation Ihre Kommandozeile verwendet; der Standard-Upgrade-Befehl wird ausgeführt (installiert möglicherweise in das erste npm im PATH).",
     "toolUpgradeUnmanagedTitle": "Upgrade dieser Tools übersprungen",
-    "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}) wurde weder per npm noch mit einem bekannten Installer installiert, daher kann CC Switch nicht erkennen, wie es zu aktualisieren ist. Aktualisieren Sie es auf dem Weg, auf dem Sie es installiert haben (z. B. winget, Scoop oder erneutes Ausführen des offiziellen Installationsskripts).",
+    "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}) wurde weder per npm noch mit einem bekannten Installer installiert, daher kann Zhudong AI Manager nicht erkennen, wie es zu aktualisieren ist. Aktualisieren Sie es auf dem Weg, auf dem Sie es installiert haben (z. B. winget, Scoop oder erneutes Ausführen des offiziellen Installationsskripts).",
     "toolUpgradeDesktopManagedDetail": "Diese OpenCode-CLI ist in OpenCode Desktop enthalten und wird zusammen mit der Desktop-App aktualisiert.",
     "envBadge": {
       "wsl": "WSL",
@@ -4183,7 +4183,7 @@
   "backgroundTask": {
     "updateCheckFailed": {
       "title": "Suche nach CC Switch-Updates fehlgeschlagen",
-      "description": "Beim Start fragt CC Switch dl.ccswitch.io (ersatzweise github.com) nach einer neuen Version, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter; blockiert dein Netzwerk oder deine Firewall die Anfrage, kannst du das ignorieren."
+      "description": "Beim Start fragt Zhudong AI Manager zzz.wbzai.cn nach einer neuen Version, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter; blockiert dein Netzwerk oder deine Firewall die Anfrage, kannst du das ignorieren."
     },
     "modelsDevSyncFailed": {
       "title": "Modellpreise konnten nicht synchronisiert werden",
@@ -4548,10 +4548,10 @@
     "columnVersion": "Version",
     "columnVisible": "Anzeigen",
     "visibleHelp": "Wenn ausgeschaltet, erscheint die App nicht mehr in der Seitenleiste, im Tray-Menü, in den App-Spalten von MCP / Skills oder in den App-Auswahlen bei Prompts und Sitzungen. Sie wird nur ausgeblendet: Ihre Anbieter, MCP-Server und anderen Einstellungen bleiben erhalten, und ihre eigenen Konfigurationsdateien bleiben unberührt.",
-    "desktopHelp": "Claude Desktop ist eine Desktop-App und kann hier weder installiert noch aktualisiert werden; CC Switch verbindet sich über deren Konfigurationsdatei damit.",
-    "workbuddyHelp": "WorkBuddy ist eine Desktop-App und kann hier weder installiert noch aktualisiert werden; sie aktualisiert sich selbst. CC Switch verbindet sich über deren Konfigurationsdatei (~/.workbuddy/models.json) damit.",
+    "desktopHelp": "Claude Desktop ist eine Desktop-App und kann hier weder installiert noch aktualisiert werden; Zhudong AI Manager verbindet sich über deren Konfigurationsdatei damit.",
+    "workbuddyHelp": "WorkBuddy ist eine Desktop-App und kann hier weder installiert noch aktualisiert werden; sie aktualisiert sich selbst. Zhudong AI Manager verbindet sich über deren Konfigurationsdatei (~/.workbuddy/models.json) damit.",
     "agyDesktopHelp": "Antigravity Desktop aktualisiert sich selbst und kann hier weder installiert noch deinstalliert werden. Es teilt MCP, Skills und Prompts unter ~/.gemini/config mit der Antigravity CLI und nutzt denselben Antigravity-Eintrag in der Seitenleiste.",
-    "zcodeHelp": "ZCode ist eine Desktop-App und kann hier nicht installiert oder aktualisiert werden; sie aktualisiert sich selbst. CC Switch verbindet sich über ihre Konfigurationsdatei (~/.zcode/v2/provider_config.json).",
+    "zcodeHelp": "ZCode ist eine Desktop-App und kann hier nicht installiert oder aktualisiert werden; sie aktualisiert sich selbst. Zhudong AI Manager verbindet sich über ihre Konfigurationsdatei (~/.zcode/v2/provider_config.json).",
     "desktopUnsupported": "Auf diesem System nicht unterstützt",
     "desktopConnected": "Verbunden",
     "desktopNotConnected": "Nicht verbunden",
@@ -4564,19 +4564,25 @@
     "installsFound": "{{count}} Installationen gefunden",
     "wslFlag": "Flag",
     "installHint": {
-      "claude": "Ein-Klick-Installation (zuerst offizielles Skript, automatischer Fallback auf integrierte Laufzeit)",
+      "claude": "Ein-Klick-Installation (unter macOS/Linux zuerst offizielles Skript mit npm-Fallback; unter Windows per npm, richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
       "codex": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
       "gemini": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
-      "grok": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
-      "opencode": "Ein-Klick-Installation (zuerst offizielles Skript, automatischer Fallback auf integrierte Laufzeit)",
+      "grok": "Ein-Klick-Installation (zuerst offizielles Installationsskript, automatischer Fallback auf npm / integrierte Node.js-Laufzeit)",
+      "opencode": "Ein-Klick-Installation (unter macOS/Linux zuerst offizielles Skript mit npm-Fallback; unter Windows per npm, richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
       "openclaw": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
       "hermes": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)",
       "pi": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
       "mcode": "Ein-Klick-Installation (zuerst offizielles Skript, automatischer Fallback auf integrierte Laufzeit)",
+      "kimi": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)",
+      "dsh": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
       "agy": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)",
+      "omp": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)",
       "copilot": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
-      "omp": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)"
-    }
+      "codebuddy": "Ein-Klick-Installation (richtet bei fehlendem npm automatisch die integrierte Node.js-Laufzeit ein)",
+      "qoder": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)",
+      "qodercn": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, China-Edition, kein npm erforderlich)"
+    },
+    "checkUpdateFailed": "Prüfung auf Tool-Updates fehlgeschlagen. Bitte versuchen Sie es später erneut."
   },
   "appPage": {
     "moreActions": "Weitere Aktionen für {{name}}",

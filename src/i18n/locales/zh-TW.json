@@ -1150,7 +1150,7 @@
     "copyToolUninstallCommand": "複製 {{tool}} 的解除安裝指令",
     "uninstallCommandCopied": "解除安裝指令已複製",
     "uninstallCommandCopyFailed": "複製失敗，請手動選取並複製指令。",
-    "oneClickInstallHint": "安裝或更新 Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / Oh My Pi",
+    "oneClickInstallHint": "安裝或更新 Claude Code / Codex / Gemini CLI / Grok Build / OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / DeepSeek Harness / Kimi Code / Antigravity CLI / Oh My Pi / GitHub Copilot CLI / CodeBuddy / Qoder CLI",
     "localEnvCheck": "本地環境檢查",
     "updateAllTools": "全部更新（{{count}}）",
     "currentVersion": "目前版本",
@@ -1199,7 +1199,7 @@
     "toolUpgradeConfirmBtn": "確認更新",
     "toolUpgradeUnanchoredHint": "無法判定命令列實際使用的安裝位置；將執行預設更新指令（可能安裝至 PATH 中第一個 npm）。",
     "toolUpgradeUnmanagedTitle": "以下工具已略過更新",
-    "toolUpgradeUnmanagedDetail": "{{tool}}（{{path}}）不是透過 npm 或可辨識的安裝程式安裝的，CC Switch 無法判斷如何更新它。請使用你原本的安裝方式更新（例如 winget、Scoop 或重新執行官方安裝指令碼）。",
+    "toolUpgradeUnmanagedDetail": "{{tool}}（{{path}}）不是透過 npm 或可辨識的安裝程式安裝的，誅冬AI管家 無法判斷如何更新它。請使用你原本的安裝方式更新（例如 winget、Scoop 或重新執行官方安裝指令碼）。",
     "toolUpgradeDesktopManagedDetail": "這個 OpenCode CLI 由 OpenCode Desktop 隨附，並會隨 Desktop 應用程式一起更新。",
     "envBadge": {
       "wsl": "WSL",
@@ -4183,7 +4183,7 @@
   "backgroundTask": {
     "updateCheckFailed": {
       "title": "檢查 CC Switch 更新失敗",
-      "description": "CC Switch 啟動時會存取 dl.ccswitch.io（備用 github.com）查詢有沒有新版本，這次沒有成功：{{detail}}。不影響其他功能；如果是網路或防火牆攔截了，可以忽略。"
+      "description": "誅冬AI管家啟動時會存取 zzz.wbzai.cn 查詢有沒有新版本，這次沒有成功：{{detail}}。不影響其他功能；如果是網路或防火牆攔截了，可以忽略。"
     },
     "modelsDevSyncFailed": {
       "title": "同步模型定價失敗",
@@ -4548,10 +4548,10 @@
     "columnVersion": "版本",
     "columnVisible": "顯示",
     "visibleHelp": "關掉後，這個應用不再出現在側欄、系統匣選單、MCP / Skills 的應用欄，以及提示詞和工作階段的應用下拉選單裡。只是不顯示：它的供應商、MCP 等設定都還在，它自己的設定檔也不會被改動。",
-    "desktopHelp": "Claude Desktop 是桌面應用，不能在這裡安裝或升級；CC Switch 透過它的設定檔接入。",
-    "workbuddyHelp": "WorkBuddy 是桌面應用程式，無法在這裡安裝或升級，它會自行更新；CC Switch 透過它的設定檔（~/.workbuddy/models.json）接入。",
+    "desktopHelp": "Claude Desktop 是桌面應用，不能在這裡安裝或升級；誅冬AI管家 透過它的設定檔接入。",
+    "workbuddyHelp": "WorkBuddy 是桌面應用程式，無法在這裡安裝或升級，它會自行更新；誅冬AI管家 透過它的設定檔（~/.workbuddy/models.json）接入。",
     "agyDesktopHelp": "Antigravity 桌面應用程式會自行更新，無法在這裡安裝或解除安裝；它與 Antigravity CLI 共用 ~/.gemini/config 下的 MCP、Skills 與提示詞設定，並在側欄共用同一個 Antigravity 入口。",
-    "zcodeHelp": "ZCode 是桌面應用程式，無法在此安裝或升級，由它自行更新。CC Switch 透過設定檔（~/.zcode/v2/provider_config.json）與它對接。",
+    "zcodeHelp": "ZCode 是桌面應用程式，無法在此安裝或升級，由它自行更新。誅冬AI管家 透過設定檔（~/.zcode/v2/provider_config.json）與它對接。",
     "desktopUnsupported": "目前系統不支援",
     "desktopConnected": "已接入",
     "desktopNotConnected": "未接入",
@@ -4564,19 +4564,25 @@
     "installsFound": "偵測到 {{count}} 處安裝",
     "wslFlag": "旗標",
     "installHint": {
-      "claude": "一鍵安裝（優先官方腳本，失敗自動切換內建執行環境）",
+      "claude": "一鍵安裝（macOS/Linux 優先官方腳本並自動回退 npm；Windows 透過 npm 安裝，無 npm 時自動設定內建執行環境）",
       "codex": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
       "gemini": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
-      "grok": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
-      "opencode": "一鍵安裝（優先官方腳本，失敗自動切換內建執行環境）",
+      "grok": "一鍵安裝（優先官方安裝腳本，失敗自動回退 npm 並按需設定內建執行環境）",
+      "opencode": "一鍵安裝（macOS/Linux 優先官方腳本並自動回退 npm；Windows 透過 npm 安裝，無 npm 時自動設定內建執行環境）",
       "openclaw": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
       "hermes": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）",
       "pi": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
       "mcode": "一鍵安裝（優先官方腳本，失敗自動切換內建執行環境）",
+      "kimi": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）",
+      "dsh": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
       "agy": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）",
+      "omp": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）",
       "copilot": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
-      "omp": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）"
-    }
+      "codebuddy": "一鍵安裝（自動適配環境，無 npm 時自動設定內建執行環境）",
+      "qoder": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）",
+      "qodercn": "一鍵安裝（執行官方獨立安裝程式（中國大陸版），無需預裝 npm）"
+    },
+    "checkUpdateFailed": "檢查工具更新失敗，請稍後重試"
   },
   "appPage": {
     "moreActions": "{{name}} 的更多操作",

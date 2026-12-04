@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
 import { Switch } from "@/components/ui/switch";
@@ -8,6 +8,7 @@ import {
   type RectifierConfig,
   type OptimizerConfig,
 } from "@/lib/api/settings";
+import { extractErrorMessage } from "@/utils/errorUtils";
 
 export function RectifierConfigPanel() {
   const { t } = useTranslation();
@@ -24,40 +25,94 @@ export function RectifierConfigPanel() {
     cacheInjection: true,
   });
   const [isLoading, setIsLoading] = useState(true);
+  const [isSavingRectifier, setIsSavingRectifier] = useState(false);
+  const [isSavingOptimizer, setIsSavingOptimizer] = useState(false);
+  const mountedRef = useRef(true);
+  const savingRectifierRef = useRef(false);
+  const savingOptimizerRef = useRef(false);
 
   useEffect(() => {
-    settingsApi
-      .getRectifierConfig()
-      .then(setConfig)
-      .catch((e) => console.error("Failed to load rectifier config:", e))
-      .finally(() => setIsLoading(false));
-    settingsApi
-      .getOptimizerConfig()
-      .then(setOptimizerConfig)
-      .catch((e) => console.error("Failed to load optimizer config:", e));
+    mountedRef.current = true;
+    void Promise.allSettled([
+      settingsApi.getRectifierConfig().then((data) => {
+        if (mountedRef.current) setConfig(data);
+      }),
+      settingsApi.getOptimizerConfig().then((data) => {
+        if (mountedRef.current) setOptimizerConfig(data);
+      }),
+    ]).then((results) => {
+      if (results[0].status === "rejected") {
+        console.error("Failed to load rectifier config:", results[0].reason);
+      }
+      if (results[1].status === "rejected") {
+        console.error("Failed to load optimizer config:", results[1].reason);
+      }
+      if (mountedRef.current) {
+        setIsLoading(false);
+      }
+    });
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const handleChange = async (updates: Partial<RectifierConfig>) => {
-    const newConfig = { ...config, ...updates };
+    if (savingRectifierRef.current) return;
+    const prevConfig = config;
+    const newConfig = { ...prevConfig, ...updates };
+    savingRectifierRef.current = true;
+    setIsSavingRectifier(true);
     setConfig(newConfig);
     try {
       await settingsApi.setRectifierConfig(newConfig);
     } catch (e) {
       console.error("Failed to save rectifier config:", e);
-      toast.error(String(e));
-      setConfig(config);
+      toast.error(extractErrorMessage(e) || String(e));
+      try {
+        const fresh = await settingsApi.getRectifierConfig();
+        if (mountedRef.current) {
+          setConfig(fresh);
+        }
+      } catch {
+        if (mountedRef.current) {
+          setConfig(prevConfig);
+        }
+      }
+    } finally {
+      savingRectifierRef.current = false;
+      if (mountedRef.current) {
+        setIsSavingRectifier(false);
+      }
     }
   };
 
   const handleOptimizerChange = async (updates: Partial<OptimizerConfig>) => {
-    const newConfig = { ...optimizerConfig, ...updates };
+    if (savingOptimizerRef.current) return;
+    const prevConfig = optimizerConfig;
+    const newConfig = { ...prevConfig, ...updates };
+    savingOptimizerRef.current = true;
+    setIsSavingOptimizer(true);
     setOptimizerConfig(newConfig);
     try {
       await settingsApi.setOptimizerConfig(newConfig);
     } catch (e) {
       console.error("Failed to save optimizer config:", e);
-      toast.error(String(e));
-      setOptimizerConfig(optimizerConfig);
+      toast.error(extractErrorMessage(e) || String(e));
+      try {
+        const fresh = await settingsApi.getOptimizerConfig();
+        if (mountedRef.current) {
+          setOptimizerConfig(fresh);
+        }
+      } catch {
+        if (mountedRef.current) {
+          setOptimizerConfig(prevConfig);
+        }
+      }
+    } finally {
+      savingOptimizerRef.current = false;
+      if (mountedRef.current) {
+        setIsSavingOptimizer(false);
+      }
     }
   };
 
@@ -71,7 +126,8 @@ export function RectifierConfigPanel() {
         </div>
         <Switch
           checked={config.enabled}
-          onCheckedChange={(checked) => handleChange({ enabled: checked })}
+          disabled={isSavingRectifier}
+          onCheckedChange={(checked) => void handleChange({ enabled: checked })}
         />
       </div>
 
@@ -88,9 +144,9 @@ export function RectifierConfigPanel() {
           </div>
           <Switch
             checked={config.requestThinkingSignature}
-            disabled={!config.enabled}
+            disabled={isSavingRectifier || !config.enabled}
             onCheckedChange={(checked) =>
-              handleChange({ requestThinkingSignature: checked })
+              void handleChange({ requestThinkingSignature: checked })
             }
           />
         </div>
@@ -103,9 +159,9 @@ export function RectifierConfigPanel() {
           </div>
           <Switch
             checked={config.requestThinkingBudget}
-            disabled={!config.enabled}
+            disabled={isSavingRectifier || !config.enabled}
             onCheckedChange={(checked) =>
-              handleChange({ requestThinkingBudget: checked })
+              void handleChange({ requestThinkingBudget: checked })
             }
           />
         </div>
@@ -118,9 +174,9 @@ export function RectifierConfigPanel() {
           </div>
           <Switch
             checked={config.requestMediaFallback}
-            disabled={!config.enabled}
+            disabled={isSavingRectifier || !config.enabled}
             onCheckedChange={(checked) =>
-              handleChange({ requestMediaFallback: checked })
+              void handleChange({ requestMediaFallback: checked })
             }
           />
         </div>
@@ -133,9 +189,13 @@ export function RectifierConfigPanel() {
           </div>
           <Switch
             checked={config.requestMediaHeuristic}
-            disabled={!config.enabled || !config.requestMediaFallback}
+            disabled={
+              isSavingRectifier ||
+              !config.enabled ||
+              !config.requestMediaFallback
+            }
             onCheckedChange={(checked) =>
-              handleChange({ requestMediaHeuristic: checked })
+              void handleChange({ requestMediaHeuristic: checked })
             }
           />
         </div>
@@ -158,8 +218,9 @@ export function RectifierConfigPanel() {
             </div>
             <Switch
               checked={optimizerConfig.enabled}
+              disabled={isSavingOptimizer}
               onCheckedChange={(checked) =>
-                handleOptimizerChange({ enabled: checked })
+                void handleOptimizerChange({ enabled: checked })
               }
             />
           </div>
@@ -178,9 +239,9 @@ export function RectifierConfigPanel() {
               </div>
               <Switch
                 checked={optimizerConfig.thinkingOptimizer}
-                disabled={!optimizerConfig.enabled}
+                disabled={isSavingOptimizer || !optimizerConfig.enabled}
                 onCheckedChange={(checked) =>
-                  handleOptimizerChange({ thinkingOptimizer: checked })
+                  void handleOptimizerChange({ thinkingOptimizer: checked })
                 }
               />
             </div>
@@ -194,9 +255,9 @@ export function RectifierConfigPanel() {
               </div>
               <Switch
                 checked={optimizerConfig.cacheInjection}
-                disabled={!optimizerConfig.enabled}
+                disabled={isSavingOptimizer || !optimizerConfig.enabled}
                 onCheckedChange={(checked) =>
-                  handleOptimizerChange({ cacheInjection: checked })
+                  void handleOptimizerChange({ cacheInjection: checked })
                 }
               />
             </div>

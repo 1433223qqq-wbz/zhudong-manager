@@ -1379,10 +1379,12 @@ fn parse_gemini_file_json(content: &str) -> GeminiCredentials {
 async fn refresh_gemini_token(refresh_token: &str) -> Option<String> {
     let client_id = std::env::var("GEMINI_OAUTH_CLIENT_ID")
         .ok()
-        .filter(|v| !v.trim().is_empty())?;
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
     let client_secret = std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
         .ok()
-        .filter(|v| !v.trim().is_empty())?;
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
     let client = crate::proxy::http_client::get();
 
     let resp = client

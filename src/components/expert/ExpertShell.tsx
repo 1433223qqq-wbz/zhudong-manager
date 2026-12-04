@@ -228,7 +228,11 @@ export function ExpertShell({
       : getInitialApp(),
   );
   const sharedFeatureApp = sharedFeatureAppOf(activeApp);
-  const [currentView, setCurrentView] = useState<View>(readStoredView);
+  const [currentView, setCurrentView] = useState<View>(() =>
+    initialAppOverride && APP_IDS.includes(initialAppOverride)
+      ? "providers"
+      : readStoredView(),
+  );
   const [settingsSection, setSettingsSection] =
     useState<SettingsSection>("general");
   const [appConfigScrollTarget, setAppConfigScrollTarget] = useState<AppId>();
