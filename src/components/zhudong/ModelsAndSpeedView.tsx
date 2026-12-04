@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -84,6 +84,7 @@ function guessTargetAppForVendor(vendor: string): AppId {
 
 export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search);
   const [vendorFilter, setVendorFilter] = useState<string>("全部");
   const [groupFilter, setGroupFilter] = useState<string>("全部");
   const [speedResult, setSpeedResult] = useState<{
@@ -247,7 +248,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   }, [models]);
 
   const filteredModels = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return models.filter((m) => {
       if (vendorFilter !== "全部" && m.vendor !== vendorFilter) return false;
       if (groupFilter !== "全部" && !m.groups.includes(groupFilter)) {
@@ -260,7 +261,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         m.groups.some((g) => g.toLowerCase().includes(q))
       );
     });
-  }, [models, search, vendorFilter, groupFilter]);
+  }, [models, deferredSearch, vendorFilter, groupFilter]);
 
   const handleRefreshPricing = async () => {
     try {
@@ -536,7 +537,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                       )
                     }
                     className={cn(
-                      "zd-card flex flex-col justify-between gap-2 rounded-panel p-3.5 text-start transition-all hover:border-[var(--zd-brand-border)]",
+                      "zd-card flex flex-col justify-between gap-2 rounded-panel p-3.5 text-start transition-[transform,border-color,box-shadow] duration-150 hover:border-[var(--zd-brand-border)] active:scale-[0.99]",
                       selected &&
                         "border-[var(--zd-brand-border)] ring-1 ring-[var(--zd-brand-border)]",
                     )}

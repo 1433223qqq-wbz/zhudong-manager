@@ -28,7 +28,25 @@ export const zhudongKeys = {
   tokens: (page: number, size: number) =>
     ["zhudong", "tokens", page, size] as const,
   tokensRoot: ["zhudong", "tokens"] as const,
-  logs: (input?: ZhudongLogsQuery) => ["zhudong", "logs", input ?? {}] as const,
+  logs: (input?: ZhudongLogsQuery) =>
+    [
+      "zhudong",
+      "logs",
+      {
+        page: Math.max(1, input?.page ?? 1),
+        pageSize: input?.pageSize ?? null,
+        modelName: input?.modelName?.trim() || null,
+        tokenName: input?.tokenName?.trim() || null,
+        startTimestamp:
+          typeof input?.startTimestamp === "number" && input.startTimestamp > 0
+            ? Math.floor(input.startTimestamp)
+            : null,
+        endTimestamp:
+          typeof input?.endTimestamp === "number" && input.endTimestamp > 0
+            ? Math.floor(input.endTimestamp)
+            : null,
+      },
+    ] as const,
   logsRoot: ["zhudong", "logs"] as const,
   pricing: ["zhudong", "pricing"] as const,
   syncStatus: (apps?: AppId[]) =>
@@ -196,9 +214,18 @@ export function useZhudongTokens(options?: {
 }
 
 export function useZhudongLogs(input?: ZhudongLogsQuery, enabled = true) {
-  const normalizedInput = input
-    ? { ...input, page: Math.max(1, input.page ?? 1) }
-    : { page: 1 };
+  const normalizedInput: ZhudongLogsQuery = {
+    page: Math.max(1, input?.page ?? 1),
+    ...(input?.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+    ...(input?.modelName?.trim() ? { modelName: input.modelName.trim() } : {}),
+    ...(input?.tokenName?.trim() ? { tokenName: input.tokenName.trim() } : {}),
+    ...(typeof input?.startTimestamp === "number" && input.startTimestamp > 0
+      ? { startTimestamp: Math.floor(input.startTimestamp) }
+      : {}),
+    ...(typeof input?.endTimestamp === "number" && input.endTimestamp > 0
+      ? { endTimestamp: Math.floor(input.endTimestamp) }
+      : {}),
+  };
   return useQuery({
     queryKey: zhudongKeys.logs(normalizedInput),
     queryFn: () => zhudongApi.fetchLogs(normalizedInput),

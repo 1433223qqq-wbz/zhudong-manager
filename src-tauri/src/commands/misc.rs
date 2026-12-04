@@ -798,6 +798,13 @@ fn run_tool_lifecycle_silently(
     )
 }
 
+fn initial_lifecycle_progress_line(label: &str) -> &'static str {
+    match label {
+        "tool_uninstall" => "正在准备卸载环境...",
+        _ => "正在连接下载源并准备执行...",
+    }
+}
+
 /// 静默执行工具安装/更新脚本：直接捕获子进程输出并阻塞到命令真正结束，
 /// 不再弹出可见终端窗口（与 `launch_terminal_running` 的"开窗即返回"形成对比，
 /// 后者仍保留给 provider 切换等需要交互式终端的场景）。
@@ -806,7 +813,7 @@ fn run_tool_lifecycle_silently(
 #[cfg(not(target_os = "windows"))]
 fn run_tool_lifecycle_silently_with_env(
     command_line: &str,
-    _label: &str,
+    label: &str,
     progress: &ToolLifecycleProgress,
     runtime_env: &crate::zhudong::node_runtime::LifecycleRuntimeEnv,
 ) -> Result<(), String> {
@@ -855,8 +862,12 @@ fn run_tool_lifecycle_silently_with_env(
         cmd.env_remove("NPM_CONFIG_REGISTRY");
         cmd.env("npm_config_registry", registry);
     }
+    // 开启 npm http 级日志，让非 TTY 管道下也能实时回传每个依赖包/压缩包的拉取进度。
+    cmd.env_remove("NPM_CONFIG_LOGLEVEL");
+    cmd.env("npm_config_loglevel", "http");
     // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理。
     crate::services::claude_account::login::apply_global_proxy_env(&mut cmd);
+    progress.output_with_percent(initial_lifecycle_progress_line(label).to_string(), Some(5));
     let output = tool_lifecycle_progress::run_with_progress(cmd, progress)
         .map_err(format_lifecycle_spawn_error)?;
     finish_lifecycle_output(&output)
@@ -900,8 +911,11 @@ fn run_tool_lifecycle_silently_with_env(
     if let Some(ref registry) = runtime_env.npm_registry {
         command.env("npm_config_registry", registry);
     }
+    // 开启 npm http 级日志，让非 TTY 管道下也能实时回传每个依赖包/压缩包的拉取进度。
+    command.env("npm_config_loglevel", "http");
     // npm / 官方安装脚本只认 HTTPS_PROXY 这类变量，不读设置里的全局代理（WSL 里的安装不经这里）。
     crate::services::claude_account::login::apply_global_proxy_env(&mut command);
+    progress.output_with_percent(initial_lifecycle_progress_line(label).to_string(), Some(5));
     let output = tool_lifecycle_progress::run_with_progress(command, progress);
 
     finish_lifecycle_output(&output.map_err(format_lifecycle_spawn_error)?)

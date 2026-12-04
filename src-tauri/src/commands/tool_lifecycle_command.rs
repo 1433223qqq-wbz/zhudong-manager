@@ -164,6 +164,7 @@ const POWERSHELL_INSTALLER_PRELUDE: &str = concat!(
     "[System.Uri]::UnescapeDataString($__c[0]), ",
     "$(if ($__c.Length -gt 1) { [System.Uri]::UnescapeDataString($__c[1]) } else { '' })) }; ",
     "[System.Net.WebRequest]::DefaultWebProxy = $__w } } catch {} }; ",
+    "Write-Output '正在从官方源下载安装脚本 (10%)...'; ",
 );
 
 #[cfg(target_os = "windows")]

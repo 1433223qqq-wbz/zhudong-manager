@@ -225,6 +225,8 @@ pub struct ZhudongLogsQuery {
     pub page_size: Option<u32>,
     pub model_name: Option<String>,
     pub token_name: Option<String>,
+    pub start_timestamp: Option<i64>,
+    pub end_timestamp: Option<i64>,
 }
 
 /// 站内调用日志分页结果
@@ -238,7 +240,7 @@ pub struct ZhudongLogsPage {
     pub summary: ZhudongLogsSummary,
 }
 
-/// 当前页日志汇总
+/// 日志汇总（优先反映所选时间区间的全量汇总，必要时回退为当前页统计）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongLogsSummary {
@@ -246,6 +248,12 @@ pub struct ZhudongLogsSummary {
     pub total_prompt_tokens: i64,
     pub total_completion_tokens: i64,
     pub total_requests: usize,
+    #[serde(default)]
+    pub period_cny: Option<f64>,
+    #[serde(default)]
+    pub period_tokens: Option<i64>,
+    #[serde(default)]
+    pub is_period_aggregate: bool,
 }
 
 /// 单条站内账单日志
@@ -1388,5 +1396,43 @@ mod tests {
         let inject_dbg = format!("{inject:?}");
         assert!(!inject_dbg.contains("sk-inject-plaintext-secret-777"));
         assert!(inject_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn logs_query_and_summary_serialize_camel_case_with_backwards_compatible_defaults() {
+        let query: ZhudongLogsQuery = serde_json::from_str(
+            r#"{"page":2,"pageSize":20,"modelName":"claude","startTimestamp":1733270400,"endTimestamp":1733356799}"#,
+        )
+        .unwrap();
+        assert_eq!(query.page, Some(2));
+        assert_eq!(query.page_size, Some(20));
+        assert_eq!(query.model_name.as_deref(), Some("claude"));
+        assert_eq!(query.token_name, None);
+        assert_eq!(query.start_timestamp, Some(1_733_270_400));
+        assert_eq!(query.end_timestamp, Some(1_733_356_799));
+
+        // Legacy summary payload without new period fields deserializes with defaults
+        let legacy: ZhudongLogsSummary = serde_json::from_str(
+            r#"{"totalCny":1.25,"totalPromptTokens":100,"totalCompletionTokens":50,"totalRequests":3}"#,
+        )
+        .unwrap();
+        assert!((legacy.total_cny - 1.25).abs() < 1e-6);
+        assert_eq!(legacy.period_cny, None);
+        assert_eq!(legacy.period_tokens, None);
+        assert!(!legacy.is_period_aggregate);
+
+        let full = ZhudongLogsSummary {
+            total_cny: 12.5,
+            total_prompt_tokens: 1_000,
+            total_completion_tokens: 500,
+            total_requests: 20,
+            period_cny: Some(12.5),
+            period_tokens: Some(45_000),
+            is_period_aggregate: true,
+        };
+        let serialized = serde_json::to_value(&full).unwrap();
+        assert_eq!(serialized["periodCny"], serde_json::json!(12.5));
+        assert_eq!(serialized["periodTokens"], serde_json::json!(45_000));
+        assert_eq!(serialized["isPeriodAggregate"], serde_json::json!(true));
     }
 }

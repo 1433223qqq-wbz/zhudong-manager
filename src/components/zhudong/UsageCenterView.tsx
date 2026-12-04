@@ -1,7 +1,8 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -29,10 +30,85 @@ const UsagePage = lazy(() =>
 );
 
 type UsageSubTab = "site" | "local";
+type BillingRangeMode = "day" | "3d" | "7d";
+
+const MAX_DAY_OFFSET = 6;
+const WEEKDAY_LABELS = [
+  "周日",
+  "周一",
+  "周二",
+  "周三",
+  "周四",
+  "周五",
+  "周六",
+] as const;
+
+interface LocalDayOption {
+  offset: number;
+  monthDay: string;
+  fullDate: string;
+  chipLabel: string;
+  startTs: number;
+  endTs: number;
+}
 
 interface UsageCenterViewProps {
   onOpenLogin: () => void;
   onOpenRouting: () => void;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function formatMonthDay(date: Date): string {
+  return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`;
+}
+
+function formatLocalDateKey(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function getLocalDayOption(
+  anchorYear: number,
+  anchorMonth: number,
+  anchorDay: number,
+  offset: number,
+): LocalDayOption {
+  const start = new Date(
+    anchorYear,
+    anchorMonth,
+    anchorDay - offset,
+    0,
+    0,
+    0,
+    0,
+  );
+  const end = new Date(
+    anchorYear,
+    anchorMonth,
+    anchorDay - offset,
+    23,
+    59,
+    59,
+    0,
+  );
+  const monthDay = formatMonthDay(start);
+  const weekday = WEEKDAY_LABELS[start.getDay()];
+  const fullDate = `${start.getFullYear()}-${pad2(start.getMonth() + 1)}-${pad2(start.getDate())} ${weekday}`;
+  return {
+    offset,
+    monthDay,
+    fullDate,
+    chipLabel:
+      offset === 0
+        ? `${monthDay} 今天`
+        : offset === 1
+          ? `${monthDay} 昨天`
+          : monthDay,
+    startTs: Math.floor(start.getTime() / 1000),
+    endTs: Math.floor(end.getTime() / 1000),
+  };
 }
 
 function formatTimestamp(ts: number): string {
@@ -52,6 +128,9 @@ export function UsageCenterView({
   onOpenRouting,
 }: UsageCenterViewProps) {
   const [subTab, setSubTab] = useState<UsageSubTab>("site");
+  const [rangeMode, setRangeMode] = useState<BillingRangeMode>("day");
+  const [selectedDayOffset, setSelectedDayOffset] = useState(0);
+  const [anchorNowMs, setAnchorNowMs] = useState(() => Date.now());
   const [page, setPage] = useState(1);
   const [modelInput, setModelInput] = useState("");
   const [tokenInput, setTokenInput] = useState("");
@@ -61,9 +140,12 @@ export function UsageCenterView({
   const sessionQuery = useZhudongSession();
   const session = sessionQuery.data;
 
-  // Reset pagination & search filters whenever user / auth mode changes
+  // Reset pagination, date range & search filters whenever user / auth mode changes
   useEffect(() => {
     setPage(1);
+    setRangeMode("day");
+    setSelectedDayOffset(0);
+    setAnchorNowMs(Date.now());
     setModelInput("");
     setTokenInput("");
     setAppliedModel("");
@@ -74,6 +156,59 @@ export function UsageCenterView({
     session?.user?.id,
     session?.quickApiKeyMasked,
   ]);
+
+  const anchorDate = new Date(anchorNowMs);
+  const anchorYear = anchorDate.getFullYear();
+  const anchorMonth = anchorDate.getMonth();
+  const anchorDay = anchorDate.getDate();
+
+  const dayChoices = useMemo(
+    () =>
+      Array.from({ length: MAX_DAY_OFFSET + 1 }, (_, offset) =>
+        getLocalDayOption(anchorYear, anchorMonth, anchorDay, offset),
+      ),
+    [anchorYear, anchorMonth, anchorDay],
+  );
+
+  const activeWindow = useMemo(() => {
+    const today = dayChoices[0];
+    if (rangeMode === "3d") {
+      const startDay = dayChoices[2];
+      return {
+        startTimestamp: startDay.startTs,
+        endTimestamp: today.endTs,
+        rangePrefix: "近 3 天",
+        windowCaption: `${startDay.monthDay} ~ ${today.monthDay}`,
+      };
+    }
+    if (rangeMode === "7d") {
+      const startDay = dayChoices[MAX_DAY_OFFSET];
+      return {
+        startTimestamp: startDay.startTs,
+        endTimestamp: today.endTs,
+        rangePrefix: "近 7 天",
+        windowCaption: `${startDay.monthDay} ~ ${today.monthDay}`,
+      };
+    }
+    const clampedOffset = Math.min(
+      Math.max(selectedDayOffset, 0),
+      MAX_DAY_OFFSET,
+    );
+    const targetDay = dayChoices[clampedOffset];
+    const rangeLabel =
+      clampedOffset === 0
+        ? "今日"
+        : clampedOffset === 1
+          ? "昨日"
+          : targetDay.monthDay;
+    return {
+      startTimestamp: targetDay.startTs,
+      endTimestamp: targetDay.endTs,
+      rangePrefix: clampedOffset >= 2 ? `${rangeLabel} ` : rangeLabel,
+      windowCaption: `${targetDay.monthDay} 00:00 ~ 23:59`,
+    };
+  }, [dayChoices, rangeMode, selectedDayOffset]);
+
   const isAccountLoggedIn =
     Boolean(session?.authenticated) &&
     (session?.authMode === "web_session" ||
@@ -87,6 +222,8 @@ export function UsageCenterView({
       pageSize: 20,
       modelName: appliedModel || undefined,
       tokenName: appliedToken || undefined,
+      startTimestamp: activeWindow.startTimestamp,
+      endTimestamp: activeWindow.endTimestamp,
     },
     subTab === "site" && isAccountLoggedIn,
   );
@@ -94,19 +231,58 @@ export function UsageCenterView({
   const items = logsQuery.data?.items ?? [];
   const total = logsQuery.data?.total ?? 0;
   const pageSize = logsQuery.data?.pageSize ?? 20;
+  const responsePage = logsQuery.data?.page ?? page;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const summary = logsQuery.data?.summary ?? {
     totalCny: 0,
     totalPromptTokens: 0,
     totalCompletionTokens: 0,
     totalRequests: 0,
+    periodCny: null,
+    periodTokens: null,
+    isPeriodAggregate: false,
   };
+
+  const isInitialLoading = logsQuery.isLoading && !logsQuery.data;
+  const isTransitioningRange =
+    logsQuery.isPlaceholderData && logsQuery.isFetching;
+  const hasPeriodCny = summary.periodCny != null;
+  const displayCny = summary.periodCny ?? summary.totalCny;
+  const isSinglePagePeriod =
+    (responsePage <= 1 && total <= items.length) || total === 0;
+  const hasMultiPagePeriodTokens =
+    !isSinglePagePeriod && summary.periodTokens != null;
 
   useEffect(() => {
     if (!logsQuery.isPlaceholderData && logsQuery.data && page > totalPages) {
       setPage(totalPages);
     }
   }, [logsQuery.isPlaceholderData, logsQuery.data, page, totalPages]);
+
+  const selectDay = (offset: number) => {
+    setAnchorNowMs(Date.now());
+    setRangeMode("day");
+    setSelectedDayOffset(offset);
+    setPage(1);
+  };
+
+  const selectMultiDayRange = (mode: "3d" | "7d") => {
+    setAnchorNowMs(Date.now());
+    setRangeMode(mode);
+    setPage(1);
+  };
+
+  const handleRefresh = () => {
+    const nextNow = Date.now();
+    const prevKey = formatLocalDateKey(new Date(anchorNowMs));
+    const nextKey = formatLocalDateKey(new Date(nextNow));
+    setAnchorNowMs(nextNow);
+    if (prevKey !== nextKey) {
+      setPage(1);
+      return;
+    }
+    void logsQuery.refetch();
+  };
 
   const handleApplyFilter = (event: React.FormEvent) => {
     event.preventDefault();
@@ -118,7 +294,7 @@ export function UsageCenterView({
     setAppliedModel(nextModel);
     setAppliedToken(nextToken);
     if (unchanged) {
-      void logsQuery.refetch();
+      handleRefresh();
     }
   };
 
@@ -205,37 +381,187 @@ export function UsageCenterView({
               </div>
             ) : (
               <>
+                {/* Date Range & 7-Day Switcher */}
+                <div className="zd-card rounded-panel p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="inline-flex items-center gap-1.5 text-caption font-medium text-fg-2">
+                        <CalendarDays className="h-3.5 w-3.5 text-action-text" />
+                        账单时间范围
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="快捷时间范围"
+                        className="inline-flex flex-wrap items-center gap-1 rounded-[8px] bg-subtle p-[3px]"
+                      >
+                        {(
+                          [
+                            {
+                              key: "today",
+                              label: "今天",
+                              active:
+                                rangeMode === "day" && selectedDayOffset === 0,
+                              onClick: () => selectDay(0),
+                            },
+                            {
+                              key: "yesterday",
+                              label: "昨天",
+                              active:
+                                rangeMode === "day" && selectedDayOffset === 1,
+                              onClick: () => selectDay(1),
+                            },
+                            {
+                              key: "3d",
+                              label: "近 3 天",
+                              active: rangeMode === "3d",
+                              onClick: () => selectMultiDayRange("3d"),
+                            },
+                            {
+                              key: "7d",
+                              label: "近 7 天",
+                              active: rangeMode === "7d",
+                              onClick: () => selectMultiDayRange("7d"),
+                            },
+                          ] as const
+                        ).map((preset) => (
+                          <button
+                            key={preset.key}
+                            type="button"
+                            aria-pressed={preset.active}
+                            onClick={preset.onClick}
+                            className={cn(
+                              "h-control-sm rounded-[5px] px-2.5 text-caption font-medium transition-colors",
+                              preset.active
+                                ? "bg-surface font-semibold text-fg-1 shadow-sm"
+                                : "text-fg-2 hover:text-fg-1",
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <span className="font-mono text-[11.5px] tabular-nums text-fg-3">
+                      {activeWindow.windowCaption}
+                    </span>
+                  </div>
+
+                  {/* 7-day individual day selector */}
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-border pt-2.5">
+                    <span className="mr-1 text-[11.5px] text-fg-3">
+                      近 7 天按日查看
+                    </span>
+                    {dayChoices.map((day) => {
+                      const isSelectedDay =
+                        rangeMode === "day" && selectedDayOffset === day.offset;
+                      const isIncludedInRange =
+                        (rangeMode === "3d" && day.offset <= 2) ||
+                        (rangeMode === "7d" && day.offset <= MAX_DAY_OFFSET);
+                      return (
+                        <button
+                          key={day.offset}
+                          type="button"
+                          title={day.fullDate}
+                          aria-pressed={isSelectedDay}
+                          onClick={() => selectDay(day.offset)}
+                          className={cn(
+                            "rounded-control border px-2.5 py-1 font-mono text-[11.5px] tabular-nums transition-colors",
+                            isSelectedDay
+                              ? "border-action bg-action-soft font-semibold text-action-text"
+                              : isIncludedInRange
+                                ? "border-border-strong bg-selected text-fg-1 hover:border-action hover:bg-action-soft hover:text-action-text"
+                                : "border-border bg-surface text-fg-2 hover:border-border-strong hover:bg-subtle hover:text-fg-1",
+                          )}
+                        >
+                          {day.chipLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Summary KPI row */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="zd-card rounded-panel p-4">
                     <div className="flex items-center gap-1.5 text-caption text-fg-2">
                       <Coins className="h-3.5 w-3.5 text-action-text" />
-                      本页消耗金额
+                      {activeWindow.rangePrefix}消耗金额
                     </div>
-                    <div className="mt-1.5 text-[22px] font-bold tabular-nums text-fg-1">
-                      {formatCny(summary.totalCny, 4)}
+                    <div
+                      className={cn(
+                        "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
+                        isTransitioningRange && "opacity-60",
+                      )}
+                    >
+                      {formatCny(displayCny, 4)}
+                    </div>
+                    <div className="mt-1 text-[11px] text-fg-3">
+                      {isInitialLoading
+                        ? "统计加载中..."
+                        : hasPeriodCny
+                          ? "全区间汇总"
+                          : "当前页合计"}
                     </div>
                   </div>
                   <div className="zd-card rounded-panel p-4">
                     <div className="flex items-center gap-1.5 text-caption text-fg-2">
                       <Cpu className="h-3.5 w-3.5 text-action-text" />
-                      本页总 Token（输入 / 输出）
+                      {activeWindow.rangePrefix}总 Token
                     </div>
-                    <div className="mt-1.5 text-[18px] font-bold tabular-nums text-fg-1">
-                      {summary.totalPromptTokens.toLocaleString()}{" "}
-                      <span className="text-caption font-normal text-fg-3">
-                        /
-                      </span>{" "}
-                      {summary.totalCompletionTokens.toLocaleString()}
-                    </div>
+                    {hasMultiPagePeriodTokens ? (
+                      <>
+                        <div
+                          className={cn(
+                            "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
+                            isTransitioningRange && "opacity-60",
+                          )}
+                        >
+                          {(summary.periodTokens ?? 0).toLocaleString()}
+                        </div>
+                        <div className="mt-1 text-[11px] tabular-nums text-fg-3">
+                          本页 入 {summary.totalPromptTokens.toLocaleString()} /
+                          出 {summary.totalCompletionTokens.toLocaleString()}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div
+                          className={cn(
+                            "mt-1.5 text-[18px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
+                            isTransitioningRange && "opacity-60",
+                          )}
+                        >
+                          {summary.totalPromptTokens.toLocaleString()}{" "}
+                          <span className="text-caption font-normal text-fg-3">
+                            /
+                          </span>{" "}
+                          {summary.totalCompletionTokens.toLocaleString()}
+                        </div>
+                        <div className="mt-1 text-[11px] text-fg-3">
+                          {isInitialLoading
+                            ? "统计加载中..."
+                            : isSinglePagePeriod
+                              ? "输入 / 输出 · 全区间精确统计"
+                              : "本页输入 / 输出"}
+                        </div>
+                      </>
+                    )}
                   </div>
                   <div className="zd-card rounded-panel p-4">
                     <div className="flex items-center gap-1.5 text-caption text-fg-2">
                       <Clock className="h-3.5 w-3.5 text-action-text" />
-                      账单总记录数
+                      {activeWindow.rangePrefix}账单记录
                     </div>
-                    <div className="mt-1.5 text-[22px] font-bold tabular-nums text-fg-1">
+                    <div
+                      className={cn(
+                        "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
+                        isTransitioningRange && "opacity-60",
+                      )}
+                    >
                       {total.toLocaleString()}
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] tabular-nums text-fg-3">
+                      {activeWindow.windowCaption}
                     </div>
                   </div>
                 </div>
@@ -268,7 +594,7 @@ export function UsageCenterView({
                     variant="neutral"
                     size="compact"
                     disabled={logsQuery.isFetching}
-                    onClick={() => void logsQuery.refetch()}
+                    onClick={handleRefresh}
                   >
                     <RefreshCw
                       className={cn(
@@ -335,7 +661,7 @@ export function UsageCenterView({
                                     variant="neutral"
                                     size="compact"
                                     disabled={logsQuery.isFetching}
-                                    onClick={() => void logsQuery.refetch()}
+                                    onClick={handleRefresh}
                                   >
                                     <RefreshCw
                                       className={cn(
@@ -363,7 +689,9 @@ export function UsageCenterView({
                               colSpan={6}
                               className="px-4 py-10 text-center text-fg-3"
                             >
-                              暂无符合条件的调用记录
+                              {appliedModel || appliedToken
+                                ? "当前时间范围内暂无符合筛选条件的调用记录"
+                                : `${activeWindow.rangePrefix}暂无站内调用记录`}
                             </td>
                           </tr>
                         ) : (

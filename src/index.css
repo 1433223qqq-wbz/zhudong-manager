@@ -511,6 +511,20 @@ html[data-window-active="false"] .status-heartbeat {
   animation: pi-thinking-popover-out 150ms cubic-bezier(0.4, 0, 1, 1);
 }
 
+@keyframes tool-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.tool-progress-indeterminate {
+  width: 35%;
+  animation: tool-progress-slide 1.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .status-heartbeat {
     opacity: 1;
@@ -524,6 +538,11 @@ html[data-window-active="false"] .status-heartbeat {
 
   .pi-thinking-popover[data-state] {
     animation: none;
+  }
+
+  .tool-progress-indeterminate {
+    animation: none;
+    width: 45%;
   }
 }
 

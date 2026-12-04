@@ -177,6 +177,7 @@ html[data-shell="zhudong"].dark {
   background: var(--zd-card-bg, var(--bg-card));
   border: 1px solid hsl(var(--border));
   box-shadow: var(--shadow-sm);
+  contain: layout style;
 }
 
 .zd-hero {
@@ -208,4 +209,87 @@ html[data-shell="zhudong"] .zd-embedded-usage header {
   height: 44px;
   border-bottom-color: hsl(var(--border));
   background: transparent;
+}
+
+/* Crisp GPU-composited page transition (opacity + transform only) */
+@keyframes zd-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zd-page-enter {
+  animation: zd-page-enter 140ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zd-page-enter {
+    animation: none;
+  }
+}
+
+/* Refined, low-friction scrollbars & overscroll containment inside ZhudongShell */
+html[data-shell="zhudong"] #main-content,
+html[data-shell="zhudong"] nav {
+  overscroll-behavior: contain;
+}
+
+html[data-shell="zhudong"] .scroll-stable,
+html[data-shell="zhudong"] .zd-h-scroll,
+html[data-shell="zhudong"] nav {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 108, 92, 0.28) transparent;
+}
+
+html[data-shell="zhudong"].dark .scroll-stable,
+html[data-shell="zhudong"].dark .zd-h-scroll,
+html[data-shell="zhudong"].dark nav {
+  scrollbar-color: rgba(214, 200, 180, 0.24) transparent;
+}
+
+html[data-shell="zhudong"] .scroll-stable::-webkit-scrollbar,
+html[data-shell="zhudong"] nav::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+html[data-shell="zhudong"] .zd-h-scroll::-webkit-scrollbar {
+  height: 5px;
+}
+
+html[data-shell="zhudong"] .scroll-stable::-webkit-scrollbar-track,
+html[data-shell="zhudong"] .zd-h-scroll::-webkit-scrollbar-track,
+html[data-shell="zhudong"] nav::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html[data-shell="zhudong"] .scroll-stable::-webkit-scrollbar-thumb,
+html[data-shell="zhudong"] .zd-h-scroll::-webkit-scrollbar-thumb,
+html[data-shell="zhudong"] nav::-webkit-scrollbar-thumb {
+  background-color: rgba(120, 108, 92, 0.24);
+  border-radius: 9999px;
+  transition: background-color 150ms ease;
+}
+
+html[data-shell="zhudong"] .scroll-stable::-webkit-scrollbar-thumb:hover,
+html[data-shell="zhudong"] .zd-h-scroll::-webkit-scrollbar-thumb:hover,
+html[data-shell="zhudong"] nav::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(120, 108, 92, 0.42);
+}
+
+html[data-shell="zhudong"].dark .scroll-stable::-webkit-scrollbar-thumb,
+html[data-shell="zhudong"].dark .zd-h-scroll::-webkit-scrollbar-thumb,
+html[data-shell="zhudong"].dark nav::-webkit-scrollbar-thumb {
+  background-color: rgba(214, 200, 180, 0.2);
+}
+
+html[data-shell="zhudong"].dark .scroll-stable::-webkit-scrollbar-thumb:hover,
+html[data-shell="zhudong"].dark .zd-h-scroll::-webkit-scrollbar-thumb:hover,
+html[data-shell="zhudong"].dark nav::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(214, 200, 180, 0.38);
 }

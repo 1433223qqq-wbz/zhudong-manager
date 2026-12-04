@@ -110,6 +110,8 @@ export interface ZhudongLogsQuery {
   pageSize?: number;
   modelName?: string;
   tokenName?: string;
+  startTimestamp?: number;
+  endTimestamp?: number;
 }
 
 export interface ZhudongLogsSummary {
@@ -117,6 +119,9 @@ export interface ZhudongLogsSummary {
   totalPromptTokens: number;
   totalCompletionTokens: number;
   totalRequests: number;
+  periodCny?: number | null;
+  periodTokens?: number | null;
+  isPeriodAggregate?: boolean;
 }
 
 export interface ZhudongLogItem {

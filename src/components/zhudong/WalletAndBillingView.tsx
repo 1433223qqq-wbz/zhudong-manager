@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Copy,
+  CreditCard,
   ExternalLink,
   Gift,
   KeyRound,
@@ -307,10 +308,20 @@ export function WalletAndBillingView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
+                <Button
+                  type="button"
+                  variant="solid"
+                  size="regular"
+                  onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
+                >
+                  <CreditCard className="h-4 w-4" />
+                  立即在线充值
+                  <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+                </Button>
                 {!isAccountLoggedIn && (
                   <Button
                     type="button"
-                    variant="solid"
+                    variant="neutral"
                     size="regular"
                     onClick={onOpenLogin}
                   >
@@ -330,59 +341,85 @@ export function WalletAndBillingView({
             </div>
           </section>
 
-          {/* Redeem Code + Key Billing Probe Grid */}
+          {/* Online Top-Up (Primary) + Card Redeem (Secondary) & Key Billing Probe Grid */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            {/* Redeem Card */}
+            {/* Primary Top-Up & Secondary Redeem Card */}
             <section className="zd-card flex flex-col justify-between rounded-panel p-5">
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-action-soft text-action-text">
-                    <Gift className="h-4 w-4" />
-                  </span>
-                  <div>
-                    <h3 className="m-0 text-section text-fg-1">兑换码充值</h3>
-                    <p className="m-0 text-caption text-fg-2">
-                      输入官方卡密或活动兑换码，核销后余额立即到账
-                    </p>
+              <div className="space-y-4">
+                {/* Primary: Online Top-Up */}
+                <div className="space-y-3 rounded-control border border-[var(--zd-brand-border)] bg-action-soft p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-action text-action-fg shadow-v7-sm">
+                        <CreditCard className="h-4 w-4" />
+                      </span>
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <h3 className="m-0 text-section text-fg-1">
+                            官网在线充值
+                          </h3>
+                          <span className="rounded-full px-2 py-px text-[10.5px] font-semibold zd-amber-pill">
+                            推荐
+                          </span>
+                        </div>
+                        <p className="m-0 mt-0.5 text-caption text-fg-2">
+                          支持微信 / 支付宝官网直接充值，秒到账无需手动输卡密
+                        </p>
+                      </div>
+                    </div>
                   </div>
+                  <Button
+                    type="button"
+                    variant="solid"
+                    size="lg"
+                    className="w-full"
+                    onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
+                  >
+                    <CreditCard className="h-4 w-4" />
+                    前往官网立即在线充值
+                    <ExternalLink className="h-3.5 w-3.5 opacity-85" />
+                  </Button>
                 </div>
 
-                <form
-                  onSubmit={(e) => void handleRedeem(e)}
-                  className="space-y-3 pt-1"
-                >
-                  <Input
-                    value={redeemKey}
-                    onChange={(e) => setRedeemKey(e.target.value)}
-                    placeholder="粘贴兑换码..."
-                    disabled={redeemMutation.isPending}
-                    className="font-mono"
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
+                {/* Secondary: Card / Activity Redeem Code */}
+                <div className="space-y-2.5 border-t border-border pt-3.5">
+                  <div className="flex items-center gap-2">
+                    <Gift className="h-3.5 w-3.5 text-fg-2" />
+                    <span className="text-[13px] font-semibold text-fg-1">
+                      卡密 / 活动兑换码
+                    </span>
+                    <span className="text-[11.5px] text-fg-3">
+                      （已有兑换码可在此核销）
+                    </span>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => void handleRedeem(e)}
+                    className="flex items-center gap-2"
+                  >
+                    <Input
+                      value={redeemKey}
+                      onChange={(e) => setRedeemKey(e.target.value)}
+                      placeholder="粘贴卡密或活动兑换码..."
+                      disabled={redeemMutation.isPending}
+                      className="min-w-0 flex-1 font-mono text-[12.5px]"
+                    />
                     <Button
                       type="submit"
-                      variant="solid"
+                      variant="neutral"
                       size="regular"
+                      className="shrink-0"
                       disabled={redeemMutation.isPending}
                     >
                       {redeemMutation.isPending ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <CheckCircle2 className="h-4 w-4" />
+                        <CheckCircle2 className="h-3.5 w-3.5" />
                       )}
-                      立即核销兑换
+                      核销兑换
                     </Button>
-                    <Button
-                      type="button"
-                      variant="quiet"
-                      size="regular"
-                      onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
-                    >
-                      获取兑换码 / 在线充值
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                </form>
+                  </form>
+                </div>
               </div>
 
               <div className="mt-5 flex items-center justify-between border-t border-border pt-3 text-caption text-fg-2">

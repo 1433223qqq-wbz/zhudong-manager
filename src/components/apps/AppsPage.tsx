@@ -1266,9 +1266,58 @@ function ToolRow({
       </div>
     ) : null;
 
+  const progressPercent =
+    progress?.stage === "running" && typeof progress.percent === "number"
+      ? progress.percent
+      : undefined;
+  const progressActionLabel =
+    busyAction === "uninstall"
+      ? "正在卸载"
+      : busyAction === "update"
+        ? "正在升级"
+        : "正在下载安装";
+  const progressBar = isBusy ? (
+    <div className="space-y-1.5 rounded-control border border-border bg-subtle px-3 py-2">
+      <div className="flex items-center justify-between gap-2 text-caption">
+        <span className="font-medium text-fg-2">{progressActionLabel}</span>
+        {progressPercent !== undefined ? (
+          <span className="font-semibold tabular-nums text-action-text">
+            {progressPercent}%
+          </span>
+        ) : (
+          <span className="text-fg-3">
+            {progress?.stage === "queued"
+              ? "排队中"
+              : progress?.stage === "running"
+                ? "处理中..."
+                : "准备中..."}
+          </span>
+        )}
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+        {progress?.stage === "queued" ? (
+          <div className="h-full w-1/6 rounded-full bg-fg-3 opacity-30" />
+        ) : progressPercent !== undefined ? (
+          <div
+            className="h-full rounded-full bg-action transition-[width] duration-200"
+            style={{ width: `${progressPercent}%` }}
+          />
+        ) : (
+          <div className="tool-progress-indeterminate h-full rounded-full bg-action opacity-85" />
+        )}
+      </div>
+    </div>
+  ) : null;
+
   const footer =
-    wslControls || errorLine || nodeLine || desktopLine || conflictList ? (
+    progressBar ||
+    wslControls ||
+    errorLine ||
+    nodeLine ||
+    desktopLine ||
+    conflictList ? (
       <div className="space-y-2">
+        {progressBar}
         {errorLine}
         {nodeLine}
         {desktopLine}

@@ -1019,7 +1019,7 @@ impl ZhudongClient {
         Ok((true, refreshed_cookie))
     }
 
-    /// 拉取站内调用账单日志（`GET /api/log/self`，1-based 分页）
+    /// 拉取站内调用账单日志（`GET /api/log/self`，1-based 分页），并发拉取所选区间汇总统计
     pub async fn fetch_logs(
         base_url: &str,
         auth: &ZhudongAuth,
@@ -1028,43 +1028,31 @@ impl ZhudongClient {
     ) -> Result<(ZhudongLogsPage, Option<String>), String> {
         let page = normalize_page_number(query.page);
         let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
-        let mut url = url::Url::parse(&format!("{}/api/log/self", base_url.trim_end_matches('/')))
-            .map_err(|e| format!("构造日志地址失败: {e}"))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("p", &page.to_string());
-            pairs.append_pair("page_size", &page_size.to_string());
-            if let Some(model) = query
-                .model_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                pairs.append_pair("model_name", model);
-            }
-            if let Some(token) = query
-                .token_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                pairs.append_pair("token_name", token);
-            }
-        }
-        let url_str = url.to_string();
-        let client = crate::proxy::http_client::no_redirect_for_url(&url_str)?;
-        let req = auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT))?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("获取站内日志失败: {e}"))?;
-        let (status, headers, body) = read_response_text(resp).await?;
-        let refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
-        let active_secrets = auth.active_secrets();
-        let json = parse_json_body(status, &body, "/api/log/self", &active_secrets)?;
-        check_new_api_envelope(status, &json, "/api/log/self", &active_secrets)?;
+        let url_str = build_logs_url(base_url, query, page, page_size)?;
+
+        let logs_fut = async {
+            let client = crate::proxy::http_client::no_redirect_for_url(&url_str)?;
+            let req = auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT))?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("获取站内日志失败: {e}"))?;
+            let (status, headers, body) = read_response_text(resp).await?;
+            let refreshed_cookie = auth
+                .current_cookie()
+                .and_then(|c| merge_set_cookies(c, &headers));
+            let active_secrets = auth.active_secrets();
+            let json = parse_json_body(status, &body, "/api/log/self", &active_secrets)?;
+            check_new_api_envelope(status, &json, "/api/log/self", &active_secrets)?;
+            Ok::<(Value, Option<String>), String>((json, refreshed_cookie))
+        };
+
+        let (logs_res, stat_cny, data_tokens) = tokio::join!(
+            logs_fut,
+            fetch_logs_stat(base_url, auth, query, quota_per_unit),
+            fetch_data_self_tokens(base_url, auth, query),
+        );
+        let (json, refreshed_cookie) = logs_res?;
 
         let data = json.get("data").unwrap_or(&Value::Null);
         let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
@@ -1103,20 +1091,14 @@ impl ZhudongClient {
             .map(|item| parse_log_item(item, quota_per_unit))
             .collect();
 
-        let mut total_quota = 0i64;
-        let mut total_prompt = 0i64;
-        let mut total_completion = 0i64;
-        for item in &items {
-            total_quota = total_quota.saturating_add(item.quota);
-            total_prompt = total_prompt.saturating_add(item.prompt_tokens);
-            total_completion = total_completion.saturating_add(item.completion_tokens);
-        }
-        let summary = ZhudongLogsSummary {
-            total_cny: quota_to_cny(total_quota, quota_per_unit),
-            total_prompt_tokens: total_prompt,
-            total_completion_tokens: total_completion,
-            total_requests: items.len(),
-        };
+        let summary = build_logs_summary(
+            &items,
+            total,
+            resp_page,
+            quota_per_unit,
+            stat_cny,
+            data_tokens,
+        );
 
         Ok((
             ZhudongLogsPage {
@@ -1359,6 +1341,243 @@ impl ZhudongClient {
         }
 
         merge_pricing_snapshot(live_pricing.as_ref(), usable_groups.as_ref(), &user_models)
+    }
+}
+
+fn build_logs_url(
+    base_url: &str,
+    query: &ZhudongLogsQuery,
+    page: u32,
+    page_size: u32,
+) -> Result<String, String> {
+    let mut url = url::Url::parse(&format!("{}/api/log/self", base_url.trim_end_matches('/')))
+        .map_err(|e| format!("构造日志地址失败: {e}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("p", &page.to_string());
+        pairs.append_pair("page_size", &page_size.to_string());
+        if let Some(model) = query
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("model_name", model);
+        }
+        if let Some(token) = query
+            .token_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("token_name", token);
+        }
+        if let Some(start_ts) = query.start_timestamp.filter(|&ts| ts > 0) {
+            pairs.append_pair("start_timestamp", &start_ts.to_string());
+        }
+        if let Some(end_ts) = query.end_timestamp.filter(|&ts| ts > 0) {
+            pairs.append_pair("end_timestamp", &end_ts.to_string());
+        }
+    }
+    Ok(url.to_string())
+}
+
+fn build_logs_stat_url(base_url: &str, query: &ZhudongLogsQuery) -> Option<String> {
+    let mut url = url::Url::parse(&format!(
+        "{}/api/log/self/stat",
+        base_url.trim_end_matches('/')
+    ))
+    .ok()?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("type", "2");
+        if let Some(start_ts) = query.start_timestamp.filter(|&ts| ts > 0) {
+            pairs.append_pair("start_timestamp", &start_ts.to_string());
+        }
+        if let Some(end_ts) = query.end_timestamp.filter(|&ts| ts > 0) {
+            pairs.append_pair("end_timestamp", &end_ts.to_string());
+        }
+        if let Some(model) = query
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("model_name", model);
+        }
+        if let Some(token) = query
+            .token_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("token_name", token);
+        }
+    }
+    Some(url.to_string())
+}
+
+fn build_data_self_url(base_url: &str, query: &ZhudongLogsQuery) -> Option<String> {
+    if query
+        .token_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let start_ts = query.start_timestamp.filter(|&ts| ts > 0)?;
+    let end_ts = query.end_timestamp.filter(|&ts| ts > 0)?;
+    let mut url =
+        url::Url::parse(&format!("{}/api/data/self", base_url.trim_end_matches('/'))).ok()?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("start_timestamp", &start_ts.to_string());
+        pairs.append_pair("end_timestamp", &end_ts.to_string());
+    }
+    Some(url.to_string())
+}
+
+pub(crate) fn parse_logs_stat_response(
+    status: u16,
+    body: &str,
+    quota_per_unit: i64,
+) -> Option<f64> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let json = serde_json::from_str::<Value>(body).ok()?;
+    if json.get("success") == Some(&Value::Bool(false)) || json.get("error").is_some() {
+        return None;
+    }
+    let data = json.get("data")?;
+    let quota = coerce_i64(data).or_else(|| data.get("quota").and_then(coerce_i64))?;
+    Some(quota_to_cny(quota, quota_per_unit))
+}
+
+pub(crate) fn parse_data_self_tokens_response(
+    status: u16,
+    body: &str,
+    model_filter: Option<&str>,
+) -> Option<i64> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let json = serde_json::from_str::<Value>(body).ok()?;
+    if json.get("success") == Some(&Value::Bool(false)) || json.get("error").is_some() {
+        return None;
+    }
+    let data = json.get("data")?;
+    let arr = data
+        .as_array()
+        .or_else(|| data.get("items").and_then(Value::as_array))?;
+
+    if arr.is_empty() {
+        return Some(0);
+    }
+
+    let needle = model_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let mut total_tokens = 0i64;
+    let mut saw_token_field = false;
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let token_val = obj
+            .get("token_used")
+            .or_else(|| obj.get("tokenUsed"))
+            .and_then(coerce_i64);
+        if token_val.is_some() {
+            saw_token_field = true;
+        }
+        if let Some(filter) = needle.as_deref() {
+            let entry_model = str_field(entry, &["model_name", "modelName"]).to_lowercase();
+            if !entry_model.contains(filter) {
+                continue;
+            }
+        }
+        if let Some(tokens) = token_val {
+            total_tokens = total_tokens.saturating_add(tokens.max(0));
+        }
+    }
+    if !saw_token_field {
+        return None;
+    }
+    Some(total_tokens)
+}
+
+async fn fetch_logs_stat(
+    base_url: &str,
+    auth: &ZhudongAuth,
+    query: &ZhudongLogsQuery,
+    quota_per_unit: i64,
+) -> Option<f64> {
+    let url_str = build_logs_stat_url(base_url, query)?;
+    let client = crate::proxy::http_client::no_redirect_for_url(&url_str).ok()?;
+    let req = auth
+        .apply_headers(client.get(&url_str).timeout(Duration::from_secs(12)))
+        .ok()?;
+    let resp = req.send().await.ok()?;
+    let (status, _headers, body) = read_response_text(resp).await.ok()?;
+    parse_logs_stat_response(status, &body, quota_per_unit)
+}
+
+async fn fetch_data_self_tokens(
+    base_url: &str,
+    auth: &ZhudongAuth,
+    query: &ZhudongLogsQuery,
+) -> Option<i64> {
+    let url_str = build_data_self_url(base_url, query)?;
+    let client = crate::proxy::http_client::no_redirect_for_url(&url_str).ok()?;
+    let req = auth
+        .apply_headers(client.get(&url_str).timeout(Duration::from_secs(12)))
+        .ok()?;
+    let resp = req.send().await.ok()?;
+    let (status, _headers, body) = read_response_text(resp).await.ok()?;
+    parse_data_self_tokens_response(status, &body, query.model_name.as_deref())
+}
+
+fn build_logs_summary(
+    items: &[ZhudongLogItem],
+    total: usize,
+    resp_page: u32,
+    quota_per_unit: i64,
+    stat_cny: Option<f64>,
+    data_tokens: Option<i64>,
+) -> ZhudongLogsSummary {
+    let mut total_quota = 0i64;
+    let mut total_prompt = 0i64;
+    let mut total_completion = 0i64;
+    for item in items {
+        total_quota = total_quota.saturating_add(item.quota);
+        total_prompt = total_prompt.saturating_add(item.prompt_tokens);
+        total_completion = total_completion.saturating_add(item.completion_tokens);
+    }
+    let page_cny = quota_to_cny(total_quota, quota_per_unit);
+    let page_tokens = total_prompt.saturating_add(total_completion);
+    let is_single_page_full = (resp_page <= 1 && total <= items.len()) || total == 0;
+
+    let (period_cny, period_tokens, is_period_aggregate) = if is_single_page_full {
+        (Some(stat_cny.unwrap_or(page_cny)), Some(page_tokens), true)
+    } else {
+        let resolved_tokens = data_tokens
+            .filter(|&dt| dt > 0 || page_tokens == 0)
+            .map(|dt| dt.max(page_tokens));
+        (stat_cny, resolved_tokens, stat_cny.is_some())
+    };
+
+    ZhudongLogsSummary {
+        total_cny: period_cny.unwrap_or(page_cny),
+        total_prompt_tokens: total_prompt,
+        total_completion_tokens: total_completion,
+        total_requests: items.len(),
+        period_cny,
+        period_tokens,
+        is_period_aggregate,
     }
 }
 
@@ -2234,5 +2453,178 @@ mod tests {
         assert!(ok_res.success);
         assert_eq!(ok_res.quota_added, 500_000);
         assert_eq!(ok_cookie.as_deref(), Some("session=rotated_sess_999999"));
+    }
+
+    #[test]
+    fn logs_url_builders_attach_timestamps_and_gate_data_self() {
+        let base = "https://zzz.wbzai.cn/";
+        let query = ZhudongLogsQuery {
+            page: Some(2),
+            page_size: Some(20),
+            model_name: Some(" claude-sonnet ".into()),
+            token_name: None,
+            start_timestamp: Some(1_733_270_400),
+            end_timestamp: Some(1_733_356_799),
+        };
+
+        let logs_url = build_logs_url(base, &query, 2, 20).unwrap();
+        assert!(logs_url.starts_with("https://zzz.wbzai.cn/api/log/self?"));
+        assert!(logs_url.contains("p=2"));
+        assert!(logs_url.contains("page_size=20"));
+        assert!(logs_url.contains("model_name=claude-sonnet"));
+        assert!(logs_url.contains("start_timestamp=1733270400"));
+        assert!(logs_url.contains("end_timestamp=1733356799"));
+        assert!(!logs_url.contains("type=2"));
+
+        let stat_url = build_logs_stat_url(base, &query).unwrap();
+        assert!(stat_url.starts_with("https://zzz.wbzai.cn/api/log/self/stat?"));
+        assert!(stat_url.contains("type=2"));
+        assert!(stat_url.contains("start_timestamp=1733270400"));
+        assert!(stat_url.contains("end_timestamp=1733356799"));
+        assert!(stat_url.contains("model_name=claude-sonnet"));
+
+        let data_url = build_data_self_url(base, &query).unwrap();
+        assert_eq!(
+            data_url,
+            "https://zzz.wbzai.cn/api/data/self?start_timestamp=1733270400&end_timestamp=1733356799"
+        );
+
+        // Non-empty token_name skips /api/data/self
+        let with_token = ZhudongLogsQuery {
+            token_name: Some("my-key".into()),
+            ..query.clone()
+        };
+        assert!(build_data_self_url(base, &with_token).is_none());
+        assert!(build_logs_stat_url(base, &with_token)
+            .unwrap()
+            .contains("token_name=my-key"));
+
+        // Missing or non-positive timestamps skip /api/data/self and omit params on /api/log/self
+        let no_ts = ZhudongLogsQuery {
+            start_timestamp: Some(0),
+            end_timestamp: None,
+            ..Default::default()
+        };
+        let logs_no_ts = build_logs_url(base, &no_ts, 1, 20).unwrap();
+        assert!(!logs_no_ts.contains("start_timestamp"));
+        assert!(!logs_no_ts.contains("end_timestamp"));
+        assert!(build_data_self_url(base, &no_ts).is_none());
+    }
+
+    #[test]
+    fn logs_stat_and_data_self_parsers_handle_valid_and_fallback_cases() {
+        assert_eq!(
+            parse_logs_stat_response(200, r#"{"success":true,"data":{"quota":1250000}}"#, 500_000),
+            Some(2.5)
+        );
+        assert_eq!(
+            parse_logs_stat_response(200, r#"{"success":true,"data":{"quota":0}}"#, 500_000),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_logs_stat_response(200, r#"{"success":true,"data":500000}"#, 500_000),
+            Some(1.0)
+        );
+        assert!(parse_logs_stat_response(200, r#"{"success":true,"data":{}}"#, 500_000).is_none());
+        assert!(parse_logs_stat_response(
+            200,
+            r#"{"success":false,"message":"disabled"}"#,
+            500_000
+        )
+        .is_none());
+        assert!(parse_logs_stat_response(404, "not found", 500_000).is_none());
+
+        let data_body = r#"{
+            "success": true,
+            "data": [
+                {"model_name": "claude-sonnet-5-5", "token_used": 120000},
+                {"model_name": "Claude-Opus-5-5", "token_used": 80000},
+                {"model_name": "deepseek-v4-pro", "token_used": 50000}
+            ]
+        }"#;
+        assert_eq!(
+            parse_data_self_tokens_response(200, data_body, None),
+            Some(250_000)
+        );
+        assert_eq!(
+            parse_data_self_tokens_response(200, data_body, Some("claude")),
+            Some(200_000)
+        );
+        assert_eq!(
+            parse_data_self_tokens_response(200, data_body, Some("DEEPSEEK-V4-PRO")),
+            Some(50_000)
+        );
+        assert_eq!(
+            parse_data_self_tokens_response(200, r#"{"success":true,"data":[]}"#, None),
+            Some(0)
+        );
+        assert!(
+            parse_data_self_tokens_response(200, r#"{"success":true,"data":null}"#, None).is_none()
+        );
+        assert!(parse_data_self_tokens_response(
+            200,
+            r#"{"success":true,"data":[{"unexpected":1}]}"#,
+            None
+        )
+        .is_none());
+        assert!(parse_data_self_tokens_response(500, "err", None).is_none());
+    }
+
+    #[test]
+    fn build_logs_summary_distinguishes_single_page_and_multi_page_aggregates() {
+        let mk_item = |quota: i64, prompt: i64, completion: i64| ZhudongLogItem {
+            id: 1,
+            created_at: 1_733_300_000,
+            log_type: 2,
+            model_name: "claude-sonnet-5-5".into(),
+            token_name: "main".into(),
+            group: "default".into(),
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            quota,
+            cost_cny: quota_to_cny(quota, 500_000),
+            use_time: 2,
+            is_stream: true,
+            content: String::new(),
+        };
+        let items = vec![mk_item(250_000, 1_000, 500), mk_item(500_000, 2_000, 1_500)];
+
+        // Single page: total <= items.len(), uses stat_cny if available and exact page tokens
+        let single = build_logs_summary(&items, 2, 1, 500_000, Some(1.75), Some(999_999));
+        assert_eq!(single.period_cny, Some(1.75));
+        assert!((single.total_cny - 1.75).abs() < 1e-6);
+        assert_eq!(single.period_tokens, Some(5_000));
+        assert!(single.is_period_aggregate);
+
+        // Single page without stat_cny falls back to exact page_cny
+        let single_fallback = build_logs_summary(&items, 2, 1, 500_000, None, None);
+        assert_eq!(single_fallback.period_cny, Some(1.5));
+        assert!((single_fallback.total_cny - 1.5).abs() < 1e-6);
+        assert_eq!(single_fallback.period_tokens, Some(5_000));
+        assert!(single_fallback.is_period_aggregate);
+
+        // Multi-page with stat + data/self
+        let multi = build_logs_summary(&items, 120, 1, 500_000, Some(42.5), Some(800_000));
+        assert_eq!(multi.period_cny, Some(42.5));
+        assert!((multi.total_cny - 42.5).abs() < 1e-6);
+        assert_eq!(multi.period_tokens, Some(800_000));
+        assert!(multi.is_period_aggregate);
+
+        // Multi-page with stat only (e.g. token_name filter active)
+        let multi_stat_only = build_logs_summary(&items, 120, 1, 500_000, Some(18.0), None);
+        assert_eq!(multi_stat_only.period_cny, Some(18.0));
+        assert_eq!(multi_stat_only.period_tokens, None);
+        assert!(multi_stat_only.is_period_aggregate);
+
+        // Multi-page where data/self returned empty array (0) while page has tokens -> None
+        let multi_empty_data = build_logs_summary(&items, 120, 1, 500_000, Some(18.0), Some(0));
+        assert_eq!(multi_empty_data.period_tokens, None);
+
+        // Multi-page where upstream disabled both /stat and /data/self -> fallback to page_cny
+        let multi_none = build_logs_summary(&items, 120, 1, 500_000, None, None);
+        assert_eq!(multi_none.period_cny, None);
+        assert_eq!(multi_none.period_tokens, None);
+        assert!(!multi_none.is_period_aggregate);
+        assert!((multi_none.total_cny - 1.5).abs() < 1e-6);
     }
 }

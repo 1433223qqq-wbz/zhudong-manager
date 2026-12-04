@@ -40,7 +40,7 @@ const MAX_EXPANDED_ENV_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REGISTRY_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const REGISTRY_CACHE_TTL: Duration = Duration::from_secs(600);
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -199,6 +199,7 @@ pub fn is_under_managed_npm_prefix(path: &Path) -> bool {
 /// 当可执行文件位于内置隔离 npm 全局前缀之下且内置 Node bin 目录存在时，
 /// 将内置 Node bin 目录前置到 `base_path` 首位（避免被系统旧版 Node 截胡）；
 /// 否则原样返回 `base_path`。
+#[cfg(any(target_os = "windows", test))]
 pub fn path_env_for_tool_binary(tool_path: &Path, base_path: &str) -> String {
     if !is_under_managed_npm_prefix(tool_path) {
         return base_path.to_string();
@@ -220,7 +221,8 @@ pub fn path_env_for_tool_binary(tool_path: &Path, base_path: &str) -> String {
     }
 }
 
-/// [`path_env_for_tool_binary`] 的 `OsStr` 版本，保留 Unix PATH 中可能存在的非 UTF-8 字节。
+/// `path_env_for_tool_binary` 的 `OsStr` 版本，保留 Unix PATH 中可能存在的非 UTF-8 字节。
+#[cfg(any(not(target_os = "windows"), test))]
 pub fn path_os_for_tool_binary(
     tool_path: &Path,
     base_path: &std::ffi::OsStr,
@@ -299,25 +301,6 @@ pub struct LifecycleRuntimeEnv {
     pub npm_registry: Option<String>,
 }
 
-/// 为工具安装 / 升级准备 Node.js/npm 运行时环境与高速 npm registry（按默认最低主版本要求）。
-pub async fn prepare_tool_runtime_env<F>(
-    needs_npm: bool,
-    force_managed_node: bool,
-    progress: F,
-) -> Result<LifecycleRuntimeEnv, String>
-where
-    F: Fn(&str) + Send + Sync,
-{
-    prepare_tool_runtime_env_for_min_version(
-        needs_npm,
-        force_managed_node,
-        MIN_SYSTEM_NODE_MAJOR,
-        0,
-        progress,
-    )
-    .await
-}
-
 /// 确保内置 Node.js 至少满足 `(min_major, min_minor)`（不足或缺失时自动下载/升级）。
 pub async fn ensure_managed_node_min_version<F>(
     min_major: u64,
@@ -336,7 +319,7 @@ where
 
     if already_ready {
         progress(&format!(
-            "检测到内置 Node.js v{MANAGED_NODE_VERSION} LTS 运行环境已就绪..."
+            "内置 Node.js v{MANAGED_NODE_VERSION} LTS 已就绪 (100%)"
         ));
     } else {
         install_managed_node(req_major, req_minor, &progress).await?;
@@ -406,7 +389,7 @@ where
 
         if already_ready {
             progress(&format!(
-                "检测到当前环境缺少满足要求的 Node.js/npm，自动启用已就绪的内置 Node.js v{MANAGED_NODE_VERSION} LTS 运行环境..."
+                "内置 Node.js v{MANAGED_NODE_VERSION} LTS 已就绪 (100%)"
             ));
         } else {
             install_managed_node(req_major, req_minor, &progress).await?;
@@ -447,9 +430,12 @@ where
         .map_err(|e| format!("创建运行时目录任务失败: {e}"))?
         .map_err(|e| format!("创建运行时目录失败: {e}"))?;
 
+    progress("正在检测最快内置 Node.js 下载镜像 (2%)...");
     let archive_path = download_verified_node_archive(&runtimes_dir, spec, progress).await?;
 
-    progress("下载完成并已通过 SHA-256 校验，正在解压内置 Node.js 运行环境...");
+    progress(&format!(
+        "正在校验并解压内置 Node.js v{MANAGED_NODE_VERSION} LTS (92%)..."
+    ));
     let extract_result = tokio::task::spawn_blocking(move || {
         let res = extract_and_install_managed_node(&archive_path);
         let _ = std::fs::remove_file(&archive_path);
@@ -482,7 +468,7 @@ where
     }
 
     progress(&format!(
-        "内置 Node.js v{MANAGED_NODE_VERSION} LTS 就绪，正在继续安装工具..."
+        "内置 Node.js v{MANAGED_NODE_VERSION} LTS 已就绪 (100%)"
     ));
     Ok(())
 }
@@ -588,7 +574,8 @@ where
 
     let mut downloaded: u64 = 0;
     let mut last_pct: Option<u64> = None;
-    let mut last_emit = Instant::now();
+    let started = Instant::now();
+    let mut last_emit = started;
     let mut stream_err: Option<String> = None;
 
     let mut stream = response.bytes_stream();
@@ -611,26 +598,28 @@ where
             break;
         }
 
+        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+        let speed = dl_mb / started.elapsed().as_secs_f64().max(0.1);
         if let Some(total) = total_bytes.filter(|&total| total > 0) {
             let pct = downloaded
                 .saturating_mul(100)
                 .min(total.saturating_mul(100))
                 / total;
-            let pct_jumped = last_pct.is_none_or(|prev| pct >= prev.saturating_add(5));
-            let interval_due =
-                last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL && last_pct != Some(pct);
+            let pct_jumped = last_pct.is_none_or(|prev| pct >= prev.saturating_add(2));
+            let interval_due = last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL;
             if pct_jumped || interval_due {
+                let total_mb = total as f64 / (1024.0 * 1024.0);
                 progress(&format!(
-                    "正在下载内置 Node.js v{MANAGED_NODE_VERSION} LTS ({pct}%)..."
+                    "正在下载内置 Node.js v{MANAGED_NODE_VERSION} LTS: {dl_mb:.1} / {total_mb:.1} MB ({pct}%, {speed:.1} MB/s)"
                 ));
                 last_pct = Some(pct);
                 last_emit = Instant::now();
             }
-        } else if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-            let mb = downloaded as f64 / (1024.0 * 1024.0);
+        } else if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL || last_pct.is_none() {
             progress(&format!(
-                "正在下载内置 Node.js v{MANAGED_NODE_VERSION} LTS ({mb:.1} MB)..."
+                "正在下载内置 Node.js v{MANAGED_NODE_VERSION} LTS: {dl_mb:.1} MB ({speed:.1} MB/s)"
             ));
+            last_pct = Some(0);
             last_emit = Instant::now();
         }
     }

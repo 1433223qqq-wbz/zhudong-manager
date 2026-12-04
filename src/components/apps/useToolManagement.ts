@@ -332,12 +332,13 @@ const latestToolVersionRequests = new Map<string, number>();
  */
 export type ToolProgress =
   | { stage: "queued" }
-  | { stage: "running"; startedAt: number; line?: string };
+  | { stage: "running"; startedAt: number; line?: string; percent?: number };
 
 interface ToolLifecycleProgressEvent {
   tools: string[];
   stage: "queued" | "running" | "output";
   line?: string;
+  percent?: number;
 }
 
 interface ToolManagementState {
@@ -373,10 +374,25 @@ function updateToolManagementState(update: Partial<ToolManagementState>) {
   toolManagementListeners.forEach((listener) => listener());
 }
 
+function parsePercent(percent?: number, line?: string): number | undefined {
+  if (typeof percent === "number" && Number.isFinite(percent)) {
+    return Math.max(0, Math.min(100, Math.round(percent)));
+  }
+  if (line) {
+    const match = line.match(/\b(\d{1,3})(?:\.\d+)?%/);
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (parsed >= 0 && parsed <= 100) return parsed;
+    }
+  }
+  return undefined;
+}
+
 // 进度只记给仍在忙的工具：任务结束后迟到的输出不会让卡片重新出现进度。
 function applyToolProgressEvent(event: ToolLifecycleProgressEvent) {
   const next = new Map(toolManagementState.toolProgress);
   let changed = false;
+  const parsedPercent = parsePercent(event.percent, event.line);
   for (const name of event.tools) {
     const tool = name as ToolName;
     if (!toolManagementState.busyTools.has(tool)) continue;
@@ -386,11 +402,17 @@ function applyToolProgressEvent(event: ToolLifecycleProgressEvent) {
     } else if (event.stage === "running" || current?.stage !== "running") {
       next.set(tool, {
         stage: "running",
-        startedAt: Date.now(),
+        startedAt:
+          current?.stage === "running" ? current.startedAt : Date.now(),
         line: event.line,
+        percent: parsedPercent,
       });
-    } else if (event.line) {
-      next.set(tool, { ...current, line: event.line });
+    } else if (event.line || parsedPercent !== undefined) {
+      next.set(tool, {
+        ...current,
+        line: event.line || current.line,
+        percent: parsedPercent ?? current.percent,
+      });
     } else {
       continue;
     }

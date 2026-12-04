@@ -44,6 +44,8 @@ pub(super) struct ToolLifecycleProgressPayload {
     pub stage: ToolLifecycleStage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
 }
 
 type Sink = Arc<dyn Fn(ToolLifecycleProgressPayload) + Send + Sync>;
@@ -93,24 +95,34 @@ impl ToolLifecycleProgress {
         Self::with_sink(&[], Arc::new(|_| {}))
     }
 
-    fn send(&self, stage: ToolLifecycleStage, line: Option<String>) {
+    fn send(&self, stage: ToolLifecycleStage, line: Option<String>, percent: Option<u8>) {
         (self.sink)(ToolLifecycleProgressPayload {
             tools: self.tools.clone(),
             stage,
             line,
+            percent,
         });
     }
 
     pub fn queued(&self) {
-        self.send(ToolLifecycleStage::Queued, None);
+        self.send(ToolLifecycleStage::Queued, None, None);
     }
 
     pub fn running(&self) {
-        self.send(ToolLifecycleStage::Running, None);
+        self.send(ToolLifecycleStage::Running, None, None);
     }
 
     pub fn output(&self, line: String) {
-        self.send(ToolLifecycleStage::Output, Some(line));
+        let pct = extract_percent_from_line(&line);
+        self.output_with_percent(line, pct);
+    }
+
+    pub fn output_with_percent(&self, line: String, percent: Option<u8>) {
+        self.send(
+            ToolLifecycleStage::Output,
+            Some(line),
+            percent.map(|p| p.min(100)),
+        );
     }
 }
 
@@ -145,6 +157,7 @@ fn run_with_progress_with_limits(
 
     let mut child = command.spawn()?;
     let throttle = Arc::new(LineThrottle::new(OUTPUT_THROTTLE));
+    let tracker = Arc::new(Mutex::new(ProgressTracker::default()));
     let stopped = Arc::new(AtomicBool::new(false));
     let readers = [
         child
@@ -160,11 +173,19 @@ fn run_with_progress_with_limits(
         pipe.map(|pipe| {
             let progress = progress.clone();
             let throttle = throttle.clone();
+            let tracker = tracker.clone();
             let stopped = stopped.clone();
             let captured = Arc::new(Mutex::new(Vec::new()));
             let captured_for_thread = captured.clone();
             let handle = std::thread::spawn(move || {
-                read_lines(pipe, &progress, &throttle, &captured_for_thread, &stopped)
+                read_lines(
+                    pipe,
+                    &progress,
+                    &throttle,
+                    &tracker,
+                    &captured_for_thread,
+                    &stopped,
+                )
             });
             (handle, captured)
         })
@@ -248,6 +269,7 @@ fn read_lines(
     mut pipe: Box<dyn Read + Send>,
     progress: &ToolLifecycleProgress,
     throttle: &LineThrottle,
+    tracker: &Mutex<ProgressTracker>,
     captured: &Mutex<Vec<u8>>,
     stopped: &AtomicBool,
 ) {
@@ -264,7 +286,7 @@ fn read_lines(
         captured.lock_recover().extend_from_slice(&chunk[..read]);
         for &byte in &chunk[..read] {
             if byte == b'\n' || byte == b'\r' {
-                offer_line(&pending, progress, throttle);
+                offer_line(&pending, progress, throttle, tracker);
                 pending.clear();
             } else {
                 pending.push(byte);
@@ -272,17 +294,143 @@ fn read_lines(
         }
     }
     if !stopped.load(Ordering::Relaxed) {
-        offer_line(&pending, progress, throttle);
+        offer_line(&pending, progress, throttle, tracker);
     }
 }
 
-fn offer_line(bytes: &[u8], progress: &ToolLifecycleProgress, throttle: &LineThrottle) {
+fn offer_line(
+    bytes: &[u8],
+    progress: &ToolLifecycleProgress,
+    throttle: &LineThrottle,
+    tracker: &Mutex<ProgressTracker>,
+) {
     if bytes.is_empty() {
         return;
     }
-    if let Some(line) = clean_progress_line(&super::decode_command_output(bytes)) {
-        throttle.offer(line, progress);
+    if let Some(cleaned) = clean_progress_line(&super::decode_command_output(bytes)) {
+        let (line, percent) = tracker.lock_recover().transform_line(cleaned);
+        throttle.offer(line, percent, progress);
     }
+}
+
+/// 从单行输出提取结构化百分比（`0..=100`）：
+/// - 优先匹配显式百分比（如 `45%`、`45.6%`、`(45%)`）；
+/// - 其次匹配步骤标记（如 `[4/5]`，其中 `0 < k <= n <= 100`）。
+pub(super) fn extract_percent_from_line(line: &str) -> Option<u8> {
+    static PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^0-9A-Za-z.%])(\d{1,3}(?:\.\d+)?)%(?:[^0-9A-Za-z]|$)")
+            .expect("valid regex")
+    });
+    if let Some(val) = PERCENT_RE
+        .captures(line)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<f64>().ok())
+    {
+        return Some(val.round().clamp(0.0, 100.0) as u8);
+    }
+
+    static STEP_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[(\d{1,3})\s*/\s*(\d{1,3})\]").expect("valid regex"));
+    STEP_RE.captures_iter(line).find_map(|caps| {
+        let k = caps.get(1)?.as_str().parse::<u32>().ok()?;
+        let n = caps.get(2)?.as_str().parse::<u32>().ok()?;
+        (n <= 100 && (1..=n).contains(&k)).then_some(((k * 100) / n) as u8)
+    })
+}
+
+/// 跨 stdout / stderr 共享的流式进度解析器：将 `npm http fetch` 与完成汇总行映射为
+/// 人类可读文案和递增百分比，同时完全不修改 `captured` 原始字节。
+#[derive(Default)]
+struct ProgressTracker {
+    npm_fetches: u32,
+}
+
+impl ProgressTracker {
+    fn transform_line(&mut self, line: String) -> (String, Option<u8>) {
+        if let Some(pkg) = parse_npm_http_fetch_package(&line) {
+            self.npm_fetches = self.npm_fetches.saturating_add(1);
+            let n = self.npm_fetches;
+            let n_u64 = u64::from(n);
+            let pct = (12 + (76 * n_u64) / (n_u64 + 12)).min(88) as u8;
+            return (format!("正在下载依赖包（已完成 {n} 项）: {pkg}"), Some(pct));
+        }
+        if is_npm_install_summary_line(&line) {
+            return (line, Some(96));
+        }
+        let pct = extract_percent_from_line(&line);
+        (line, pct)
+    }
+}
+
+fn parse_npm_http_fetch_package(line: &str) -> Option<String> {
+    static NPM_HTTP_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bnpm\s+http\s+fetch\s+GET\s+(?:200|304)\s+(https?://\S+)")
+            .expect("valid regex")
+    });
+    let caps = NPM_HTTP_FETCH_RE.captures(line)?;
+    let raw_url = caps.get(1)?.as_str();
+    let parsed = url::Url::parse(raw_url).ok()?;
+    extract_npm_package_from_url_path(parsed.path())
+        .or_else(|| parsed.host_str().map(str::to_string))
+}
+
+fn extract_npm_package_from_url_path(path: &str) -> Option<String> {
+    let decoded = decode_url_path_segment(path);
+    let segments: Vec<&str> = decoded.split('/').filter(|seg| !seg.is_empty()).collect();
+    let last = *segments.last()?;
+    if last.to_ascii_lowercase().ends_with(".tgz") {
+        return Some(last.to_string());
+    }
+    if let Some(pair) = segments
+        .windows(2)
+        .rev()
+        .find(|pair| pair[0].starts_with('@') && pair[1] != "-")
+    {
+        return Some(format!("{}/{}", pair[0], pair[1]));
+    }
+    Some(last.to_string())
+}
+
+fn decode_url_path_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(byte) = decode_percent_escape(bytes, i) {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_percent_escape(bytes: &[u8], idx: usize) -> Option<u8> {
+    if *bytes.get(idx)? != b'%' {
+        return None;
+    }
+    let hi = hex_val(*bytes.get(idx + 1)?)?;
+    let lo = hex_val(*bytes.get(idx + 2)?)?;
+    Some((hi << 4) | lo)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_npm_install_summary_line(line: &str) -> bool {
+    static SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:added|changed)\s+\d+\s+packages?\b|\bup to date\b")
+            .expect("valid regex")
+    });
+    SUMMARY_RE.is_match(line)
 }
 
 /// 去掉终端控制序列和不可见字符，过长截断；没有字母或数字的行（空行、纯框线）返回 `None`。
@@ -334,7 +482,7 @@ struct LineThrottle {
 
 struct ThrottleState {
     last_sent: Option<Instant>,
-    held: Option<String>,
+    held: Option<(String, Option<u8>)>,
 }
 
 impl LineThrottle {
@@ -348,7 +496,7 @@ impl LineThrottle {
         }
     }
 
-    fn offer(&self, line: String, progress: &ToolLifecycleProgress) {
+    fn offer(&self, line: String, percent: Option<u8>, progress: &ToolLifecycleProgress) {
         let send_now = {
             let mut state = self.state.lock_recover();
             let due = state
@@ -358,19 +506,19 @@ impl LineThrottle {
                 state.last_sent = Some(Instant::now());
                 state.held = None;
             } else {
-                state.held = Some(line.clone());
+                state.held = Some((line.clone(), percent));
             }
             due
         };
         if send_now {
-            progress.output(line);
+            progress.output_with_percent(line, percent);
         }
     }
 
     fn flush(&self, progress: &ToolLifecycleProgress) {
         let held = self.state.lock_recover().held.take();
-        if let Some(line) = held {
-            progress.output(line);
+        if let Some((line, percent)) = held {
+            progress.output_with_percent(line, percent);
         }
     }
 }
@@ -448,18 +596,119 @@ mod tests {
     fn throttle_holds_fast_lines_and_flushes_the_last_one() {
         let (progress, events) = recording(&["codex"]);
         let throttle = LineThrottle::new(Duration::from_secs(60));
-        throttle.offer("first".into(), &progress);
-        throttle.offer("second".into(), &progress);
-        throttle.offer("third".into(), &progress);
+        throttle.offer("first".into(), Some(10), &progress);
+        throttle.offer("second".into(), Some(50), &progress);
+        throttle.offer("third".into(), Some(90), &progress);
         throttle.flush(&progress);
         throttle.flush(&progress);
-        let lines: Vec<_> = events
-            .lock()
-            .unwrap()
+        let received = events.lock().unwrap();
+        let lines: Vec<_> = received
             .iter()
-            .map(|event| event.line.clone().unwrap())
+            .map(|event| (event.line.clone().unwrap(), event.percent))
             .collect();
-        assert_eq!(lines, ["first", "third"]);
+        assert_eq!(
+            lines,
+            [
+                ("first".to_string(), Some(10)),
+                ("third".to_string(), Some(90))
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_percent_from_line_handles_percentages_and_steps() {
+        assert_eq!(extract_percent_from_line("(45%)"), Some(45));
+        assert_eq!(extract_percent_from_line("45.6%"), Some(46));
+        assert_eq!(
+            extract_percent_from_line(
+                "正在下载内置 Node.js v24.23.0 LTS: 12.0 / 30.0 MB (40%, 8.5 MB/s)"
+            ),
+            Some(40)
+        );
+        assert_eq!(extract_percent_from_line("150%"), Some(100));
+        assert_eq!(extract_percent_from_line("==> [4/5] Installing"), Some(80));
+        assert_eq!(extract_percent_from_line("[1/4] Resolving"), Some(25));
+        assert_eq!(extract_percent_from_line("added 1 package"), None);
+        assert_eq!(extract_percent_from_line("plain status text"), None);
+        assert_eq!(extract_percent_from_line("[0/5] invalid"), None);
+        assert_eq!(extract_percent_from_line("[6/5] invalid"), None);
+        assert_eq!(
+            extract_percent_from_line("https://registry.npmjs.org/%40anthropic-ai%2fclaude-code"),
+            None
+        );
+    }
+
+    #[test]
+    fn progress_tracker_transforms_npm_http_fetch_and_climbs_percent() {
+        let mut tracker = ProgressTracker::default();
+
+        let (line1, pct1) = tracker.transform_line(
+            "npm http fetch GET 200 https://registry.npmjs.org/@anthropic-ai%2fclaude-code 120ms (cache miss)"
+                .to_string(),
+        );
+        assert_eq!(
+            line1,
+            "正在下载依赖包（已完成 1 项）: @anthropic-ai/claude-code"
+        );
+        assert_eq!(pct1, Some(17));
+
+        let (line2, pct2) = tracker.transform_line(
+            "NPM HTTP FETCH GET 200 https://registry.npmmirror.com/openclaw/-/openclaw-2026.3.1.tgz 310ms"
+                .to_string(),
+        );
+        assert_eq!(
+            line2,
+            "正在下载依赖包（已完成 2 项）: openclaw-2026.3.1.tgz"
+        );
+        assert_eq!(pct2, Some(22));
+        assert!(pct2 > pct1);
+
+        let mut prev = pct2.unwrap();
+        for _ in 0..200 {
+            let (_, pct) = tracker.transform_line(
+                "npm http fetch GET 200 https://registry.npmmirror.com/dep/-/dep-1.0.0.tgz 10ms"
+                    .to_string(),
+            );
+            let cur = pct.unwrap();
+            assert!((prev..=88).contains(&cur));
+            prev = cur;
+        }
+
+        // Non-npm step line keeps exact text while extracting percentage.
+        let (step_line, step_pct) = tracker.transform_line("==> [4/5] Installing".to_string());
+        assert_eq!(step_line, "==> [4/5] Installing");
+        assert_eq!(step_pct, Some(80));
+    }
+
+    #[test]
+    fn progress_tracker_marks_npm_summary_lines_at_96_percent() {
+        let mut tracker = ProgressTracker::default();
+        for summary in [
+            "added 42 packages",
+            "added 1 package in 2s",
+            "changed 3 packages in 4s",
+            "up to date, audited 10 packages in 1s",
+        ] {
+            let (line, pct) = tracker.transform_line(summary.to_string());
+            assert_eq!(line, summary);
+            assert_eq!(pct, Some(96), "{summary}");
+        }
+    }
+
+    #[test]
+    fn output_with_percent_serializes_percent_field_when_present() {
+        let (progress, events) = recording(&["claude"]);
+        progress.output("正在检测最快内置 Node.js 下载镜像 (2%)...".into());
+        progress.output_with_percent("正在连接下载源并准备执行...".into(), Some(5));
+        let events = events.lock().unwrap();
+        assert_eq!(
+            serde_json::to_string(&events[0]).unwrap(),
+            r#"{"tools":["claude"],"stage":"output","line":"正在检测最快内置 Node.js 下载镜像 (2%)...","percent":2}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&events[1]).unwrap(),
+            r#"{"tools":["claude"],"stage":"output","line":"正在连接下载源并准备执行...","percent":5}"#
+        );
     }
 
     #[cfg(unix)]

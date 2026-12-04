@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
@@ -9,6 +10,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
@@ -58,6 +60,7 @@ import {
   useZhudongTokens,
 } from "@/hooks/useZhudong";
 import { useAppMode } from "@/lib/query/proxy";
+import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
 import { useTrayAppPageSeen } from "@/hooks/useTrayNavigation";
 import { useStreamCheck } from "@/hooks/useStreamCheck";
 import {
@@ -102,6 +105,28 @@ interface MyAiAppsViewProps {
 }
 
 const FLAGSHIP_APP_IDS: AppId[] = ZHUDONG_APPS.map((a) => a.id);
+
+// 未下载软件时的国内常见优先顺序（DeepSeek dsh / WorkBuddy / Kimi / OpenCode / OpenClaw 等靠前）
+const DOMESTIC_POPULAR_ORDER: readonly AppId[] = [
+  "dsh",
+  "workbuddy",
+  "kimi",
+  "opencode",
+  "openclaw",
+  "claude",
+  "codex",
+  "gemini",
+  "claude-desktop",
+  "hermes",
+  "pi",
+  "omp",
+];
+
+function getDomesticPriorityRank(appId: AppId): number {
+  const idx = DOMESTIC_POPULAR_ORDER.indexOf(appId);
+  return idx === -1 ? DOMESTIC_POPULAR_ORDER.length : idx;
+}
+
 const STREAM_CHECK_UNSUPPORTED_APPS = new Set<AppId>([
   "dsh",
   "workbuddy",
@@ -153,14 +178,40 @@ export function MyAiAppsView({
     const candidate = focusRequest?.app ?? initialAppId;
     return candidate && FLAGSHIP_APP_IDS.includes(candidate)
       ? candidate
-      : "claude";
+      : "dsh";
   });
+  const userManuallySelectedAppRef = useRef(
+    Boolean(focusRequest?.app || initialAppId),
+  );
+  const autoSelectedInitialRef = useRef(false);
+  const appStripRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = appStripRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      if (event.deltaY === 0) return;
+      const nextScrollLeft = el.scrollLeft + event.deltaY;
+      const atLeftEdge = el.scrollLeft <= 0 && event.deltaY < 0;
+      const atRightEdge =
+        el.scrollLeft + el.clientWidth >= el.scrollWidth - 1 &&
+        event.deltaY > 0;
+      if (atLeftEdge || atRightEdge) return;
+      event.preventDefault();
+      el.scrollLeft = nextScrollLeft;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const onFocusHandledRef = useRef(onFocusHandled);
   onFocusHandledRef.current = onFocusHandled;
 
   useEffect(() => {
     if (initialAppId && FLAGSHIP_APP_IDS.includes(initialAppId)) {
+      userManuallySelectedAppRef.current = true;
       setSelectedAppId(initialAppId);
     }
   }, [initialAppId]);
@@ -168,6 +219,7 @@ export function MyAiAppsView({
   useEffect(() => {
     if (!focusRequest) return;
     if (FLAGSHIP_APP_IDS.includes(focusRequest.app)) {
+      userManuallySelectedAppRef.current = true;
       setSelectedAppId(focusRequest.app);
     }
     onFocusHandledRef.current?.();
@@ -290,6 +342,79 @@ export function MyAiAppsView({
     }
     return map;
   }, [syncStatusQuery.data]);
+
+  const claudeDesktopStatusQuery = useQuery({
+    queryKey: CLAUDE_DESKTOP_STATUS_QUERY_KEY,
+    queryFn: () => providersApi.getClaudeDesktopStatus(),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const workbuddyStatusQuery = useQuery({
+    queryKey: ["config-status", "workbuddy"] as const,
+    queryFn: () => settingsApi.getConfigStatus("workbuddy"),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const desktopInstalledByApp = useMemo<Partial<Record<AppId, boolean>>>(
+    () => ({
+      "claude-desktop": Boolean(claudeDesktopStatusQuery.data?.installed),
+      workbuddy: Boolean(workbuddyStatusQuery.data?.exists),
+    }),
+    [
+      claudeDesktopStatusQuery.data?.installed,
+      workbuddyStatusQuery.data?.exists,
+    ],
+  );
+
+  const sortedApps = useMemo(() => {
+    const isInstalledApp = (app: ZhudongAppSpec) => {
+      if (app.toolName) {
+        const toolVer = toolVersionByName.get(app.toolName);
+        return Boolean(
+          (toolVer?.version && !toolVer.installed_but_broken) ||
+            (!toolVer?.installed_but_broken &&
+              (installReports?.[app.toolName]?.installs.length ?? 0) > 0),
+        );
+      }
+      return Boolean(desktopInstalledByApp[app.id]);
+    };
+
+    return [...ZHUDONG_APPS].sort((a, b) => {
+      const aInstalled = isInstalledApp(a) ? 0 : 1;
+      const bInstalled = isInstalledApp(b) ? 0 : 1;
+      if (aInstalled !== bInstalled) return aInstalled - bInstalled;
+
+      const aActive = syncByApp.get(a.id)?.isActive ? 0 : 1;
+      const bActive = syncByApp.get(b.id)?.isActive ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+
+      return getDomesticPriorityRank(a.id) - getDomesticPriorityRank(b.id);
+    });
+  }, [desktopInstalledByApp, installReports, syncByApp, toolVersionByName]);
+
+  // 首次完成本机安装探测后，若用户尚未手动点选卡片，自动选中排在首位的软件（已安装优先，否则 DeepSeek）
+  useEffect(() => {
+    if (userManuallySelectedAppRef.current || autoSelectedInitialRef.current) {
+      return;
+    }
+    const cliReady = installReports !== null;
+    const desktopReady =
+      !claudeDesktopStatusQuery.isLoading && !workbuddyStatusQuery.isLoading;
+    if (!cliReady || !desktopReady) return;
+    autoSelectedInitialRef.current = true;
+    const topApp = sortedApps[0];
+    if (topApp && topApp.id !== selectedAppId) {
+      setSelectedAppId(topApp.id);
+    }
+  }, [
+    claudeDesktopStatusQuery.isLoading,
+    installReports,
+    selectedAppId,
+    sortedApps,
+    workbuddyStatusQuery.isLoading,
+  ]);
 
   const currentAppSync = syncByApp.get(selectedAppId);
 
@@ -503,10 +628,11 @@ export function MyAiAppsView({
     selectedToolProgress?.stage === "running"
       ? selectedToolProgress.line
       : undefined;
-  const showSelectedToolProgress =
-    Boolean(selectedToolBusyAction) &&
-    (selectedToolProgress?.stage === "queued" ||
-      Boolean(selectedToolProgressLine));
+  const selectedToolProgressPercent =
+    selectedToolProgress?.stage === "running"
+      ? selectedToolProgress.percent
+      : undefined;
+  const showSelectedToolProgress = Boolean(selectedToolBusyAction);
 
   const supportsLocalProxy =
     currentAppSync?.supportsLocalProxy ?? selectedApp.supportsLocalProxy;
@@ -968,6 +1094,23 @@ export function MyAiAppsView({
           <div className="flex shrink-0 items-center gap-1.5">
             <Button
               type="button"
+              variant="neutral"
+              size="compact"
+              onClick={() => {
+                void settingsApi
+                  .openExternal(ZHUDONG_SITE_ORIGIN)
+                  .catch((error) => {
+                    toast.error("打开官网失败", {
+                      description: extractErrorMessage(error) || undefined,
+                    });
+                  });
+              }}
+            >
+              <Globe className="h-3.5 w-3.5 text-action-text" />
+              访问官网
+            </Button>
+            <Button
+              type="button"
               variant="quiet"
               size="compact"
               onClick={() => {
@@ -1016,8 +1159,8 @@ export function MyAiAppsView({
           <section aria-label="AI 应用切换栏" className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-caption font-medium text-fg-2">
-                选择要管理的 AI 编程工具（已支持 {ZHUDONG_APPS.length}{" "}
-                款核心应用）
+                选择要管理的 AI 编程工具（已安装优先，未安装优先推荐 DeepSeek /
+                WorkBuddy 等常用软件）
               </span>
               <button
                 type="button"
@@ -1027,27 +1170,34 @@ export function MyAiAppsView({
                 前往工具安装中心管理全部 CLI →
               </button>
             </div>
-            <div className="flex gap-2 overflow-x-auto pb-1.5">
-              {ZHUDONG_APPS.map((app) => {
+            <div
+              ref={appStripRef}
+              className="zd-h-scroll flex gap-2 overflow-x-auto pb-1.5"
+            >
+              {sortedApps.map((app) => {
                 const isSelected = app.id === selectedAppId;
                 const sync = syncByApp.get(app.id);
                 const toolVer = app.toolName
                   ? toolVersionByName.get(app.toolName)
                   : undefined;
-                const isInstalled = Boolean(
-                  (toolVer?.version && !toolVer.installed_but_broken) ||
-                    (!toolVer?.installed_but_broken &&
-                      app.toolName &&
-                      (installReports?.[app.toolName]?.installs.length ?? 0) >
-                        0),
-                );
+                const isInstalled = app.toolName
+                  ? Boolean(
+                      (toolVer?.version && !toolVer.installed_but_broken) ||
+                        (!toolVer?.installed_but_broken &&
+                          (installReports?.[app.toolName]?.installs.length ??
+                            0) > 0),
+                    )
+                  : Boolean(desktopInstalledByApp[app.id]);
                 return (
                   <button
                     key={app.id}
                     type="button"
-                    onClick={() => setSelectedAppId(app.id)}
+                    onClick={() => {
+                      userManuallySelectedAppRef.current = true;
+                      setSelectedAppId(app.id);
+                    }}
                     className={cn(
-                      "group relative flex shrink-0 items-center gap-2.5 rounded-panel border px-3.5 py-2.5 text-start transition-all",
+                      "group relative flex shrink-0 items-center gap-2.5 rounded-panel border px-3.5 py-2.5 text-start transition-[transform,border-color,background-color,box-shadow] duration-150 active:scale-[0.985]",
                       isSelected
                         ? "border-[var(--zd-brand-border)] bg-surface shadow-v7-sm ring-1 ring-[var(--zd-brand-border)]"
                         : "border-border bg-card/70 hover:border-border-strong hover:bg-surface",
@@ -1092,6 +1242,10 @@ export function MyAiAppsView({
                           ) : (
                             <span>未检测 CLI</span>
                           )
+                        ) : isInstalled ? (
+                          <span className="font-medium text-success-text">
+                            已安装 · 桌面端
+                          </span>
                         ) : (
                           <span>桌面端</span>
                         )}
@@ -1308,16 +1462,38 @@ export function MyAiAppsView({
             </div>
 
             {showSelectedToolProgress && (
-              <div className="mt-3 flex items-center gap-2 rounded-control border border-border bg-subtle px-3 py-2 text-caption text-fg-2">
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-action-text" />
-                <span
-                  className="min-w-0 flex-1 truncate font-mono text-[12px]"
-                  title={selectedToolProgressLine}
-                >
-                  {selectedToolProgress?.stage === "queued"
-                    ? "排队等待前序工具安装完成..."
-                    : selectedToolProgressLine || "正在执行安装任务..."}
-                </span>
+              <div className="mt-3 space-y-2 rounded-control border border-border bg-subtle px-3 py-2.5 text-caption text-fg-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-action-text" />
+                    <span
+                      className="min-w-0 flex-1 truncate font-mono text-[12px]"
+                      title={selectedToolProgressLine}
+                    >
+                      {selectedToolProgress?.stage === "queued"
+                        ? "排队等待前序工具安装完成..."
+                        : selectedToolProgressLine ||
+                          "正在连接下载源并准备安装..."}
+                    </span>
+                  </div>
+                  {typeof selectedToolProgressPercent === "number" && (
+                    <span className="shrink-0 font-semibold tabular-nums text-action-text">
+                      {selectedToolProgressPercent}%
+                    </span>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+                  {selectedToolProgress?.stage === "queued" ? (
+                    <div className="h-full w-1/6 rounded-full bg-fg-3 opacity-30" />
+                  ) : typeof selectedToolProgressPercent === "number" ? (
+                    <div
+                      className="h-full rounded-full bg-action transition-[width] duration-200"
+                      style={{ width: `${selectedToolProgressPercent}%` }}
+                    />
+                  ) : (
+                    <div className="tool-progress-indeterminate h-full rounded-full bg-action opacity-85" />
+                  )}
+                </div>
               </div>
             )}
 

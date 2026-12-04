@@ -57,13 +57,24 @@ import { ModelsAndSpeedView } from "./ModelsAndSpeedView";
 import { LocalRoutingView } from "./LocalRoutingView";
 import { ZhudongSettingsView } from "./ZhudongSettingsView";
 
-const AppsPage = lazy(() =>
-  import("@/components/apps/AppsPage").then((m) => ({ default: m.AppsPage })),
-);
-const UnifiedMcpPanel = lazy(() => import("@/components/mcp/UnifiedMcpPanel"));
-const UnifiedSkillsPanel = lazy(
-  () => import("@/components/skills/UnifiedSkillsPanel"),
-);
+const loadAppsPage = () =>
+  import("@/components/apps/AppsPage").then((m) => ({ default: m.AppsPage }));
+const loadMcpPanel = () => import("@/components/mcp/UnifiedMcpPanel");
+const loadSkillsPanel = () => import("@/components/skills/UnifiedSkillsPanel");
+
+const AppsPage = lazy(loadAppsPage);
+const UnifiedMcpPanel = lazy(loadMcpPanel);
+const UnifiedSkillsPanel = lazy(loadSkillsPanel);
+
+function prefetchZhudongPage(target: ZhudongPage) {
+  if (target === "tools") {
+    void loadAppsPage().catch(() => undefined);
+  } else if (target === "mcp") {
+    void loadMcpPanel().catch(() => undefined);
+  } else if (target === "skills") {
+    void loadSkillsPanel().catch(() => undefined);
+  }
+}
 
 export type ZhudongPage =
   | "my-apps"
@@ -184,6 +195,28 @@ export function ZhudongShell({
       setNavBlocked(false);
     }
   }, [page]);
+
+  // Gently warm up lazy workspace panels while idle so tab switching is instant
+  useEffect(() => {
+    const warmUp = () => {
+      prefetchZhudongPage("tools");
+      prefetchZhudongPage("mcp");
+      prefetchZhudongPage("skills");
+    };
+    const win = window as Window & {
+      requestIdleCallback?: (
+        cb: () => void,
+        opts?: { timeout: number },
+      ) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const idleId = win.requestIdleCallback(warmUp, { timeout: 2200 });
+      return () => win.cancelIdleCallback?.(idleId);
+    }
+    const timer = window.setTimeout(warmUp, 1600);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -586,9 +619,11 @@ export function ZhudongShell({
                 key={item.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
+                onMouseEnter={() => prefetchZhudongPage(item.id)}
+                onFocus={() => prefetchZhudongPage(item.id)}
                 onClick={() => handleNavigate(item.id)}
                 className={cn(
-                  "flex h-[31px] shrink-0 items-center gap-2.5 rounded-control px-2.5 text-start text-[13px] transition-colors",
+                  "flex h-[31px] shrink-0 items-center gap-2.5 rounded-control px-2.5 text-start text-[13px] transition-[background-color,color,transform] duration-150 active:scale-[0.985]",
                   active
                     ? "zd-nav-active"
                     : "font-medium text-fg-2 hover:bg-subtle hover:text-fg-1",
@@ -716,7 +751,7 @@ export function ZhudongShell({
         className="relative isolate flex min-w-0 flex-1 flex-col overflow-hidden bg-app"
       >
         {envBanner}
-        <div key={page} className="flex min-h-0 flex-1 flex-col">
+        <div key={page} className="zd-page-enter flex min-h-0 flex-1 flex-col">
           {page === "my-apps" && (
             <MyAiAppsView
               focusRequest={focusRequest}
