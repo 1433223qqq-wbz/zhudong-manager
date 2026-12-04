@@ -1,0 +1,618 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  ArrowRight,
+  Copy,
+  Gauge,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Wifi,
+} from "lucide-react";
+import { toast } from "@/lib/toast";
+import type { AppId } from "@/lib/api/types";
+import {
+  ZHUDONG_FALLBACK_GROUPS,
+  ZHUDONG_FALLBACK_MODELS,
+  ZHUDONG_SITE_ORIGIN,
+} from "@/config/zhudongCatalog";
+import {
+  useZhudongPricing,
+  useZhudongProbeApiKey,
+  useZhudongSession,
+  useZhudongSiteStatus,
+  useZhudongTokens,
+} from "@/hooks/useZhudong";
+import { AppPageHeader } from "@/components/shell/AppPageHeader";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { copyText } from "@/lib/clipboard";
+import { extractErrorMessage } from "@/utils/errorUtils";
+import { cn } from "@/lib/utils";
+
+interface ModelsAndSpeedViewProps {
+  onJumpToApp: (appId: AppId) => void;
+}
+
+const BASE_VENDORS = [
+  "全部",
+  "Anthropic",
+  "OpenAI",
+  "DeepSeek",
+  "智谱 GLM",
+  "Moonshot Kimi",
+] as const;
+
+const EXTRA_VENDOR_ORDER = ["Google", "xAI", "通义千问", "MiniMax"] as const;
+
+function inferVendorFromModelId(id: string, liveVendor?: string): string {
+  if (liveVendor && liveVendor.trim()) return liveVendor.trim();
+  const lower = id.toLowerCase();
+  if (lower.startsWith("claude")) return "Anthropic";
+  if (
+    lower.startsWith("gpt") ||
+    lower.startsWith("o1") ||
+    lower.startsWith("o3") ||
+    lower.startsWith("o4")
+  ) {
+    return "OpenAI";
+  }
+  if (lower.includes("deepseek")) return "DeepSeek";
+  if (lower.includes("glm")) return "智谱 GLM";
+  if (lower.includes("kimi") || lower.includes("moonshot")) {
+    return "Moonshot Kimi";
+  }
+  if (lower.startsWith("gemini")) return "Google";
+  if (lower.startsWith("grok")) return "xAI";
+  if (lower.startsWith("qwen")) return "通义千问";
+  if (lower.startsWith("minimax") || lower.startsWith("abab")) {
+    return "MiniMax";
+  }
+  return "其他";
+}
+
+function guessTargetAppForVendor(vendor: string): AppId {
+  if (vendor === "Anthropic") return "claude";
+  if (vendor === "OpenAI") return "codex";
+  if (vendor === "DeepSeek") return "dsh";
+  if (vendor === "Moonshot Kimi") return "kimi";
+  if (vendor === "Google") return "gemini";
+  if (vendor === "xAI") return "grokbuild";
+  return "opencode";
+}
+
+export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
+  const [search, setSearch] = useState("");
+  const [vendorFilter, setVendorFilter] = useState<string>("全部");
+  const [groupFilter, setGroupFilter] = useState<string>("全部");
+  const [speedResult, setSpeedResult] = useState<{
+    reachable: boolean;
+    siteLatencyMs?: number | null;
+    error?: string;
+    keyLatencyMs?: number | null;
+    modelCount?: number;
+    checkedAt: string;
+  } | null>(null);
+
+  const sessionQuery = useZhudongSession();
+  const session = sessionQuery.data;
+
+  // Clear per-account speed test results whenever user / auth mode changes
+  useEffect(() => {
+    setSpeedResult(null);
+  }, [
+    session?.authenticated,
+    session?.authMode,
+    session?.user?.id,
+    session?.quickApiKeyMasked,
+  ]);
+  const tokensQuery = useZhudongTokens({
+    page: 1,
+    size: 100,
+    enabled: Boolean(session?.authenticated),
+  });
+  const pricingQuery = useZhudongPricing(true);
+  const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, true);
+  const probeMutation = useZhudongProbeApiKey();
+
+  // Merge 13 commercial groups with live pricing snapshot
+  const groups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        name: string;
+        ratioText: string;
+        note: string;
+        highlight: boolean;
+      }
+    >();
+    for (const g of ZHUDONG_FALLBACK_GROUPS) {
+      map.set(g.name, {
+        name: g.name,
+        ratioText: g.ratioText,
+        note: g.note,
+        highlight: g.highlight,
+      });
+    }
+    for (const live of pricingQuery.data?.groups ?? []) {
+      const existing = map.get(live.name);
+      map.set(live.name, {
+        name: live.name,
+        ratioText:
+          live.ratioLabel ||
+          (typeof live.ratio === "number"
+            ? `${live.ratio}x`
+            : existing?.ratioText || "标准倍率"),
+        note: live.description || existing?.note || "商业可用线路分组",
+        highlight: Boolean(live.highlight || existing?.highlight),
+      });
+    }
+    return Array.from(map.values());
+  }, [pricingQuery.data?.groups]);
+
+  // Merge 35+ fallback models with live pricing models (preserving exact groups[])
+  const models = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        id: string;
+        vendor: string;
+        protocol: string;
+        groups: string[];
+        billing: string;
+        inPrice: number;
+        outPrice: number;
+        tag: string;
+      }
+    >();
+    for (const m of ZHUDONG_FALLBACK_MODELS) {
+      map.set(m.id, {
+        id: m.id,
+        vendor: m.vendor,
+        protocol: m.protocol,
+        groups: [...m.groups],
+        billing: m.billing,
+        inPrice: m.inPrice,
+        outPrice: m.outPrice,
+        tag: m.tag,
+      });
+    }
+    for (const live of pricingQuery.data?.models ?? []) {
+      const existing = map.get(live.id);
+      if (existing) {
+        map.set(live.id, {
+          ...existing,
+          groups: live.groups.length > 0 ? [...live.groups] : existing.groups,
+          billing: live.billingType || existing.billing,
+          inPrice:
+            live.inputPriceCny > 0 ? live.inputPriceCny : existing.inPrice,
+          outPrice:
+            live.outputPriceCny > 0 ? live.outputPriceCny : existing.outPrice,
+          tag: live.tag || existing.tag,
+        });
+      } else {
+        map.set(live.id, {
+          id: live.id,
+          vendor: inferVendorFromModelId(live.id, live.vendor),
+          protocol: live.protocol || "OpenAI Compatible",
+          groups: live.groups.length > 0 ? [...live.groups] : ["default"],
+          billing: live.billingType || "token",
+          inPrice: live.inputPriceCny ?? 0,
+          outPrice: live.outputPriceCny ?? 0,
+          tag: live.tag || "",
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [pricingQuery.data?.models]);
+
+  // Dynamically include any live vendors from Rust (Google, xAI, 通义千问, MiniMax, 其他...)
+  const vendorOptions = useMemo(() => {
+    const baseSet = new Set<string>(BASE_VENDORS);
+    const dynamicVendors = new Set<string>();
+    for (const m of models) {
+      if (m.vendor && !baseSet.has(m.vendor)) {
+        dynamicVendors.add(m.vendor);
+      }
+    }
+    const orderedExtras: string[] = [];
+    for (const known of EXTRA_VENDOR_ORDER) {
+      if (dynamicVendors.has(known)) {
+        orderedExtras.push(known);
+        dynamicVendors.delete(known);
+      }
+    }
+    const hasOther = dynamicVendors.delete("其他");
+    for (const rest of Array.from(dynamicVendors).sort()) {
+      orderedExtras.push(rest);
+    }
+    if (hasOther) {
+      orderedExtras.push("其他");
+    }
+    return [...BASE_VENDORS, ...orderedExtras];
+  }, [models]);
+
+  const filteredModels = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return models.filter((m) => {
+      if (vendorFilter !== "全部" && m.vendor !== vendorFilter) return false;
+      if (groupFilter !== "全部" && !m.groups.includes(groupFilter)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.id.toLowerCase().includes(q) ||
+        m.vendor.toLowerCase().includes(q) ||
+        m.groups.some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  }, [models, search, vendorFilter, groupFilter]);
+
+  const handleRunSpeedTest = async () => {
+    try {
+      const firstEnabledToken = tokensQuery.data?.items.find(
+        (t) => t.status === 1 && Boolean(t.key),
+      );
+      const shouldProbeKey =
+        session?.authMode === "api_key" ||
+        (Boolean(session?.authenticated) && Boolean(firstEnabledToken?.key));
+      const probeKeyArg =
+        session?.authMode === "api_key" ? undefined : firstEnabledToken?.key;
+
+      const [statusRes, probeRes] = await Promise.allSettled([
+        siteStatusQuery.refetch(),
+        shouldProbeKey
+          ? probeMutation.mutateAsync(probeKeyArg)
+          : Promise.resolve(null),
+      ]);
+
+      const statusData =
+        statusRes.status === "fulfilled" ? statusRes.value.data : undefined;
+      const reachable = statusData?.reachable === true;
+      const siteLatency = reachable ? (statusData?.latencyMs ?? null) : null;
+      const errorMsg =
+        statusData?.error ||
+        (statusRes.status === "rejected"
+          ? extractErrorMessage(statusRes.reason)
+          : undefined);
+      const keyRes = probeRes.status === "fulfilled" ? probeRes.value : null;
+
+      setSpeedResult({
+        reachable,
+        siteLatencyMs: siteLatency,
+        error: reachable ? undefined : errorMsg,
+        keyLatencyMs: keyRes?.valid ? keyRes.latencyMs : null,
+        modelCount: keyRes?.valid ? keyRes.models?.length : undefined,
+        checkedAt: new Date().toLocaleTimeString("zh-CN"),
+      });
+
+      if (reachable) {
+        toast.success(
+          siteLatency != null
+            ? `诛冬网关连通正常：延迟 ${siteLatency}ms`
+            : "诛冬网关连通正常",
+          {
+            description:
+              keyRes?.valid && keyRes.models.length > 0
+                ? `已探测到 ${keyRes.models.length} 个可用模型（密钥响应 ${keyRes.latencyMs}ms）`
+                : undefined,
+          },
+        );
+      } else {
+        toast.error("诛冬网关不可达", {
+          description: errorMsg || "请检查网络连接或本地代理配置",
+        });
+      }
+    } catch (error) {
+      toast.error("测速失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const testingSpeed = siteStatusQuery.isFetching || probeMutation.isPending;
+  const effectiveReachable = speedResult
+    ? speedResult.reachable
+    : siteStatusQuery.data?.reachable;
+  const effectiveLatency = speedResult
+    ? speedResult.siteLatencyMs
+    : siteStatusQuery.data?.reachable
+      ? siteStatusQuery.data.latencyMs
+      : null;
+  const effectiveError = speedResult
+    ? speedResult.error
+    : siteStatusQuery.data?.error;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <AppPageHeader
+        icon={<Gauge className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
+        title="模型与线路"
+        subtitle={`${groups.length} 商业分组 · ${models.length} 主力模型`}
+        actions={
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="neutral"
+              size="compact"
+              disabled={pricingQuery.isFetching}
+              onClick={() => void pricingQuery.refetch()}
+            >
+              <RefreshCw
+                className={cn(
+                  "h-3.5 w-3.5",
+                  pricingQuery.isFetching && "animate-spin",
+                )}
+              />
+              刷新价格
+            </Button>
+            <Button
+              type="button"
+              variant="solid"
+              size="compact"
+              disabled={testingSpeed}
+              onClick={() => void handleRunSpeedTest()}
+            >
+              {testingSpeed ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Activity className="h-3.5 w-3.5" />
+              )}
+              一键网关测速
+            </Button>
+          </div>
+        }
+      />
+
+      <div
+        id="main-content"
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-5"
+      >
+        <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-6">
+          {/* Live Gateway Status Strip */}
+          <section className="zd-hero flex flex-wrap items-center justify-between gap-4 rounded-panel px-5 py-4">
+            <div className="flex items-center gap-3">
+              <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-action-soft text-action-text">
+                <Wifi className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
+                  <span>诛冬API 统一网关</span>
+                  <span className="font-mono text-[12px] font-normal text-fg-2">
+                    {ZHUDONG_SITE_ORIGIN}
+                  </span>
+                </div>
+                <div className="text-caption text-fg-2">
+                  64MB 超大请求体 · 600s 读写超时 · 流式直出无缓冲 · 自动规范化
+                  /v1 路径
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4 text-caption tabular-nums">
+              <div className="text-end" title={effectiveError || undefined}>
+                <div className="text-fg-3">网关延迟</div>
+                {effectiveReachable === true ? (
+                  <div className="font-mono text-[14px] font-semibold text-success-text">
+                    {effectiveLatency != null
+                      ? `${effectiveLatency} ms`
+                      : "在线"}
+                  </div>
+                ) : effectiveReachable === false ? (
+                  <div className="font-mono text-[14px] font-semibold text-danger-text">
+                    不可达
+                  </div>
+                ) : (
+                  <div className="font-mono text-[14px] font-semibold text-fg-3">
+                    {siteStatusQuery.isLoading ? "检测中..." : "—"}
+                  </div>
+                )}
+              </div>
+              {speedResult?.checkedAt && (
+                <div className="border-s border-border ps-4 text-end">
+                  <div className="text-fg-3">上次实测</div>
+                  <div className="font-mono text-[12px] text-fg-1">
+                    {speedResult.checkedAt}
+                    {speedResult.modelCount
+                      ? ` · ${speedResult.modelCount} 模型`
+                      : ""}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 13 Commercial Groups Grid */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="m-0 text-section text-fg-1">
+                商业分组与倍率总览（点击卡片筛选该分组模型）
+              </h3>
+              {groupFilter !== "全部" && (
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter("全部")}
+                  className="text-caption font-medium text-action-text hover:underline"
+                >
+                  清除分组筛选 ({groupFilter})
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {groups.map((g) => {
+                const selected = groupFilter === g.name;
+                return (
+                  <button
+                    key={g.name}
+                    type="button"
+                    onClick={() =>
+                      setGroupFilter((prev) =>
+                        prev === g.name ? "全部" : g.name,
+                      )
+                    }
+                    className={cn(
+                      "zd-card flex flex-col justify-between gap-2 rounded-panel p-3.5 text-start transition-all hover:border-[var(--zd-brand-border)]",
+                      selected &&
+                        "border-[var(--zd-brand-border)] ring-1 ring-[var(--zd-brand-border)]",
+                    )}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[13.5px] font-semibold leading-snug text-fg-1">
+                        {g.name}
+                      </span>
+                      <span
+                        className={cn(
+                          "shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold",
+                          g.highlight ? "zd-amber-pill" : "bg-subtle text-fg-2",
+                        )}
+                      >
+                        {g.ratioText}
+                      </span>
+                    </div>
+                    <p className="m-0 text-[12px] leading-relaxed text-fg-2">
+                      {g.note}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Searchable Models Table */}
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {vendorOptions.map((vendor) => (
+                  <button
+                    key={vendor}
+                    type="button"
+                    onClick={() => setVendorFilter(vendor)}
+                    className={cn(
+                      "rounded-full px-3 py-1 text-[12px] font-medium transition-colors",
+                      vendorFilter === vendor
+                        ? "bg-action font-semibold text-action-fg"
+                        : "bg-subtle text-fg-2 hover:text-fg-1",
+                    )}
+                  >
+                    {vendor}
+                  </button>
+                ))}
+              </div>
+              <div className="relative w-full sm:w-[260px]">
+                <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-3" />
+                <Input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="搜索模型 ID 或分组..."
+                  className="ps-8 font-mono text-[12.5px]"
+                />
+              </div>
+            </div>
+
+            <div className="zd-card overflow-hidden rounded-panel">
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-[12.5px]">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/60 text-fg-2">
+                      <th className="px-4 py-2.5 font-semibold">模型 ID</th>
+                      <th className="px-4 py-2.5 font-semibold">厂商 / 协议</th>
+                      <th className="px-4 py-2.5 font-semibold">推荐分组</th>
+                      <th className="px-4 py-2.5 text-right font-semibold">
+                        参考计费（输入 / 输出）
+                      </th>
+                      <th className="px-4 py-2.5 text-right font-semibold">
+                        操作
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {filteredModels.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={5}
+                          className="px-4 py-10 text-center text-fg-3"
+                        >
+                          没有匹配的模型，请调整筛选条件
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredModels.map((m) => (
+                        <tr
+                          key={m.id}
+                          className="transition-colors hover:bg-muted/40"
+                        >
+                          <td className="px-4 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-semibold text-fg-1">
+                                {m.id}
+                              </span>
+                              {m.tag && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-px text-[10px] font-semibold zd-amber-pill">
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                  {m.tag}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="font-medium text-fg-1">
+                              {m.vendor}
+                            </div>
+                            <div className="text-[11px] text-fg-3">
+                              {m.protocol}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-fg-2">
+                            {m.groups.join(" / ") || "default"}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-1">
+                            {m.billing === "per_call"
+                              ? `¥${m.inPrice} / 次`
+                              : m.billing === "group"
+                                ? "按分组倍率"
+                                : m.inPrice > 0
+                                  ? `¥${m.inPrice} / ¥${m.outPrice}`
+                                  : "按站点实时倍率"}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                type="button"
+                                variant="quiet"
+                                size="compact"
+                                onClick={() => {
+                                  void copyText(m.id).then(() =>
+                                    toast.success(`已复制模型 ID：${m.id}`),
+                                  );
+                                }}
+                              >
+                                <Copy className="h-3.5 w-3.5" />
+                                复制
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="neutral"
+                                size="compact"
+                                onClick={() =>
+                                  onJumpToApp(guessTargetAppForVendor(m.vendor))
+                                }
+                              >
+                                去接入
+                                <ArrowRight className="h-3 w-3" />
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

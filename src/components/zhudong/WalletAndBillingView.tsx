@@ -1,0 +1,496 @@
+import { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Gift,
+  KeyRound,
+  Loader2,
+  MessageCircle,
+  RefreshCw,
+  SearchCheck,
+  Sparkles,
+  Wallet,
+} from "lucide-react";
+import { toast } from "@/lib/toast";
+import { settingsApi } from "@/lib/api/settings";
+import {
+  DEFAULT_QUOTA_PER_UNIT,
+  formatCny,
+  getSessionBalanceCny,
+  quotaToCurrency,
+  type ZhudongKeyBilling,
+} from "@/lib/api/zhudong";
+import {
+  ZHUDONG_CONSOLE_URL,
+  ZHUDONG_QQ_GROUP,
+  ZHUDONG_TOKEN_URL,
+  ZHUDONG_TOPUP_URL,
+} from "@/config/zhudongCatalog";
+import {
+  useZhudongProbeApiKey,
+  useZhudongRedeemCode,
+  useZhudongRefreshProfile,
+  useZhudongSession,
+  useZhudongTokens,
+} from "@/hooks/useZhudong";
+import { AppPageHeader } from "@/components/shell/AppPageHeader";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { copyText } from "@/lib/clipboard";
+import { extractErrorMessage } from "@/utils/errorUtils";
+import { cn } from "@/lib/utils";
+
+interface WalletAndBillingViewProps {
+  onOpenLogin: () => void;
+}
+
+export function WalletAndBillingView({
+  onOpenLogin,
+}: WalletAndBillingViewProps) {
+  const sessionQuery = useZhudongSession();
+  const session = sessionQuery.data;
+  const isAccountLoggedIn =
+    Boolean(session?.authenticated) &&
+    (session?.authMode === "web_session" ||
+      session?.authMode === "access_token");
+  const isApiKeyMode =
+    Boolean(session?.authenticated) && session?.authMode === "api_key";
+
+  const tokensQuery = useZhudongTokens({
+    page: 1,
+    size: 100,
+    enabled: Boolean(session?.authenticated),
+  });
+
+  const refreshMutation = useZhudongRefreshProfile();
+  const redeemMutation = useZhudongRedeemCode();
+  const probeMutation = useZhudongProbeApiKey();
+
+  const [redeemKey, setRedeemKey] = useState("");
+  const [probeKeyInput, setProbeKeyInput] = useState("");
+  const [probeResult, setProbeResult] = useState<ZhudongKeyBilling | null>(
+    null,
+  );
+
+  // Reset per-account sensitive inputs & ephemeral UI state whenever user / auth mode changes
+  useEffect(() => {
+    setProbeKeyInput("");
+    setRedeemKey("");
+    setProbeResult(null);
+  }, [
+    session?.authenticated,
+    session?.authMode,
+    session?.user?.id,
+    session?.quickApiKeyMasked,
+  ]);
+
+  const quotaPerUnit = session?.quotaPerUnit ?? DEFAULT_QUOTA_PER_UNIT;
+  const quickKeyToken = isApiKeyMode ? tokensQuery.data?.items[0] : undefined;
+  const balanceCny = getSessionBalanceCny(session);
+  const usedCny = session?.user
+    ? (session.user.usedQuotaCny ??
+      quotaToCurrency(session.user.usedQuota, quotaPerUnit))
+    : isApiKeyMode && quickKeyToken
+      ? quickKeyToken.usedCny
+      : null;
+  const heroBalanceLabel =
+    balanceCny !== null
+      ? formatCny(balanceCny, 2)
+      : isApiKeyMode
+        ? tokensQuery.isLoading
+          ? "检测中..."
+          : quickKeyToken
+            ? quickKeyToken.unlimitedQuota
+              ? "无限额度"
+              : formatCny(quickKeyToken.remainCny, 2)
+            : "¥ —"
+        : "¥ —";
+
+  const handleRefresh = async () => {
+    try {
+      await refreshMutation.mutateAsync();
+      toast.success("账户余额与资产信息已同步");
+    } catch (error) {
+      toast.error("同步账户信息失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleRedeem = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const cleaned = redeemKey.trim();
+    if (!cleaned) {
+      toast.error("请输入兑换码");
+      return;
+    }
+    if (!isAccountLoggedIn) {
+      toast.info("请先登录诛冬账户后再核销兑换码");
+      onOpenLogin();
+      return;
+    }
+    try {
+      const result = await redeemMutation.mutateAsync(cleaned);
+      if (result.success) {
+        const added =
+          result.amountCny > 0
+            ? formatCny(result.amountCny)
+            : result.quotaAdded > 0
+              ? formatCny(quotaToCurrency(result.quotaAdded, quotaPerUnit))
+              : "";
+        toast.success(
+          result.message ||
+            (added ? `兑换成功！到账 ${added}` : "兑换码核销成功"),
+        );
+        setRedeemKey("");
+      } else {
+        toast.warning(result.message || "兑换未能完成，请检查兑换码状态");
+      }
+    } catch (error) {
+      toast.error("兑换码核销失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleProbeKey = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const cleanedKey = probeKeyInput.trim();
+    if (!cleanedKey && !isApiKeyMode) {
+      toast.error("请先粘贴要探测的 sk- API Key");
+      return;
+    }
+    try {
+      const result = await probeMutation.mutateAsync(cleanedKey || undefined);
+      setProbeResult(result);
+      if (result.valid) {
+        toast.success("密钥有效，已获取实时额度与可用模型");
+      } else {
+        toast.warning(result.message || "密钥校验未通过");
+      }
+    } catch (error) {
+      toast.error("探测 API Key 失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <AppPageHeader
+        icon={<Wallet className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
+        title="充值与兑换"
+        subtitle={
+          <span className="hidden xl:inline">钱包余额 · 兑换码 · 密钥探测</span>
+        }
+        actions={
+          <div className="flex items-center gap-2">
+            {session?.authenticated && (
+              <Button
+                type="button"
+                variant="neutral"
+                size="compact"
+                disabled={refreshMutation.isPending}
+                onClick={() => void handleRefresh()}
+              >
+                <RefreshCw
+                  className={cn(
+                    "h-3.5 w-3.5",
+                    refreshMutation.isPending && "animate-spin",
+                  )}
+                />
+                刷新余额
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="solid"
+              size="compact"
+              onClick={() => void settingsApi.openExternal(ZHUDONG_TOPUP_URL)}
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              前往官网在线充值
+            </Button>
+          </div>
+        }
+      />
+
+      <div
+        id="main-content"
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-5"
+      >
+        <div className="mx-auto flex w-full max-w-[980px] flex-col gap-5">
+          {/* Top Balance Hero */}
+          <section className="zd-hero rounded-panel p-6">
+            <div className="flex flex-wrap items-center justify-between gap-5">
+              <div className="space-y-1.5">
+                <div className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold zd-amber-pill">
+                  <Sparkles className="h-3 w-3" />
+                  {isAccountLoggedIn
+                    ? `当前账户：${session?.user?.displayName || session?.user?.username || "已登录"}`
+                    : session?.authMode === "api_key"
+                      ? `单 Key 极速模式 (${session.quickApiKeyMasked || "sk-..."})`
+                      : "未登录诛冬账户"}
+                </div>
+                <div className="flex items-baseline gap-3">
+                  <span className="text-[34px] font-bold leading-none tracking-tight tabular-nums text-fg-1">
+                    {heroBalanceLabel}
+                  </span>
+                  <span className="text-caption text-fg-2">
+                    {isApiKeyMode ? "密钥剩余额度" : "可用余额"}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-fg-2">
+                  <span>
+                    累计消费：
+                    <strong className="font-semibold tabular-nums text-fg-1">
+                      {usedCny !== null ? formatCny(usedCny, 2) : "—"}
+                    </strong>
+                  </span>
+                  <span>
+                    调用次数：
+                    <strong className="font-semibold tabular-nums text-fg-1">
+                      {session?.user?.requestCount != null
+                        ? session.user.requestCount.toLocaleString()
+                        : "—"}
+                    </strong>
+                  </span>
+                  <span>
+                    有效密钥：
+                    <strong className="font-semibold tabular-nums text-fg-1">
+                      {tokensQuery.data
+                        ? tokensQuery.data.items.filter((t) => t.status === 1)
+                            .length
+                        : "—"}
+                    </strong>
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {!isAccountLoggedIn && (
+                  <Button
+                    type="button"
+                    variant="solid"
+                    size="regular"
+                    onClick={onOpenLogin}
+                  >
+                    登录查看完整钱包
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="regular"
+                  onClick={() =>
+                    void settingsApi.openExternal(ZHUDONG_TOKEN_URL)
+                  }
+                >
+                  <KeyRound className="h-4 w-4" />
+                  官网密钥控制台
+                </Button>
+              </div>
+            </div>
+          </section>
+
+          {/* Redeem Code + Key Billing Probe Grid */}
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {/* Redeem Card */}
+            <section className="zd-card flex flex-col justify-between rounded-panel p-5">
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-action-soft text-action-text">
+                    <Gift className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h3 className="m-0 text-section text-fg-1">兑换码充值</h3>
+                    <p className="m-0 text-caption text-fg-2">
+                      输入官方卡密或活动兑换码，核销后余额立即到账
+                    </p>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleRedeem(e)}
+                  className="space-y-3 pt-1"
+                >
+                  <Input
+                    value={redeemKey}
+                    onChange={(e) => setRedeemKey(e.target.value)}
+                    placeholder="粘贴兑换码..."
+                    className="font-mono"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="submit"
+                      variant="solid"
+                      size="regular"
+                      disabled={redeemMutation.isPending}
+                    >
+                      {redeemMutation.isPending ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4" />
+                      )}
+                      立即核销兑换
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="quiet"
+                      size="regular"
+                      onClick={() =>
+                        void settingsApi.openExternal(ZHUDONG_TOPUP_URL)
+                      }
+                    >
+                      获取兑换码 / 在线充值
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </form>
+              </div>
+
+              <div className="mt-5 flex items-center justify-between border-t border-border pt-3 text-caption text-fg-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <MessageCircle className="h-3.5 w-3.5 text-action-text" />
+                  充值售后与活动福利群：{ZHUDONG_QQ_GROUP}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void copyText(ZHUDONG_QQ_GROUP).then(() =>
+                      toast.success(`已复制 QQ 群号：${ZHUDONG_QQ_GROUP}`),
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 font-medium text-action-text hover:underline"
+                >
+                  <Copy className="h-3 w-3" />
+                  复制群号
+                </button>
+              </div>
+            </section>
+
+            {/* Key Quota Probe Card */}
+            <section className="zd-card flex flex-col justify-between rounded-panel p-5">
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-subtle text-fg-1">
+                    <SearchCheck className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <h3 className="m-0 text-section text-fg-1">
+                      单 Key 实时额度与模型探测
+                    </h3>
+                    <p className="m-0 text-caption text-fg-2">
+                      {isApiKeyMode
+                        ? "留空默认探测当前极速 Key，也可粘贴任意 sk- 密钥核验余额与延迟"
+                        : "粘贴任意 sk- 密钥即可核验实时额度、可用模型与网关延迟"}
+                    </p>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleProbeKey(e)}
+                  className="flex gap-2 pt-1"
+                >
+                  <Input
+                    type="password"
+                    value={probeKeyInput}
+                    onChange={(e) => setProbeKeyInput(e.target.value)}
+                    placeholder={
+                      isApiKeyMode
+                        ? "sk-...（留空探测当前极速 Key）"
+                        : "粘贴 sk-... 密钥进行探测"
+                    }
+                    className="font-mono"
+                  />
+                  <Button
+                    type="submit"
+                    variant="neutral"
+                    size="regular"
+                    disabled={probeMutation.isPending}
+                    className="shrink-0"
+                  >
+                    {probeMutation.isPending && (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    )}
+                    开始探测
+                  </Button>
+                </form>
+
+                {probeResult && (
+                  <div className="space-y-1.5 rounded-panel border border-border bg-muted/60 p-3 text-caption">
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={cn(
+                          "font-semibold",
+                          probeResult.valid
+                            ? "text-success-text"
+                            : "text-danger-text",
+                        )}
+                      >
+                        {probeResult.valid ? "✓ 密钥鉴权通过" : "× 密钥不可用"}
+                      </span>
+                      <span className="font-mono tabular-nums text-fg-3">
+                        {probeResult.latencyMs}ms
+                      </span>
+                    </div>
+                    {probeResult.valid ? (
+                      <div className="grid grid-cols-2 gap-2 pt-1 text-[12px]">
+                        <div>
+                          总额度：
+                          <strong className="tabular-nums text-fg-1">
+                            {probeResult.hardLimitUsd >= 100_000_000 ||
+                            probeResult.hardLimitUsd <= 0
+                              ? "无限"
+                              : formatCny(probeResult.hardLimitUsd)}
+                          </strong>
+                        </div>
+                        <div>
+                          已使用：
+                          <strong className="tabular-nums text-fg-1">
+                            {formatCny(probeResult.usedUsd)}
+                          </strong>
+                        </div>
+                        <div className="col-span-2 text-fg-2">
+                          可用模型数：
+                          <strong className="tabular-nums text-fg-1">
+                            {probeResult.models.length}
+                          </strong>
+                          {probeResult.models.length > 0 && (
+                            <span className="ms-1.5 font-mono text-[11px] text-fg-3">
+                              ({probeResult.models.slice(0, 4).join(", ")}
+                              {probeResult.models.length > 4 ? " ..." : ""})
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-danger-text">
+                        {probeResult.message || "请检查密钥是否正确或已启用"}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4 flex items-center justify-end border-t border-border pt-3">
+                <Button
+                  type="button"
+                  variant="quiet"
+                  size="compact"
+                  onClick={() =>
+                    void settingsApi.openExternal(ZHUDONG_CONSOLE_URL)
+                  }
+                >
+                  打开官网控制台总览
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

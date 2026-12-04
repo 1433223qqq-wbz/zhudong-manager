@@ -1,0 +1,795 @@
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
+import {
+  BarChart3,
+  Download,
+  Gauge,
+  LayoutGrid,
+  Loader2,
+  LogIn,
+  Moon,
+  RefreshCw,
+  Route,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Wallet,
+  Wrench,
+} from "lucide-react";
+import { toast } from "@/lib/toast";
+import { settingsApi } from "@/lib/api/settings";
+import type { AppId } from "@/lib/api/types";
+import { formatCny, getSessionBalanceCny } from "@/lib/api/zhudong";
+import { ZHUDONG_APP_MAP } from "@/config/zhudongCatalog";
+import { useUpdate } from "@/contexts/UpdateContext";
+import { getCurrentVersion } from "@/lib/updater";
+import {
+  useZhudongEvents,
+  useZhudongRefreshProfile,
+  useZhudongSession,
+  useZhudongTokens,
+} from "@/hooks/useZhudong";
+import { useTheme } from "@/components/theme-provider";
+import { SkillsIcon } from "@/components/BrandIcons";
+import { AutoUpdatePrompt } from "@/components/AutoUpdatePrompt";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { WindowControlsContext } from "@/components/shell/AppPageHeader";
+import { discardUnsavedChanges, hasUnsavedChanges } from "@/lib/unsavedChanges";
+import { DRAG_REGION_ATTR, DRAG_REGION_STYLE, isMac } from "@/lib/platform";
+import { extractErrorMessage } from "@/utils/errorUtils";
+import { cn } from "@/lib/utils";
+import { ZhudongBrandLogo } from "./ZhudongBrandLogo";
+import { ZhudongLoginGate } from "./ZhudongLoginGate";
+import { MyAiAppsView } from "./MyAiAppsView";
+import { WalletAndBillingView } from "./WalletAndBillingView";
+import { UsageCenterView } from "./UsageCenterView";
+import { ModelsAndSpeedView } from "./ModelsAndSpeedView";
+import { LocalRoutingView } from "./LocalRoutingView";
+import { ZhudongSettingsView } from "./ZhudongSettingsView";
+
+const AppsPage = lazy(() =>
+  import("@/components/apps/AppsPage").then((m) => ({ default: m.AppsPage })),
+);
+const UnifiedMcpPanel = lazy(() => import("@/components/mcp/UnifiedMcpPanel"));
+const UnifiedSkillsPanel = lazy(
+  () => import("@/components/skills/UnifiedSkillsPanel"),
+);
+
+export type ZhudongPage =
+  | "my-apps"
+  | "tools"
+  | "wallet"
+  | "usage"
+  | "models"
+  | "routing"
+  | "mcp"
+  | "skills"
+  | "settings";
+
+const PAGE_STORAGE_KEY = "zhudong-last-page";
+const LOGIN_GATE_DISMISSED_KEY = "zhudong-login-gate-dismissed";
+
+const VALID_PAGES: readonly ZhudongPage[] = [
+  "my-apps",
+  "tools",
+  "wallet",
+  "usage",
+  "models",
+  "routing",
+  "mcp",
+  "skills",
+  "settings",
+];
+
+function readInitialPage(): ZhudongPage {
+  try {
+    const saved = localStorage.getItem(PAGE_STORAGE_KEY) as ZhudongPage | null;
+    if (saved && VALID_PAGES.includes(saved)) return saved;
+  } catch {
+    // ignore storage failures
+  }
+  return "my-apps";
+}
+
+function PageFallback() {
+  return (
+    <div className="flex flex-1 items-center justify-center gap-2 text-caption text-fg-2">
+      <Loader2 className="h-4 w-4 animate-spin text-action-text" />
+      <span>正在加载工作台模块...</span>
+    </div>
+  );
+}
+
+interface ZhudongShellProps {
+  onSwitchToExpert: (options?: { app?: AppId }) => void;
+  appsUpdateAvailable?: boolean;
+  envBanner?: ReactNode;
+  externalNavRequest?: {
+    page?: ZhudongPage;
+    app?: AppId;
+    nonce: number;
+  } | null;
+  onExternalNavHandled?: () => void;
+}
+
+type NavIcon = ComponentType<{
+  className?: string;
+  strokeWidth?: number | string;
+}>;
+
+const NAV_ITEMS: readonly {
+  id: ZhudongPage;
+  label: string;
+  icon: NavIcon;
+}[] = [
+  { id: "my-apps", label: "我的 AI 应用", icon: Sparkles },
+  { id: "tools", label: "工具安装中心", icon: LayoutGrid },
+  { id: "wallet", label: "充值与兑换", icon: Wallet },
+  { id: "usage", label: "用量中心", icon: BarChart3 },
+  { id: "models", label: "模型与线路", icon: Gauge },
+  { id: "routing", label: "本地路由", icon: Route },
+  { id: "mcp", label: "MCP 管理", icon: Server },
+  { id: "skills", label: "Skill 仓库", icon: SkillsIcon },
+  { id: "settings", label: "外观与设置", icon: SlidersHorizontal },
+];
+
+export function ZhudongShell({
+  onSwitchToExpert,
+  appsUpdateAvailable = false,
+  envBanner,
+  externalNavRequest,
+  onExternalNavHandled,
+}: ZhudongShellProps) {
+  const { theme, setTheme } = useTheme();
+  const {
+    hasUpdate,
+    updateInfo,
+    isChecking,
+    checkUpdate,
+    readyUpdate,
+    autoUpdateSupported,
+    isInstallingUpdate,
+    downloadPercent,
+    installUpdateNow,
+  } = useUpdate();
+  const windowControls = useContext(WindowControlsContext);
+  const dragRegionAttr = windowControls
+    ? { "data-tauri-drag-region": true }
+    : DRAG_REGION_ATTR;
+
+  const [page, setPage] = useState<ZhudongPage>(readInitialPage);
+  const [focusRequest, setFocusRequest] = useState<{
+    app: AppId;
+    nonce: number;
+  } | null>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [firstCheckDone, setFirstCheckDone] = useState(false);
+  const [navBlocked, setNavBlocked] = useState(false);
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  const [isPortable, setIsPortable] = useState(false);
+  const [currentVersion, setCurrentVersion] = useState("");
+
+  useEffect(() => {
+    if (page !== "mcp" && page !== "skills") {
+      setNavBlocked(false);
+    }
+  }, [page]);
+
+  useEffect(() => {
+    let active = true;
+    settingsApi
+      .isPortable()
+      .then((portable) => {
+        if (active) setIsPortable(Boolean(portable));
+      })
+      .catch(() => {
+        if (active) setIsPortable(false);
+      });
+    getCurrentVersion()
+      .then((ver) => {
+        if (active && ver) setCurrentVersion(ver);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCheckAppUpdate = useCallback(async () => {
+    if (isChecking) return;
+    try {
+      const available = await checkUpdate();
+      if (available) {
+        toast.info("发现诛冬AI管家新版本，点击左侧按钮即可一键更新", {
+          closeButton: true,
+        });
+      } else {
+        toast.success(
+          currentVersion
+            ? `当前已是最新版本 v${currentVersion}`
+            : "当前已是最新版本",
+          { closeButton: true },
+        );
+      }
+    } catch (error) {
+      toast.error("检查更新失败", {
+        description: extractErrorMessage(error) || undefined,
+        closeButton: true,
+      });
+    }
+  }, [checkUpdate, currentVersion, isChecking]);
+
+  const canSelfInstall = autoUpdateSupported && !isPortable;
+  const isReadyForAvailableVersion = Boolean(
+    updateInfo?.availableVersion &&
+      readyUpdate?.version === updateInfo.availableVersion,
+  );
+
+  const handleDirectUpdate = useCallback(async () => {
+    if (isInstallingUpdate) return;
+    if (!canSelfInstall) {
+      try {
+        if (isPortable) {
+          await settingsApi.openPortableUpdateDownload(
+            updateInfo?.availableVersion ?? "",
+          );
+        } else {
+          await settingsApi.checkUpdates();
+        }
+      } catch (error) {
+        toast.error(
+          isPortable ? "打开便携版下载链接失败" : "打开新版下载页面失败",
+          {
+            description: extractErrorMessage(error) || undefined,
+            closeButton: true,
+          },
+        );
+      }
+      return;
+    }
+
+    try {
+      const installed = await installUpdateNow();
+      if (!installed) {
+        toast.success("当前已是最新版本", { closeButton: true });
+      }
+    } catch (error) {
+      toast.error("一键更新失败", {
+        description: extractErrorMessage(error) || undefined,
+        closeButton: true,
+      });
+    }
+  }, [
+    canSelfInstall,
+    installUpdateNow,
+    isInstallingUpdate,
+    isPortable,
+    updateInfo?.availableVersion,
+  ]);
+
+  const lastHandledNonceRef = useRef<number | null>(null);
+  const localFocusNonceRef = useRef(0);
+  const onExternalNavHandledRef = useRef(onExternalNavHandled);
+  onExternalNavHandledRef.current = onExternalNavHandled;
+
+  const confirmLeave = useCallback((proceed: () => void) => {
+    if (!hasUnsavedChanges()) return false;
+    setPendingLeave(() => proceed);
+    return true;
+  }, []);
+
+  useZhudongEvents();
+  const sessionQuery = useZhudongSession();
+  const refreshProfileMutation = useZhudongRefreshProfile();
+
+  const session = sessionQuery.data;
+  const isApiKeyMode =
+    Boolean(session?.authenticated) && session?.authMode === "api_key";
+  const quickKeyTokensQuery = useZhudongTokens({
+    page: 1,
+    size: 100,
+    enabled: isApiKeyMode,
+  });
+  const quickKeyToken = isApiKeyMode
+    ? quickKeyTokensQuery.data?.items[0]
+    : undefined;
+  const balanceCny = getSessionBalanceCny(session);
+  const sidebarBalanceText =
+    balanceCny !== null
+      ? formatCny(balanceCny, 2)
+      : isApiKeyMode
+        ? quickKeyTokensQuery.isLoading
+          ? "检测中..."
+          : quickKeyToken
+            ? quickKeyToken.unlimitedQuota
+              ? "无限额度"
+              : formatCny(quickKeyToken.remainCny, 2)
+            : "单 Key"
+        : "—";
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PAGE_STORAGE_KEY, page);
+    } catch {
+      // ignore
+    }
+  }, [page]);
+
+  // Honor external navigation (Cmd+, / tray click) at most once per nonce
+  useEffect(() => {
+    if (!externalNavRequest) return;
+    if (lastHandledNonceRef.current === externalNavRequest.nonce) return;
+    if (navBlocked) return;
+    lastHandledNonceRef.current = externalNavRequest.nonce;
+    const req = externalNavRequest;
+    const applyNav = () => {
+      if (req.app) {
+        setFocusRequest({ app: req.app, nonce: req.nonce });
+      }
+      if (req.page) {
+        setPage(req.page);
+      }
+    };
+    onExternalNavHandledRef.current?.();
+    if (!confirmLeave(applyNav)) {
+      applyNav();
+    }
+  }, [externalNavRequest, navBlocked, confirmLeave]);
+
+  // First-launch gentle login gate (can be skipped forever)
+  useEffect(() => {
+    if (firstCheckDone || sessionQuery.isLoading) return;
+    setFirstCheckDone(true);
+    if (!session?.authenticated) {
+      try {
+        if (localStorage.getItem(LOGIN_GATE_DISMISSED_KEY) !== "1") {
+          setLoginOpen(true);
+        }
+      } catch {
+        setLoginOpen(true);
+      }
+    }
+  }, [firstCheckDone, sessionQuery.isLoading, session?.authenticated]);
+
+  const [systemDark, setSystemDark] = useState(() =>
+    typeof window !== "undefined"
+      ? Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches)
+      : false,
+  );
+
+  useEffect(() => {
+    if (
+      theme !== "system" ||
+      typeof window === "undefined" ||
+      !window.matchMedia
+    ) {
+      return;
+    }
+    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemDark(mediaQuery.matches);
+    const onChange = (event: MediaQueryListEvent) =>
+      setSystemDark(event.matches);
+    mediaQuery.addEventListener("change", onChange);
+    return () => mediaQuery.removeEventListener("change", onChange);
+  }, [theme]);
+
+  const isDarkEffective =
+    theme === "dark" || (theme === "system" && systemDark);
+
+  const handleToggleTheme = () => {
+    setTheme(isDarkEffective ? "light" : "dark");
+  };
+
+  const handleRefreshProfile = async () => {
+    try {
+      await refreshProfileMutation.mutateAsync();
+      toast.success("已刷新诛冬账户余额");
+    } catch (error) {
+      toast.error("刷新账户失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleNavigate = (target: ZhudongPage) => {
+    if (navBlocked) {
+      toast.info("当前有进行中的安装或同步任务，请稍候切换页面");
+      return;
+    }
+    if (target === page) return;
+    if (confirmLeave(() => setPage(target))) return;
+    setPage(target);
+  };
+
+  const handleSwitchToExpert = (options?: { app?: AppId }) => {
+    if (navBlocked) {
+      toast.info("当前有进行中的安装或同步任务，请稍候切换模式");
+      return;
+    }
+    if (confirmLeave(() => onSwitchToExpert(options))) return;
+    onSwitchToExpert(options);
+  };
+
+  const handleJumpToApp = (appId: AppId) => {
+    if (!ZHUDONG_APP_MAP[appId]) {
+      handleSwitchToExpert({ app: appId });
+      return;
+    }
+    if (navBlocked) {
+      toast.info("当前有进行中的安装或同步任务，请稍候切换页面");
+      return;
+    }
+    const perform = () => {
+      localFocusNonceRef.current -= 1;
+      setFocusRequest({ app: appId, nonce: localFocusNonceRef.current });
+      setPage("my-apps");
+    };
+    if (confirmLeave(perform)) return;
+    perform();
+  };
+
+  const handleFocusHandled = useCallback(() => {
+    setFocusRequest(null);
+  }, []);
+
+  const displayName =
+    session?.user?.displayName ||
+    session?.user?.username ||
+    (session?.authMode === "api_key"
+      ? session.quickKeyLabel || "单 Key 极速模式"
+      : "未登录账户");
+
+  const avatarChar =
+    session?.user?.username?.slice(0, 1).toUpperCase() ||
+    (session?.authMode === "api_key" ? "K" : "冬");
+
+  const authModeBadge = !session?.authenticated
+    ? "点击登录"
+    : session.authMode === "web_session"
+      ? "官方会话"
+      : session.authMode === "access_token"
+        ? "访问令牌"
+        : "极速模式";
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-app text-fg-1 selection:bg-primary/25">
+      {/* Left Sidebar (224px) */}
+      <aside
+        aria-label="诛冬AI管家导航"
+        className="flex h-full w-[224px] shrink-0 flex-col border-e border-border bg-sidebar"
+      >
+        {/* Top Drag Region + Brand Logo */}
+        <div
+          className={cn(
+            "flex shrink-0 items-center px-4",
+            isMac() ? "h-[68px] pt-6" : "h-[52px]",
+          )}
+          {...dragRegionAttr}
+          style={DRAG_REGION_STYLE as React.CSSProperties}
+        >
+          <ZhudongBrandLogo
+            size={26}
+            subtitle="ZHUDONG"
+            className="pointer-events-none"
+          />
+        </div>
+
+        {/* Account & Balance Card */}
+        <div className="px-3 pb-3">
+          <div className="zd-card rounded-panel p-3 space-y-2.5">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-action-soft text-[13px] font-bold text-action-text border border-[var(--zd-brand-border)]">
+                {avatarChar}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-semibold text-fg-1">
+                  {displayName}
+                </div>
+                <div className="flex items-center gap-1.5 text-[11px] text-fg-3">
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full",
+                      session?.authenticated ? "bg-success" : "bg-control-off",
+                    )}
+                  />
+                  <span>{authModeBadge}</span>
+                </div>
+              </div>
+              {session?.authenticated && (
+                <button
+                  type="button"
+                  title="刷新余额"
+                  aria-label="刷新账户余额"
+                  disabled={refreshProfileMutation.isPending}
+                  onClick={() => void handleRefreshProfile()}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3.5 w-3.5",
+                      refreshProfileMutation.isPending && "animate-spin",
+                    )}
+                  />
+                </button>
+              )}
+            </div>
+
+            {session?.authenticated ? (
+              <div className="flex items-baseline justify-between border-t border-border pt-2">
+                <div>
+                  <div className="text-[10.5px] text-fg-3">
+                    {isApiKeyMode ? "密钥额度" : "可用余额"}
+                  </div>
+                  <div className="font-mono text-[15px] font-bold tabular-nums text-fg-1">
+                    {sidebarBalanceText}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLoginOpen(true)}
+                  className="text-[11px] font-medium text-action-text hover:underline"
+                >
+                  切换账号
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setLoginOpen(true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-control bg-action px-2.5 py-1.5 text-[12px] font-semibold text-action-fg transition-colors hover:bg-action-hover"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                登录 / 切换账号
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Navigation List */}
+        <nav
+          aria-label="功能导航"
+          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2"
+        >
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = page === item.id;
+            const showDot =
+              (item.id === "tools" && appsUpdateAvailable) ||
+              (item.id === "settings" && hasUpdate);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => handleNavigate(item.id)}
+                className={cn(
+                  "flex h-[31px] shrink-0 items-center gap-2.5 rounded-control px-2.5 text-start text-[13px] transition-colors",
+                  active
+                    ? "zd-nav-active"
+                    : "font-medium text-fg-2 hover:bg-subtle hover:text-fg-1",
+                )}
+              >
+                <Icon
+                  className={cn(
+                    "h-[17px] w-[17px] shrink-0",
+                    active ? "text-action-text" : "text-fg-2",
+                  )}
+                  strokeWidth={1.75}
+                />
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {showDot && (
+                  <span
+                    aria-label={
+                      item.id === "settings" ? "有应用更新" : "有工具更新"
+                    }
+                    className="h-2 w-2 shrink-0 rounded-full bg-action"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Sidebar Footer: Direct Update + Theme Toggle + Switch to Expert Mode */}
+        <div className="shrink-0 space-y-1.5 border-t border-border p-2.5">
+          {hasUpdate && updateInfo ? (
+            <button
+              type="button"
+              disabled={isInstallingUpdate}
+              onClick={() => void handleDirectUpdate()}
+              className="flex w-full items-start gap-2 rounded-control border border-[var(--zd-brand-border)] bg-action-soft px-2.5 py-2 text-left transition-colors hover:border-[var(--zd-brand)] disabled:cursor-wait disabled:opacity-80"
+            >
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-action text-action-fg">
+                {isInstallingUpdate ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[12px] font-semibold leading-snug text-action-text">
+                  {isInstallingUpdate
+                    ? downloadPercent !== null
+                      ? downloadPercent >= 100
+                        ? "正在安装并重启..."
+                        : `下载更新 ${downloadPercent}%...`
+                      : isReadyForAvailableVersion
+                        ? "正在安装并重启..."
+                        : "正在准备更新..."
+                    : !canSelfInstall
+                      ? `新版本 v${updateInfo.availableVersion} · 下载`
+                      : isReadyForAvailableVersion
+                        ? `点击立即重启更新 v${updateInfo.availableVersion}`
+                        : `点击直接更新 v${updateInfo.availableVersion}`}
+                </span>
+                {!isInstallingUpdate && canSelfInstall && (
+                  <span className="mt-0.5 block text-[10.5px] leading-tight text-fg-2">
+                    {isReadyForAvailableVersion
+                      ? "更新包已就绪，点击立即重启安装"
+                      : "无需手动重装，点击自动更新"}
+                  </span>
+                )}
+                {isInstallingUpdate && downloadPercent !== null && (
+                  <span className="mt-1.5 block h-1 w-full overflow-hidden rounded-full bg-subtle">
+                    <span
+                      className="block h-full rounded-full bg-action transition-[width] duration-150"
+                      style={{ width: `${downloadPercent}%` }}
+                    />
+                  </span>
+                )}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isChecking}
+              onClick={() => void handleCheckAppUpdate()}
+              className="flex w-full items-center justify-between rounded-control border border-border bg-surface px-2.5 py-1.5 text-[12px] font-medium text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1 disabled:cursor-wait disabled:opacity-70"
+            >
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-fg-3">
+                {currentVersion ? `v${currentVersion}` : "客户端"}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-action-text">
+                <RefreshCw
+                  className={cn("h-3 w-3", isChecking && "animate-spin")}
+                />
+                <span>{isChecking ? "检查中..." : "检查更新"}</span>
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleToggleTheme}
+            className="flex w-full items-center justify-between rounded-control border border-border bg-surface px-2.5 py-1.5 text-[12px] font-medium text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1"
+          >
+            <span className="inline-flex items-center gap-2">
+              {isDarkEffective ? (
+                <Moon className="h-3.5 w-3.5 text-action-text" />
+              ) : (
+                <Sun className="h-3.5 w-3.5 text-action-text" />
+              )}
+              <span>{isDarkEffective ? "暗夜黑金" : "亮色象牙"}</span>
+            </span>
+            <span className="text-[11px] text-fg-3">切换</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSwitchToExpert()}
+            className="flex w-full items-center justify-center gap-1.5 rounded-control border border-[var(--zd-brand-border)] bg-primary/15 px-2.5 py-2 text-[12px] font-semibold text-action-text transition-colors hover:bg-action-soft"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            <span>切换专家模式 (CC Switch)</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main
+        id="content-area"
+        className="relative isolate flex min-w-0 flex-1 flex-col overflow-hidden bg-app"
+      >
+        {envBanner}
+        <div key={page} className="flex min-h-0 flex-1 flex-col">
+          {page === "my-apps" && (
+            <MyAiAppsView
+              focusRequest={focusRequest}
+              onFocusHandled={handleFocusHandled}
+              onOpenLogin={() => setLoginOpen(true)}
+              onNavigateWallet={() => handleNavigate("wallet")}
+              onNavigateTools={() => handleNavigate("tools")}
+            />
+          )}
+          {page === "tools" && (
+            <Suspense fallback={<PageFallback />}>
+              <AppsPage onCheckClientUpdate={checkUpdate} />
+            </Suspense>
+          )}
+          {page === "wallet" && (
+            <WalletAndBillingView onOpenLogin={() => setLoginOpen(true)} />
+          )}
+          {page === "usage" && (
+            <UsageCenterView
+              onOpenLogin={() => setLoginOpen(true)}
+              onOpenRouting={() => handleNavigate("routing")}
+            />
+          )}
+          {page === "models" && (
+            <ModelsAndSpeedView onJumpToApp={handleJumpToApp} />
+          )}
+          {page === "routing" && (
+            <LocalRoutingView onOpenApp={handleJumpToApp} />
+          )}
+          {page === "mcp" && (
+            <Suspense fallback={<PageFallback />}>
+              <UnifiedMcpPanel onInteractionBlockedChange={setNavBlocked} />
+            </Suspense>
+          )}
+          {page === "skills" && (
+            <Suspense fallback={<PageFallback />}>
+              <UnifiedSkillsPanel
+                initialView="installed"
+                onNavigationBlockedChange={setNavBlocked}
+              />
+            </Suspense>
+          )}
+          {page === "settings" && (
+            <ZhudongSettingsView
+              onOpenApps={() => handleNavigate("tools")}
+              onOpenLogin={() => setLoginOpen(true)}
+              onSwitchToExpert={() => handleSwitchToExpert()}
+            />
+          )}
+        </div>
+        <AutoUpdatePrompt />
+      </main>
+
+      <ConfirmDialog
+        isOpen={pendingLeave !== null}
+        title="离开当前页面？"
+        message="当前页面存在尚未保存的更改，离开将会丢失未保存的内容。"
+        confirmText="放弃更改并离开"
+        cancelText="继续编辑"
+        zIndex="top"
+        onConfirm={() => {
+          const proceed = pendingLeave;
+          setPendingLeave(null);
+          discardUnsavedChanges();
+          proceed?.();
+        }}
+        onCancel={() => setPendingLeave(null)}
+      />
+
+      <ZhudongLoginGate
+        open={loginOpen}
+        onOpenChange={setLoginOpen}
+        isAuthenticated={Boolean(session?.authenticated)}
+        onAuthenticated={() => {
+          try {
+            localStorage.setItem(LOGIN_GATE_DISMISSED_KEY, "1");
+          } catch {
+            // ignore
+          }
+        }}
+        onSkip={() => {
+          try {
+            localStorage.setItem(LOGIN_GATE_DISMISSED_KEY, "1");
+          } catch {
+            // ignore
+          }
+        }}
+      />
+    </div>
+  );
+}

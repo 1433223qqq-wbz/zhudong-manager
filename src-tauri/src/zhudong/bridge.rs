@@ -1,0 +1,1750 @@
+//! 诛冬AI管家 ↔ CC Switch 核心引擎桥接层。
+//!
+//! 职责：
+//! - 查询各 AI 应用当前的诛冬同步状态与官方激活状态
+//! - 依据 CC Switch v4.0.47 校验器为 18 款受管应用构造合法的 `settingsConfig` 与 `ProviderMeta`
+//! - 幂等原地更新（`zhudong-tok-{id}` / `zhudong-quick-{app}`），避免重复卡片
+//! - 一键激活、可选开启本地路由（跨协议调用）、一键切回官方账号，并统一刷新托盘与广播 `provider-switched`
+
+use std::collections::HashMap;
+use std::str::FromStr;
+
+use serde_json::{json, Map, Value};
+use tauri::{AppHandle, Emitter};
+
+use crate::app_config::AppType;
+use crate::claude_desktop_config::{is_claude_safe_model_id, DEFAULT_PROXY_ROUTES};
+use crate::database::{
+    is_official_seed_id, CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID, CODEX_OFFICIAL_PROVIDER_ID,
+    GROKBUILD_OFFICIAL_PROVIDER_ID,
+};
+use crate::provider::{ClaudeDesktopMode, ClaudeDesktopModelRoute, Provider, ProviderMeta};
+use crate::services::provider::provider_exists_in_live_config;
+use crate::services::ProviderService;
+use crate::store::AppState;
+
+use super::types::{
+    deterministic_provider_id, normalize_api_key, ZhudongAppSyncStatus, ZhudongBridgedProvider,
+    ZhudongInjectRequest, ZhudongInjectResult,
+};
+
+const CLAUDE_OFFICIAL_SEED_ID: &str = "claude-official";
+const GEMINI_OFFICIAL_SEED_ID: &str = "gemini-official";
+const KIMI_DEFAULT_CONTEXT_SIZE: u64 = 131_072;
+const ZHUDONG_GROUP_TAG_PREFIX: &str = "[zhudong-group:";
+
+/// 默认巡检的核心应用清单（不含仅由 Qoder 页单独编辑的 Qoder）
+pub const DEFAULT_SYNC_APPS: &[&str] = &[
+    "claude",
+    "claude-desktop",
+    "codex",
+    "gemini",
+    "opencode",
+    "openclaw",
+    "hermes",
+    "pi",
+    "omp",
+    "mcode",
+    "kimi",
+    "dsh",
+    "copilot",
+    "grokbuild",
+    "agy",
+    "workbuddy",
+    "codebuddy",
+    "zcode",
+];
+
+/// 按应用与分组推荐默认模型
+pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
+    let lower = group.to_ascii_lowercase();
+    if lower.contains("deepseek") {
+        return "deepseek-v4-pro";
+    }
+    if lower.contains("glm") {
+        return "glm-5.3";
+    }
+    if lower.contains("kimi") {
+        return "kimi-k3.1-pro";
+    }
+    if lower.contains("生图") {
+        return "gpt-image-2.6-sunburst";
+    }
+    if lower.contains("chatgpt") || lower.contains("gpt") {
+        if lower.contains("特惠") {
+            return "gpt-6.2-sol";
+        }
+        return "gpt-6.2-astra";
+    }
+    if lower.contains("claude") {
+        return "claude-sonnet-5-5";
+    }
+
+    match app_type {
+        AppType::Claude | AppType::ClaudeDesktop => "claude-sonnet-5-5",
+        AppType::Codex | AppType::GrokBuild => "gpt-6.2-astra",
+        AppType::Gemini | AppType::Agy => "gemini-2.5-pro",
+        AppType::Dsh => "deepseek-v4-pro",
+        AppType::Kimi => "kimi-k3.1-pro",
+        _ => "claude-sonnet-5-5",
+    }
+}
+
+/// 解析标准化接口格式字符串
+fn normalize_api_format(app_type: &AppType, raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("anthropic") => "anthropic",
+        Some("openai_chat") => "openai_chat",
+        Some("openai_responses") => "openai_responses",
+        Some("gemini_native") => "gemini_native",
+        _ => match app_type {
+            AppType::Claude | AppType::ClaudeDesktop => "anthropic",
+            AppType::Codex | AppType::GrokBuild => "openai_responses",
+            AppType::Gemini | AppType::Agy => "gemini_native",
+            _ => "openai_chat",
+        },
+    }
+}
+
+/// 构造某应用对应的诛冬网关 Endpoint
+pub fn endpoint_for_app(base_url: &str, app_type: &AppType, api_format: &str) -> String {
+    let root = base_url.trim().trim_end_matches('/');
+    match app_type {
+        AppType::Claude | AppType::ClaudeDesktop => {
+            if api_format == "anthropic" {
+                root.to_string()
+            } else {
+                format!("{root}/v1")
+            }
+        }
+        AppType::Gemini | AppType::Agy => root.to_string(),
+        AppType::WorkBuddy => format!("{root}/v1"),
+        AppType::Codebuddy => format!("{root}/v1/chat/completions"),
+        // OpenCode 的 @ai-sdk/anthropic 追加 `/messages` 而非 `/v1/messages`，因此 Anthropic 与 OpenAI 均需保留 `/v1`
+        AppType::OpenCode => {
+            if api_format == "gemini_native" {
+                root.to_string()
+            } else {
+                format!("{root}/v1")
+            }
+        }
+        AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi
+        | AppType::Omp
+        | AppType::Mcode
+        | AppType::Dsh
+        | AppType::Kimi
+        | AppType::Copilot
+        | AppType::ZCode => {
+            if api_format == "anthropic" || api_format == "gemini_native" {
+                root.to_string()
+            } else {
+                format!("{root}/v1")
+            }
+        }
+        AppType::Codex | AppType::GrokBuild => {
+            if api_format == "anthropic" {
+                root.to_string()
+            } else {
+                format!("{root}/v1")
+            }
+        }
+        AppType::Qoder => format!("{root}/v1"),
+    }
+}
+
+fn format_provider_notes(group: &str, token_name: &str) -> String {
+    let g = group.trim();
+    let label = token_name.trim();
+    if g.is_empty() {
+        format!("由诛冬AI管家自动桥接 · {label}")
+    } else {
+        format!("{ZHUDONG_GROUP_TAG_PREFIX}{g}] 由诛冬AI管家自动桥接 · {label}")
+    }
+}
+
+pub fn extract_group_from_notes(notes: Option<&str>) -> String {
+    let Some(text) = notes else {
+        return String::new();
+    };
+    if let Some(start) = text.find(ZHUDONG_GROUP_TAG_PREFIX) {
+        let rest = &text[start + ZHUDONG_GROUP_TAG_PREFIX.len()..];
+        if let Some(end) = rest.find(']') {
+            return rest[..end].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn host_of_url(raw: &str) -> Option<String> {
+    url::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+fn is_zhudong_provider(app_type: &AppType, provider: &Provider, base_host: Option<&str>) -> bool {
+    if provider.id.starts_with("zhudong-") {
+        return true;
+    }
+    let Some(target_host) = base_host else {
+        return false;
+    };
+    if provider
+        .website_url
+        .as_deref()
+        .and_then(host_of_url)
+        .is_some_and(|h| h == target_host)
+    {
+        return true;
+    }
+    let (base_url, _) = provider.resolve_usage_credentials(app_type);
+    host_of_url(&base_url).is_some_and(|h| h == target_host)
+}
+
+fn collect_models(primary: &str, extra: Option<&[String]>) -> Vec<String> {
+    let mut models = Vec::new();
+    let p = primary.trim();
+    if !p.is_empty() {
+        models.push(p.to_string());
+    }
+    if let Some(extras) = extra {
+        for m in extras {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !models.iter().any(|existing| existing == trimmed) {
+                models.push(trimmed.to_string());
+            }
+        }
+    }
+    models
+}
+
+fn official_seed_id_for_app(app_type: &AppType) -> Option<&'static str> {
+    match app_type {
+        AppType::Claude => Some(CLAUDE_OFFICIAL_SEED_ID),
+        AppType::ClaudeDesktop => Some(CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID),
+        AppType::Codex => Some(CODEX_OFFICIAL_PROVIDER_ID),
+        AppType::Gemini => Some(GEMINI_OFFICIAL_SEED_ID),
+        AppType::GrokBuild => Some(GROKBUILD_OFFICIAL_PROVIDER_ID),
+        _ => None,
+    }
+}
+
+fn is_official_provider_entry(app_type: &AppType, id: &str, provider: &Provider) -> bool {
+    provider.has_official_category()
+        || official_seed_id_for_app(app_type) == Some(id)
+        || is_official_seed_id(id)
+        || (*app_type == AppType::Agy
+            && crate::services::provider::agy_direct::is_official(provider))
+}
+
+fn validate_bridge_field(field_name: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field_name} 包含非法控制字符"));
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("${") || lower.contains("{env:") || lower.contains("{file:") {
+        return Err(format!("{field_name} 包含不安全的动态引用语法"));
+    }
+    Ok(())
+}
+
+fn contains_bare_env_var(value: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'$' && (w[1].is_ascii_alphabetic() || w[1] == b'_'))
+}
+
+fn validate_pi_field(field_name: &str, value: &str) -> Result<(), String> {
+    if contains_bare_env_var(value) || value.starts_with('!') {
+        return Err(format!("{field_name} 包含 Pi 不允许的环境变量或命令语法"));
+    }
+    Ok(())
+}
+
+/// 构建目标应用的完整 `Provider` 结构体（含 `settingsConfig`、`ProviderMeta` 与确定性 ID）。
+///
+/// 返回 `(provider, needs_proxy_route, config_summary)`。
+pub fn build_bridged_provider(
+    app_type: &AppType,
+    base_url: &str,
+    request: &ZhudongInjectRequest,
+) -> Result<(Provider, bool, String), String> {
+    if matches!(app_type, AppType::Qoder) {
+        return Err(
+            "Qoder CLI 需在 Qoder 专属模型页直接编辑，暂不支持通用供应商表注入".to_string(),
+        );
+    }
+
+    let api_key = normalize_api_key(&request.api_key);
+    if api_key.is_empty() {
+        return Err("API Key 不能为空".to_string());
+    }
+
+    let group = request.group.trim();
+    let token_name = request.token_name.trim();
+    let api_format = normalize_api_format(app_type, request.api_format.as_deref());
+    let endpoint = endpoint_for_app(base_url, app_type, api_format);
+    let primary_model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| recommended_model_for(app_type, group))
+        .to_string();
+    let all_models = collect_models(&primary_model, request.extra_models.as_deref());
+
+    validate_bridge_field("API Key", &api_key)?;
+    validate_bridge_field("令牌名称", token_name)?;
+    validate_bridge_field("分组名称", group)?;
+    validate_bridge_field("接口地址", &endpoint)?;
+    validate_bridge_field("主模型", &primary_model)?;
+    if let Some(extras) = request.extra_models.as_deref() {
+        for extra in extras {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                validate_bridge_field("附加模型", trimmed)?;
+            }
+        }
+    }
+    if let Some(haiku) = request
+        .haiku_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_bridge_field("Haiku 模型", haiku)?;
+    }
+    if let Some(sonnet) = request
+        .sonnet_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_bridge_field("Sonnet 模型", sonnet)?;
+    }
+    if let Some(opus) = request
+        .opus_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_bridge_field("Opus 模型", opus)?;
+    }
+    if matches!(app_type, AppType::Pi) {
+        validate_pi_field("API Key", &api_key)?;
+        validate_pi_field("接口地址", &endpoint)?;
+        for model in &all_models {
+            validate_pi_field("模型名称", model)?;
+        }
+    }
+
+    let provider_name = if token_name.is_empty() {
+        if group.is_empty() {
+            "诛冬API".to_string()
+        } else {
+            format!("诛冬API · {group}")
+        }
+    } else if token_name.contains("诛冬") {
+        token_name.to_string()
+    } else {
+        format!("诛冬 · {token_name}")
+    };
+
+    // CodeBuddy 以 provider_id 作为 models.json 中的真实模型 ID，须使用清洗后的 primary_model
+    let provider_id = if matches!(app_type, AppType::Codebuddy) {
+        let clean_model: String = primary_model
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean_model.is_empty() {
+            return Err("CodeBuddy 模型 ID 不能为空".to_string());
+        }
+        clean_model
+    } else {
+        deterministic_provider_id(app_type.as_str(), request.token_id)
+    };
+
+    let mut meta = ProviderMeta {
+        common_config_enabled: matches!(
+            app_type,
+            AppType::Claude | AppType::Codex | AppType::Gemini
+        )
+        .then_some(true),
+        ..Default::default()
+    };
+    let mut needs_proxy_route = request.enable_proxy_route.unwrap_or(false);
+
+    let settings_config: Value = match app_type {
+        AppType::Claude => {
+            let mut env = Map::new();
+            env.insert("ANTHROPIC_BASE_URL".into(), json!(endpoint));
+            env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(api_key));
+            env.insert("ANTHROPIC_MODEL".into(), json!(primary_model));
+            let haiku = request
+                .haiku_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("claude-haiku-5-5");
+            let sonnet = request
+                .sonnet_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&primary_model);
+            let opus = request
+                .opus_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("claude-opus-5-5");
+            env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), json!(haiku));
+            env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(sonnet));
+            env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), json!(opus));
+            meta.api_format = Some(api_format.to_string());
+            if api_format != "anthropic" {
+                needs_proxy_route = true;
+            }
+            json!({ "env": env })
+        }
+
+        AppType::ClaudeDesktop => {
+            let mut env = Map::new();
+            env.insert("ANTHROPIC_BASE_URL".into(), json!(endpoint));
+            env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(api_key));
+            env.insert("ANTHROPIC_MODEL".into(), json!(primary_model));
+            if let Some(haiku) = request
+                .haiku_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), json!(haiku));
+            }
+            if let Some(sonnet) = request
+                .sonnet_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(sonnet));
+            }
+            if let Some(opus) = request
+                .opus_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), json!(opus));
+            }
+
+            let tier_models: Vec<String> = [
+                Some(primary_model.as_str()),
+                request.sonnet_model.as_deref(),
+                request.opus_model.as_deref(),
+                request.haiku_model.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+            let use_direct = !needs_proxy_route
+                && api_format == "anthropic"
+                && tier_models.iter().all(|m| is_claude_safe_model_id(m));
+
+            if use_direct {
+                meta.claude_desktop_mode = Some(ClaudeDesktopMode::Direct);
+                meta.api_format = Some("anthropic".to_string());
+                meta.claude_desktop_model_routes = tier_models
+                    .into_iter()
+                    .map(|m| {
+                        let route = ClaudeDesktopModelRoute {
+                            model: m.clone(),
+                            label_override: None,
+                            supports_1m: None,
+                        };
+                        (m, route)
+                    })
+                    .collect();
+            } else {
+                needs_proxy_route = true;
+                meta.claude_desktop_mode = Some(ClaudeDesktopMode::Proxy);
+                meta.api_format = Some(api_format.to_string());
+                let mut routes = HashMap::new();
+                for route in DEFAULT_PROXY_ROUTES {
+                    let upstream = match route.env_key {
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL" => request
+                            .sonnet_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&primary_model),
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL" => request
+                            .opus_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&primary_model),
+                        "ANTHROPIC_DEFAULT_HAIKU_MODEL" => request
+                            .haiku_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&primary_model),
+                        _ => &primary_model,
+                    };
+                    routes.insert(
+                        route.route_id.to_string(),
+                        ClaudeDesktopModelRoute {
+                            model: upstream.to_string(),
+                            label_override: Some(upstream.to_string()),
+                            supports_1m: None,
+                        },
+                    );
+                }
+                meta.claude_desktop_model_routes = routes;
+            }
+            json!({ "env": env })
+        }
+
+        AppType::Codex => {
+            let wire_api = match api_format {
+                "openai_chat" => "chat",
+                "anthropic" => "anthropic",
+                _ => "responses",
+            };
+            if api_format != "openai_responses" {
+                meta.api_format = Some(api_format.to_string());
+                needs_proxy_route = true;
+            }
+            let safe_name = provider_name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>();
+            let name_toml = toml_edit::Value::from(safe_name.as_str()).to_string();
+            let model_toml = toml_edit::Value::from(primary_model.as_str()).to_string();
+            let endpoint_toml = toml_edit::Value::from(endpoint.as_str()).to_string();
+            let wire_toml = toml_edit::Value::from(wire_api).to_string();
+
+            let config_toml = format!(
+                "model_provider = \"custom\"\n\
+model = {model_toml}\n\
+model_reasoning_effort = \"high\"\n\
+disable_response_storage = true\n\
+\n\
+[model_providers.custom]\n\
+name = {name_toml}\n\
+base_url = {endpoint_toml}\n\
+wire_api = {wire_toml}\n\
+requires_openai_auth = true\n"
+            );
+            json!({
+                "auth": {
+                    "OPENAI_API_KEY": api_key,
+                },
+                "config": config_toml,
+            })
+        }
+
+        AppType::Gemini => {
+            let mut env = Map::new();
+            env.insert("GEMINI_API_KEY".into(), json!(api_key));
+            env.insert("GOOGLE_GEMINI_BASE_URL".into(), json!(endpoint));
+            if !primary_model.is_empty() {
+                env.insert("GEMINI_MODEL".into(), json!(primary_model));
+            }
+            json!({ "env": env })
+        }
+
+        AppType::Agy => {
+            let mut env = Map::new();
+            env.insert("GEMINI_API_KEY".into(), json!(api_key));
+            env.insert("GOOGLE_GEMINI_BASE_URL".into(), json!(endpoint));
+            let wire_protocol = if api_format == "gemini_native" {
+                "genai"
+            } else {
+                "openai"
+            };
+            let clean_models: Vec<String> = all_models
+                .iter()
+                .map(|m| {
+                    m.trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
+                })
+                .filter(|m| !m.is_empty())
+                .collect();
+            let clean_default: String = primary_model
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            json!({
+                "env": env,
+                "gateway": {
+                    "wireProtocol": wire_protocol,
+                    "models": clean_models,
+                    "defaultModel": clean_default,
+                }
+            })
+        }
+
+        AppType::GrokBuild => {
+            let model_toml = toml_edit::Value::from(primary_model.as_str()).to_string();
+            let name_toml = toml_edit::Value::from(provider_name.as_str()).to_string();
+            let endpoint_toml = toml_edit::Value::from(endpoint.as_str()).to_string();
+            let key_toml = toml_edit::Value::from(api_key.as_str()).to_string();
+            let api_backend = match api_format {
+                "openai_chat" => "chat_completions",
+                "openai_responses" => crate::grok_config::DEFAULT_API_BACKEND,
+                _ => {
+                    needs_proxy_route = true;
+                    crate::grok_config::DEFAULT_API_BACKEND
+                }
+            };
+            if api_format != "openai_responses" {
+                meta.api_format = Some(api_format.to_string());
+            }
+            let backend_toml = toml_edit::Value::from(api_backend).to_string();
+            json!({
+                "config": format!(
+                    "[models]\ndefault = {model_toml}\n\n[model.{model_toml}]\nmodel = {model_toml}\nbase_url = {endpoint_toml}\nname = {name_toml}\napi_key = {key_toml}\napi_backend = {backend_toml}\ncontext_window = {}\n",
+                    crate::grok_config::DEFAULT_CONTEXT_WINDOW,
+                )
+            })
+        }
+
+        AppType::OpenCode => {
+            let npm = match api_format {
+                "anthropic" => "@ai-sdk/anthropic",
+                "openai_responses" => "@ai-sdk/openai",
+                "gemini_native" => "@ai-sdk/google",
+                _ => "@ai-sdk/openai-compatible",
+            };
+            let mut models_map = Map::new();
+            for m in &all_models {
+                models_map.insert(m.clone(), json!({ "name": m }));
+            }
+            json!({
+                "npm": npm,
+                "name": provider_name,
+                "options": {
+                    "baseURL": endpoint,
+                    "apiKey": api_key,
+                },
+                "models": models_map,
+            })
+        }
+
+        AppType::OpenClaw => {
+            let api = match api_format {
+                "anthropic" => "anthropic-messages",
+                "openai_responses" => "openai-responses",
+                "gemini_native" => "google-generative-ai",
+                _ => "openai-completions",
+            };
+            let models_arr: Vec<Value> = all_models
+                .iter()
+                .map(|m| json!({ "id": m, "name": m }))
+                .collect();
+            json!({
+                "baseUrl": endpoint,
+                "apiKey": api_key,
+                "api": api,
+                "models": models_arr,
+            })
+        }
+
+        AppType::Hermes => {
+            let api_mode = match api_format {
+                "anthropic" => "anthropic_messages",
+                "openai_responses" => "codex_responses",
+                _ => "chat_completions",
+            };
+            let models_arr: Vec<Value> = all_models
+                .iter()
+                .map(|m| json!({ "id": m, "name": m }))
+                .collect();
+            json!({
+                "name": provider_name,
+                "base_url": endpoint,
+                "api_key": api_key,
+                "api_mode": api_mode,
+                "models": models_arr,
+            })
+        }
+
+        AppType::Pi => {
+            let api = match api_format {
+                "anthropic" => "anthropic-messages",
+                "openai_responses" => "openai-responses",
+                "gemini_native" => "google-generative-ai",
+                _ => "openai-completions",
+            };
+            let models_arr: Vec<Value> = all_models
+                .iter()
+                .map(|m| json!({ "id": m, "name": m }))
+                .collect();
+            json!({
+                "name": provider_name,
+                "baseUrl": endpoint,
+                "apiKey": api_key,
+                "api": api,
+                "models": models_arr,
+            })
+        }
+
+        AppType::Omp => {
+            let api = match api_format {
+                "anthropic" => "anthropic-messages",
+                "openai_responses" => "openai-responses",
+                "gemini_native" => "google-generative-ai",
+                _ => "openai-completions",
+            };
+            let models_arr: Vec<Value> = all_models
+                .iter()
+                .map(|m| json!({ "id": m, "name": m }))
+                .collect();
+            json!({
+                "baseUrl": endpoint,
+                "apiKey": api_key,
+                "api": api,
+                "models": models_arr,
+            })
+        }
+
+        AppType::Mcode | AppType::Dsh => {
+            let api = match api_format {
+                "anthropic" => "anthropic-messages",
+                "openai_responses" => "openai-responses",
+                _ => "openai-completions",
+            };
+            let mut models_map = Map::new();
+            for m in &all_models {
+                models_map.insert(m.clone(), json!({ "name": m }));
+            }
+            json!({
+                "name": provider_name,
+                "kind": "custom",
+                "enabled": true,
+                "api": api,
+                "options": {
+                    "baseURL": endpoint,
+                    "apiKey": api_key,
+                },
+                "models": models_map,
+            })
+        }
+
+        AppType::Kimi => {
+            let kimi_type = match api_format {
+                "anthropic" => "anthropic",
+                "openai_responses" => "openai_responses",
+                "gemini_native" => "google-genai",
+                _ => "openai",
+            };
+            // Kimi 模型键必须带 `<provider_id>/` 命名空间前缀，防止与其他供应商冲突
+            let mut models_map = Map::new();
+            for m in &all_models {
+                models_map.insert(
+                    format!("{provider_id}/{m}"),
+                    json!({
+                        "model": m,
+                        "max_context_size": KIMI_DEFAULT_CONTEXT_SIZE,
+                        "capabilities": ["tool_use"],
+                    }),
+                );
+            }
+            json!({
+                "provider": {
+                    "type": kimi_type,
+                    "base_url": endpoint,
+                    "api_key": api_key,
+                },
+                "models": models_map,
+            })
+        }
+
+        AppType::Copilot => {
+            let mut provider_node = Map::new();
+            match api_format {
+                "anthropic" => {
+                    provider_node.insert("type".into(), json!("anthropic"));
+                }
+                "openai_responses" => {
+                    provider_node.insert("type".into(), json!("openai"));
+                    provider_node.insert("wireApi".into(), json!("responses"));
+                }
+                _ => {
+                    provider_node.insert("type".into(), json!("openai"));
+                    provider_node.insert("wireApi".into(), json!("completions"));
+                }
+            }
+            provider_node.insert("baseUrl".into(), json!(endpoint));
+            provider_node.insert("apiKey".into(), json!(api_key));
+            let models_arr: Vec<Value> = all_models.iter().map(|m| json!({ "id": m })).collect();
+            json!({
+                "provider": provider_node,
+                "models": models_arr,
+            })
+        }
+
+        AppType::WorkBuddy => {
+            let models_arr: Vec<Value> = all_models
+                .iter()
+                .map(|m| json!({ "id": m, "supportsToolCall": true }))
+                .collect();
+            json!({
+                "vendor": provider_name,
+                "url": endpoint,
+                "apiKey": api_key,
+                "models": models_arr,
+            })
+        }
+
+        AppType::Codebuddy => {
+            json!({
+                "name": provider_name,
+                "vendor": "诛冬API",
+                "url": endpoint,
+                "apiKey": api_key,
+                "api": "openai-completions",
+            })
+        }
+
+        AppType::ZCode => {
+            let kind = match api_format {
+                "anthropic" => "anthropic",
+                "openai_responses" => "openai",
+                _ => "openai-compatible",
+            };
+            let mut models_map = Map::new();
+            for m in &all_models {
+                models_map.insert(m.clone(), json!({}));
+            }
+            json!({
+                "name": provider_name,
+                "kind": kind,
+                "options": {
+                    "baseURL": endpoint,
+                    "apiKey": api_key,
+                },
+                "models": models_map,
+            })
+        }
+
+        AppType::Qoder => unreachable!(),
+    };
+
+    let mut provider = Provider::with_id(
+        provider_id,
+        provider_name,
+        settings_config,
+        Some(base_url.to_string()),
+    );
+    provider.category = Some("custom".to_string());
+    provider.notes = Some(format_provider_notes(group, token_name));
+    provider.icon = Some("zhudong".to_string());
+    provider.icon_color = Some("#b45309".to_string());
+    provider.meta = Some(meta);
+
+    let summary = format!(
+        "{} · {} · {} ({})",
+        app_type.display_name(),
+        endpoint,
+        primary_model,
+        if group.is_empty() { "default" } else { group }
+    );
+
+    Ok((provider, needs_proxy_route, summary))
+}
+
+/// 查询各应用与诛冬API 的桥接同步状态
+pub fn get_apps_sync_status(
+    state: &AppState,
+    base_url: &str,
+    apps: Option<Vec<String>>,
+) -> Result<Vec<ZhudongAppSyncStatus>, String> {
+    let target_apps: Vec<AppType> = match apps {
+        Some(list) if !list.is_empty() => {
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let parsed = AppType::from_str(&item).map_err(|e| e.to_string())?;
+                if parsed != AppType::Qoder {
+                    out.push(parsed);
+                }
+            }
+            out
+        }
+        _ => DEFAULT_SYNC_APPS
+            .iter()
+            .filter_map(|id| AppType::from_str(id).ok())
+            .collect(),
+    };
+
+    let base_host = host_of_url(base_url);
+    let mut results = Vec::with_capacity(target_apps.len());
+
+    for app_type in target_apps {
+        let spec = app_type.spec();
+        let providers = match ProviderService::list(state, app_type.clone()) {
+            Ok(map) => map,
+            Err(err) => {
+                log::warn!(
+                    "[ZhudongBridge] 读取 {} 供应商列表失败，跳过: {err}",
+                    app_type.as_str()
+                );
+                Default::default()
+            }
+        };
+        let current_id = ProviderService::current(state, app_type.clone()).unwrap_or_default();
+        let active_provider = if current_id.is_empty() {
+            None
+        } else {
+            providers.get(&current_id)
+        };
+        let is_official_active = active_provider
+            .is_some_and(|p| is_official_provider_entry(&app_type, &current_id, p))
+            || (!current_id.is_empty()
+                && (official_seed_id_for_app(&app_type) == Some(current_id.as_str())
+                    || is_official_seed_id(&current_id)));
+
+        let mut zhudong_providers = Vec::new();
+        for (id, p) in &providers {
+            if !is_zhudong_provider(&app_type, p, base_host.as_deref()) {
+                continue;
+            }
+            let in_live_config = if spec.additive {
+                provider_exists_in_live_config(&app_type, id).unwrap_or_else(|_| {
+                    p.meta
+                        .as_ref()
+                        .and_then(|m| m.live_config_managed)
+                        .unwrap_or(false)
+                })
+            } else {
+                current_id == *id
+            };
+            let is_active = if spec.additive {
+                in_live_config
+            } else {
+                current_id == *id
+            };
+            zhudong_providers.push(ZhudongBridgedProvider {
+                id: id.clone(),
+                name: p.name.clone(),
+                group: extract_group_from_notes(p.notes.as_deref()),
+                is_active,
+                in_live_config,
+                api_format: p.meta.as_ref().and_then(|m| m.api_format.clone()),
+            });
+        }
+
+        let has_zhudong_provider = !zhudong_providers.is_empty();
+        let is_active = zhudong_providers.iter().any(|p| p.is_active);
+        let active_provider_id = if !current_id.is_empty() {
+            Some(current_id.clone())
+        } else if spec.additive {
+            zhudong_providers
+                .iter()
+                .find(|p| p.in_live_config)
+                .map(|p| p.id.clone())
+        } else {
+            None
+        };
+        let active_provider_name = active_provider.map(|p| p.name.clone()).or_else(|| {
+            active_provider_id
+                .as_deref()
+                .and_then(|id| providers.get(id).map(|p| p.name.clone()))
+        });
+
+        results.push(ZhudongAppSyncStatus {
+            app: app_type.as_str().to_string(),
+            additive: spec.additive,
+            supports_local_proxy: spec.local_proxy || spec.route_mode,
+            has_zhudong_provider,
+            is_active,
+            active_provider_id,
+            active_provider_name,
+            is_official_active,
+            zhudong_providers,
+        });
+    }
+
+    Ok(results)
+}
+
+/// 广播 `provider-switched` 与 `zhudong-synced`，并按需刷新托盘（与 `tray.rs` / `commands/profile.rs` 载荷形状完全一致）。
+/// 绝不在 Tokio async worker 上同步读取设备模式文件或争用 SQLite DB 锁。
+pub async fn notify_provider_switched(
+    app: &AppHandle,
+    state: &AppState,
+    app_type: &AppType,
+    provider_id: &str,
+    refresh_tray: bool,
+) {
+    let state_clone = state.clone();
+    let app_type_clone = app_type.clone();
+    let (proxy_enabled, auto_failover_enabled) = tauri::async_runtime::spawn_blocking(move || {
+        let proxy_enabled = crate::mode::current::is_proxy(&app_type_clone);
+        let (_, auto_failover_enabled) = state_clone.db.get_proxy_flags_sync(&app_type_clone);
+        (proxy_enabled, auto_failover_enabled)
+    })
+    .await
+    .unwrap_or((false, false));
+
+    let event_data = json!({
+        "appType": app_type.as_str(),
+        "proxyEnabled": proxy_enabled,
+        "autoFailoverEnabled": auto_failover_enabled,
+        "providerId": provider_id,
+    });
+    if let Err(err) = app.emit("provider-switched", event_data.clone()) {
+        log::warn!("[ZhudongBridge] 广播 provider-switched 失败: {err}");
+    }
+    if let Err(err) = app.emit("zhudong-synced", event_data) {
+        log::warn!("[ZhudongBridge] 广播 zhudong-synced 失败: {err}");
+    }
+    if refresh_tray {
+        crate::tray::refresh_tray_menu(app);
+    }
+}
+
+/// 向目标应用幂等注入或更新诛冬供应商，按需激活与启用/退出本地路由。
+pub async fn inject_provider(
+    app_handle: &AppHandle,
+    state: &AppState,
+    base_url: &str,
+    request: ZhudongInjectRequest,
+    refresh_ui: bool,
+) -> Result<ZhudongInjectResult, String> {
+    let app_type = AppType::from_str(&request.app).map_err(|e| e.to_string())?;
+    let (provider, needs_proxy_route, config_summary) =
+        build_bridged_provider(&app_type, base_url, &request)?;
+    let provider_id = provider.id.clone();
+    let provider_name = provider.name.clone();
+    let additive = app_type.spec().additive;
+    let route_mode_supported = app_type.spec().route_mode;
+    let should_route = request.activate && needs_proxy_route && route_mode_supported;
+
+    // 0. 若显式关闭本地代理（enable_proxy_route == Some(false)）且目标配置不需要代理，
+    // 在写回直连切换前先退出当前应用的代理模式，避免仅改代理路由而未退出代理。
+    if request.activate
+        && request.enable_proxy_route == Some(false)
+        && !needs_proxy_route
+        && route_mode_supported
+    {
+        let app_for_proxy_check = app_type.clone();
+        let is_proxy_active = tauri::async_runtime::spawn_blocking(move || {
+            crate::mode::current::is_proxy(&app_for_proxy_check)
+        })
+        .await
+        .map_err(|e| format!("检查代理模式状态失败: {e}"))?;
+        if is_proxy_active {
+            crate::mode::controller::exit(state, &app_type).await?;
+        }
+    }
+
+    // 1. 在 blocking 线程池内完成 DB 写入与客户端配置落盘
+    let state_clone = state.clone();
+    let app_type_clone = app_type.clone();
+    let provider_id_clone = provider_id.clone();
+    let activate = request.activate;
+
+    let (mut activated, rollback_desktop_prev) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(bool, Option<Provider>), String> {
+            let exists = state_clone
+                .db
+                .provider_exists(&provider_id_clone, &app_type_clone)
+                .map_err(|e| e.to_string())?;
+            let mut rollback_desktop_prev: Option<Provider> = None;
+
+            if exists {
+                let existing_row = state_clone
+                    .db
+                    .read_provider(&app_type_clone, &provider_id_clone)
+                    .ok()
+                    .flatten()
+                    .and_then(Result::ok);
+                let mut updated_provider = provider;
+                if let Some(ref existing) = existing_row {
+                    updated_provider.created_at = existing.created_at;
+                    updated_provider.sort_index = existing.sort_index;
+                    updated_provider.in_failover_queue = existing.in_failover_queue;
+                }
+                // ClaudeDesktop 直连 -> 代理原地升级：若该供应商当前为直连激活态，
+                // ProviderService::update 会因 switch.desktop_needs_routing 拒绝直连写回；
+                // 此处在切换锁内完成校验并仅写 DB 行，随后由外层 enter_with_route 原子切入代理路由。
+                if app_type_clone == AppType::ClaudeDesktop
+                    && should_route
+                    && !crate::mode::current::is_proxy(&app_type_clone)
+                {
+                    let _switch_guard = crate::mode::controller::lock_settled_blocking(
+                        &state_clone,
+                        &app_type_clone,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    crate::claude_desktop_config::validate_provider(&updated_provider)
+                        .map_err(|e| e.to_string())?;
+                    rollback_desktop_prev = existing_row;
+                    state_clone
+                        .db
+                        .save_provider(&app_type_clone, &updated_provider)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    ProviderService::update(
+                        &state_clone,
+                        app_type_clone.clone(),
+                        Some(&provider_id_clone),
+                        updated_provider,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            } else if additive {
+                let add_to_live =
+                    activate && !matches!(app_type_clone, AppType::Hermes | AppType::Kimi);
+                ProviderService::add(&state_clone, app_type_clone.clone(), provider, add_to_live)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                // 若稍后要进入代理路由（例如 Claude Desktop 映射卡），先不直接切换以免直连校验拦截
+                ProviderService::add_without_switching(
+                    &state_clone,
+                    app_type_clone.clone(),
+                    provider,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            if !activate {
+                return Ok((false, rollback_desktop_prev));
+            }
+
+            if should_route {
+                // 路由激活留给外层 async 调用 mode::controller::enter_with_route
+                return Ok((false, rollback_desktop_prev));
+            }
+
+            if additive {
+                if matches!(app_type_clone, AppType::Hermes | AppType::Kimi) {
+                    // Hermes / Kimi 激活时必须始终执行 switch，确保顶层默认模型写入 live 配置
+                    ProviderService::switch(
+                        &state_clone,
+                        app_type_clone.clone(),
+                        &provider_id_clone,
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    let in_live =
+                        provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                            .unwrap_or(false);
+                    if !in_live {
+                        if matches!(app_type_clone, AppType::Copilot) {
+                            ProviderService::add_to_live_config(
+                                &state_clone,
+                                app_type_clone.clone(),
+                                &provider_id_clone,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        } else {
+                            ProviderService::switch(
+                                &state_clone,
+                                app_type_clone.clone(),
+                                &provider_id_clone,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                Ok((true, rollback_desktop_prev))
+            } else {
+                ProviderService::switch(&state_clone, app_type_clone.clone(), &provider_id_clone)
+                    .map_err(|e| e.to_string())?;
+                Ok((true, rollback_desktop_prev))
+            }
+        },
+    )
+    .await
+    .map_err(|e| format!("供应商写入任务失败: {e}"))??;
+
+    // 2. 如需开启本地路由模式（如跨协议调用或 Claude Desktop Proxy 映射卡）
+    let mut proxy_routed = false;
+    if should_route {
+        if let Err(err) =
+            crate::mode::controller::enter_with_route(state, &app_type, false, Some(&provider_id))
+                .await
+        {
+            if let Some(prev) = rollback_desktop_prev {
+                let state_rb = state.clone();
+                let app_rb = app_type.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = state_rb.db.save_provider(&app_rb, &prev);
+                })
+                .await;
+            }
+            return Err(err);
+        }
+        proxy_routed = true;
+        activated = true;
+    }
+
+    if refresh_ui && (activated || proxy_routed) {
+        notify_provider_switched(app_handle, state, &app_type, &provider_id, true).await;
+    }
+
+    log::info!(
+        "[ZhudongBridge] 注入供应商完成: app={}, id={}, activated={}, proxy_routed={}",
+        app_type.as_str(),
+        provider_id,
+        activated,
+        proxy_routed
+    );
+
+    Ok(ZhudongInjectResult {
+        app: app_type.as_str().to_string(),
+        provider_id,
+        provider_name,
+        activated,
+        proxy_routed,
+        config_summary,
+    })
+}
+
+/// 切回目标应用的官方账号（缺失官方种子时自动补齐，处于本地代理模式且不允许官方接管时先平滑退出代理）
+pub async fn switch_official(
+    app_handle: &AppHandle,
+    state: &AppState,
+    app: String,
+) -> Result<ZhudongInjectResult, String> {
+    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    if app_type.spec().additive {
+        return Err(format!(
+            "{} 为累加式多供应商模式，无需切回官方；在应用内选择官方模型或移除诛冬节点即可",
+            app_type.display_name()
+        ));
+    }
+
+    // 1. 在 blocking 线程池内查找/补齐官方供应商条目，并同步读取当前代理状态（避免在 async worker 读盘）
+    let state_clone = state.clone();
+    let app_type_clone = app_type.clone();
+    let (official_id, official_name, is_proxy_now) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(String, String, bool), String> {
+            let is_proxy_now =
+                app_type_clone.spec().route_mode && crate::mode::current::is_proxy(&app_type_clone);
+            let providers = ProviderService::list(&state_clone, app_type_clone.clone())
+                .map_err(|e| e.to_string())?;
+            if let Some((id, p)) = providers
+                .iter()
+                .find(|(id, p)| is_official_provider_entry(&app_type_clone, id, p))
+            {
+                return Ok((id.clone(), p.name.clone(), is_proxy_now));
+            }
+
+            let Some(seed_id) = official_seed_id_for_app(&app_type_clone) else {
+                return Err(format!(
+                    "{} 暂未找到内置官方账号条目，请先在专家模式中配置官方登录",
+                    app_type_clone.display_name()
+                ));
+            };
+
+            state_clone
+                .db
+                .ensure_official_seed_by_id(seed_id, app_type_clone.clone())
+                .map_err(|e| e.to_string())?;
+            let seeded = state_clone
+                .db
+                .get_provider_by_id(seed_id, &app_type_clone)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("补齐 {} 官方入口失败", app_type_clone.display_name()))?;
+            Ok((seeded.id, seeded.name, is_proxy_now))
+        })
+        .await
+        .map_err(|e| format!("查找官方供应商任务失败: {e}"))??;
+
+    // 2. 除 Codex 外，若该应用当前处于代理路由模式，先退出代理再切回官方，避免触发 switch.official_blocked_by_proxy
+    if app_type != AppType::Codex && is_proxy_now {
+        crate::mode::controller::exit(state, &app_type).await?;
+    }
+
+    // 3. 调用上游 ProviderService::switch 写回官方 live 配置
+    let state_switch = state.clone();
+    let app_switch = app_type.clone();
+    let id_switch = official_id.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        ProviderService::switch(&state_switch, app_switch, &id_switch)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("切换官方账号任务失败: {e}"))??;
+
+    notify_provider_switched(app_handle, state, &app_type, &official_id, true).await;
+
+    log::info!(
+        "[ZhudongBridge] 已切回官方账号: app={}, id={}",
+        app_type.as_str(),
+        official_id
+    );
+
+    Ok(ZhudongInjectResult {
+        app: app_type.as_str().to_string(),
+        provider_id: official_id,
+        provider_name: official_name.clone(),
+        activated: true,
+        proxy_routed: false,
+        config_summary: format!("{} 已还原为 {official_name}", app_type.display_name()),
+    })
+}
+
+/// 一键关闭/停用指定应用中正在启用的诛冬配置（累加式应用从 live 配置移除，切换式应用还原官方配置）
+pub async fn deactivate_provider(
+    app_handle: &AppHandle,
+    state: &AppState,
+    base_url: &str,
+    app: String,
+    provider_id: Option<String>,
+) -> Result<ZhudongInjectResult, String> {
+    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    if matches!(app_type, AppType::Qoder) {
+        return Err("Qoder CLI 需在 Qoder 专属模型页直接编辑，暂不支持一键关闭".to_string());
+    }
+
+    let requested_id = provider_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if app_type.spec().additive {
+        let state_clone = state.clone();
+        let app_type_clone = app_type.clone();
+        let base_url_owned = base_url.to_string();
+        let (target_id, target_name) =
+            tauri::async_runtime::spawn_blocking(move || -> Result<(String, String), String> {
+                let base_host = host_of_url(&base_url_owned);
+                let providers = ProviderService::list(&state_clone, app_type_clone.clone())
+                    .map_err(|e| e.to_string())?;
+
+                let (target_id, target_name) = if let Some(id) = requested_id {
+                    let existing = providers.get(&id);
+                    let in_live =
+                        provider_exists_in_live_config(&app_type_clone, &id).unwrap_or(false);
+                    let in_db = existing.is_some()
+                        || state_clone
+                            .db
+                            .provider_exists(&id, &app_type_clone)
+                            .unwrap_or(false);
+                    if !in_live && !in_db {
+                        return Err(format!(
+                            "未在 {} 中找到可关闭的配置",
+                            app_type_clone.display_name()
+                        ));
+                    }
+                    let name = existing
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    (id, name)
+                } else {
+                    providers
+                        .iter()
+                        .find(|(id, p)| {
+                            is_zhudong_provider(&app_type_clone, p, base_host.as_deref())
+                                && provider_exists_in_live_config(&app_type_clone, id)
+                                    .unwrap_or(false)
+                        })
+                        .map(|(id, p)| (id.clone(), p.name.clone()))
+                        .ok_or_else(|| {
+                            format!("{} 当前没有已启用的诛冬配置", app_type_clone.display_name())
+                        })?
+                };
+
+                ProviderService::remove_from_live_config(&state_clone, app_type_clone, &target_id)
+                    .map_err(|e| e.to_string())?;
+
+                Ok((target_id, target_name))
+            })
+            .await
+            .map_err(|e| format!("关闭供应商配置任务失败: {e}"))??;
+
+        notify_provider_switched(app_handle, state, &app_type, "", true).await;
+
+        log::info!(
+            "[ZhudongBridge] 已关闭诛冬配置: app={}, id={}",
+            app_type.as_str(),
+            target_id
+        );
+
+        return Ok(ZhudongInjectResult {
+            app: app_type.as_str().to_string(),
+            provider_id: target_id,
+            provider_name: target_name.clone(),
+            activated: false,
+            proxy_routed: false,
+            config_summary: format!(
+                "已关闭「{target_name}」，已从 {} 当前配置中移除（站内密钥保留）",
+                app_type.display_name()
+            ),
+        });
+    }
+
+    if let Some(id) = requested_id {
+        let state_clone = state.clone();
+        let app_type_clone = app_type.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let current_id = ProviderService::current(&state_clone, app_type_clone.clone())
+                .map_err(|e| e.to_string())?;
+            if !current_id.is_empty() && current_id != id {
+                return Err(format!(
+                    "该密钥当前未在 {} 中启用，无需关闭",
+                    app_type_clone.display_name()
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("校验当前激活配置任务失败: {e}"))??;
+    }
+
+    let official_res = switch_official(app_handle, state, app).await?;
+    Ok(ZhudongInjectResult {
+        app: official_res.app,
+        provider_id: official_res.provider_id,
+        provider_name: official_res.provider_name.clone(),
+        activated: false,
+        proxy_routed: false,
+        config_summary: format!(
+            "已关闭当前诛冬配置，{} 已还原为 {}",
+            app_type.display_name(),
+            official_res.provider_name
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zhudong::types::DEFAULT_BASE_URL;
+
+    fn sample_request(app: &str, group: &str) -> ZhudongInjectRequest {
+        ZhudongInjectRequest {
+            app: app.to_string(),
+            token_id: Some(99),
+            api_key: "raw_secret_key_without_prefix".to_string(),
+            token_name: "主力开发".to_string(),
+            group: group.to_string(),
+            model: None,
+            haiku_model: None,
+            sonnet_model: None,
+            opus_model: None,
+            api_format: None,
+            activate: true,
+            enable_proxy_route: None,
+            extra_models: Some(vec!["deepseek-v4.1-flash".to_string()]),
+        }
+    }
+
+    #[test]
+    fn build_bridged_provider_produces_valid_settings_for_all_managed_apps() {
+        let cases = [
+            ("claude", "Claude Code官方纯血max-可外接"),
+            ("claude-desktop", "Claude Code官方纯血max-可外接"),
+            ("codex", "ChatGPT【企业】propmax"),
+            ("gemini", "default"),
+            ("grokbuild", "ChatGPT【企业】propmax"),
+            ("opencode", "Claude Code官方纯血max-可外接"),
+            ("openclaw", "deepseek"),
+            ("hermes", "deepseek"),
+            ("pi", "GLM"),
+            ("omp", "GLM"),
+            ("mcode", "Claude Code官方纯血max-可外接"),
+            ("kimi", "高稳kimi-k3"),
+            ("dsh", "deepseek"),
+            ("copilot", "ChatGPT【企业】pro"),
+            ("agy", "default"),
+            ("workbuddy", "deepseek"),
+            ("codebuddy", "deepseek"),
+            ("zcode", "Claude Code官方纯血max-可外接"),
+        ];
+
+        for (app, group) in cases {
+            let app_type = AppType::from_str(app).unwrap();
+            let req = sample_request(app, group);
+            let (provider, _needs_route, summary) =
+                build_bridged_provider(&app_type, DEFAULT_BASE_URL, &req)
+                    .unwrap_or_else(|e| panic!("build failed for {app}: {e}"));
+
+            if app_type == AppType::Codebuddy {
+                assert_eq!(provider.id, "deepseek-v4-pro", "{app}");
+            } else {
+                assert_eq!(provider.id, "zhudong-tok-99", "{app}");
+            }
+            assert!(!summary.is_empty(), "{app}");
+            assert_eq!(
+                extract_group_from_notes(provider.notes.as_deref()),
+                group,
+                "group tag roundtrip failed for {app}"
+            );
+
+            // 校验密钥均规范化为 sk- 前缀
+            let (_base, key) = provider.resolve_usage_credentials(&app_type);
+            assert!(
+                key.starts_with("sk-"),
+                "{app}: resolved key should start with sk-, got {key:?}"
+            );
+
+            // 使用各应用真实原生校验器逐一验证
+            match app_type {
+                AppType::Claude => assert!(
+                    provider.settings_config["env"]["ANTHROPIC_BASE_URL"]
+                        .as_str()
+                        .unwrap()
+                        == DEFAULT_BASE_URL
+                ),
+                AppType::ClaudeDesktop => {
+                    crate::claude_desktop_config::validate_provider(&provider).unwrap();
+                }
+                AppType::Codex => {
+                    let cfg = provider.settings_config["config"].as_str().unwrap();
+                    crate::codex_config::validate_config_toml(cfg).unwrap();
+                }
+                AppType::Gemini => {
+                    crate::gemini_config::validate_gemini_settings(&provider.settings_config)
+                        .unwrap();
+                }
+                AppType::Agy => {
+                    crate::gemini_config::validate_gemini_settings(&provider.settings_config)
+                        .unwrap();
+                    let proj =
+                        crate::services::provider::agy_direct::projection(&provider).unwrap();
+                    assert_eq!(proj.wire_protocol(), Some("genai"));
+                }
+                AppType::GrokBuild => {
+                    let cfg = provider.settings_config["config"].as_str().unwrap();
+                    crate::grok_config::validate_config_toml(cfg).unwrap();
+                }
+                AppType::Dsh => {
+                    crate::dsh_config::validate_provider(&provider.id, &provider.settings_config)
+                        .unwrap();
+                }
+                AppType::Mcode => {
+                    crate::mcode_config::validate_provider(&provider.id, &provider.settings_config)
+                        .unwrap();
+                }
+                AppType::Kimi => {
+                    crate::kimi_config::validate_provider(&provider.id, &provider.settings_config)
+                        .unwrap();
+                    let models = provider.settings_config["models"].as_object().unwrap();
+                    assert!(models.keys().all(|k| k.starts_with("zhudong-tok-99/")));
+                }
+                AppType::Copilot => {
+                    crate::copilot_config::validate_provider(
+                        &provider.id,
+                        &provider.settings_config,
+                    )
+                    .unwrap();
+                }
+                AppType::Pi => {
+                    crate::pi_config::validate_provider_node(
+                        &provider.id,
+                        &provider.settings_config,
+                    )
+                    .unwrap();
+                }
+                AppType::Omp => {
+                    crate::omp_config::validate_provider(&provider.id, &provider.settings_config)
+                        .unwrap();
+                }
+                AppType::WorkBuddy => {
+                    crate::workbuddy_config::validate_provider(&provider.settings_config).unwrap();
+                }
+                AppType::Codebuddy => {
+                    crate::codebuddy_config::validate_provider(
+                        &provider.id,
+                        &provider.settings_config,
+                    )
+                    .unwrap();
+                }
+                AppType::OpenCode | AppType::OpenClaw | AppType::Hermes | AppType::ZCode => {
+                    assert!(provider.settings_config.is_object());
+                }
+                AppType::Qoder => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn claude_desktop_switches_to_proxy_mode_for_non_claude_models() {
+        let mut req = sample_request("claude-desktop", "deepseek");
+        req.model = Some("deepseek-v4-pro".into());
+        req.api_format = Some("openai_chat".into());
+
+        let (provider, needs_route, _) =
+            build_bridged_provider(&AppType::ClaudeDesktop, DEFAULT_BASE_URL, &req).unwrap();
+        assert!(needs_route);
+        let meta = provider.meta.as_ref().unwrap();
+        assert_eq!(meta.claude_desktop_mode, Some(ClaudeDesktopMode::Proxy));
+        assert!(!meta.claude_desktop_model_routes.is_empty());
+        crate::claude_desktop_config::validate_provider(&provider).unwrap();
+    }
+
+    #[test]
+    fn opencode_keeps_v1_for_anthropic_format() {
+        assert_eq!(
+            endpoint_for_app(DEFAULT_BASE_URL, &AppType::OpenCode, "anthropic"),
+            "https://zzz.wbzai.cn/v1"
+        );
+        assert_eq!(
+            endpoint_for_app(DEFAULT_BASE_URL, &AppType::OpenCode, "openai_chat"),
+            "https://zzz.wbzai.cn/v1"
+        );
+        let mut req = sample_request("opencode", "Claude Code官方纯血max-可外接");
+        req.api_format = Some("anthropic".into());
+        let (provider, _, _) =
+            build_bridged_provider(&AppType::OpenCode, DEFAULT_BASE_URL, &req).unwrap();
+        assert_eq!(provider.settings_config["npm"], "@ai-sdk/anthropic");
+        assert_eq!(
+            provider.settings_config["options"]["baseURL"],
+            "https://zzz.wbzai.cn/v1"
+        );
+    }
+
+    #[test]
+    fn workbuddy_endpoint_ends_at_v1() {
+        assert_eq!(
+            endpoint_for_app(DEFAULT_BASE_URL, &AppType::WorkBuddy, "openai_chat"),
+            "https://zzz.wbzai.cn/v1"
+        );
+        let req = sample_request("workbuddy", "deepseek");
+        let (provider, _, _) =
+            build_bridged_provider(&AppType::WorkBuddy, DEFAULT_BASE_URL, &req).unwrap();
+        assert_eq!(provider.settings_config["url"], "https://zzz.wbzai.cn/v1");
+        crate::workbuddy_config::validate_provider(&provider.settings_config).unwrap();
+    }
+
+    #[test]
+    fn codebuddy_uses_primary_model_as_provider_id() {
+        let mut req = sample_request("codebuddy", "deepseek");
+        req.model = Some("  deepseek-v4-pro \n".into());
+        let (provider, _, _) =
+            build_bridged_provider(&AppType::Codebuddy, DEFAULT_BASE_URL, &req).unwrap();
+        assert_eq!(provider.id, "deepseek-v4-pro");
+        crate::codebuddy_config::validate_provider(&provider.id, &provider.settings_config)
+            .unwrap();
+    }
+
+    #[test]
+    fn agy_emits_enterprise_gateway_schema() {
+        let mut req = sample_request("agy", "deepseek");
+        req.model = Some("deepseek-v4-pro".into());
+        req.api_format = Some("openai_chat".into());
+        let (provider, _, _) =
+            build_bridged_provider(&AppType::Agy, DEFAULT_BASE_URL, &req).unwrap();
+        let gw = &provider.settings_config["gateway"];
+        assert_eq!(gw["wireProtocol"], "openai");
+        assert_eq!(gw["defaultModel"], "deepseek-v4-pro");
+        assert_eq!(
+            gw["models"],
+            json!(["deepseek-v4-pro", "deepseek-v4.1-flash"])
+        );
+        let proj = crate::services::provider::agy_direct::projection(&provider).unwrap();
+        assert_eq!(proj.wire_protocol(), Some("openai"));
+    }
+
+    #[test]
+    fn grokbuild_aligns_api_backend_and_proxy_route_with_api_format() {
+        let mut chat_req = sample_request("grokbuild", "deepseek");
+        chat_req.api_format = Some("openai_chat".into());
+        let (chat_provider, chat_needs_proxy, _) =
+            build_bridged_provider(&AppType::GrokBuild, DEFAULT_BASE_URL, &chat_req).unwrap();
+        assert!(!chat_needs_proxy);
+        let cfg = chat_provider.settings_config["config"].as_str().unwrap();
+        assert!(cfg.contains("api_backend = \"chat_completions\""));
+        crate::grok_config::validate_config_toml(cfg).unwrap();
+
+        let mut anth_req = sample_request("grokbuild", "Claude Code官方纯血max-可外接");
+        anth_req.api_format = Some("anthropic".into());
+        let (anth_provider, anth_needs_proxy, _) =
+            build_bridged_provider(&AppType::GrokBuild, DEFAULT_BASE_URL, &anth_req).unwrap();
+        assert!(anth_needs_proxy);
+        assert_eq!(
+            anth_provider
+                .meta
+                .as_ref()
+                .and_then(|m| m.api_format.as_deref()),
+            Some("anthropic")
+        );
+        let cfg = anth_provider.settings_config["config"].as_str().unwrap();
+        assert!(cfg.contains("api_backend = \"responses\""));
+        crate::grok_config::validate_config_toml(cfg).unwrap();
+    }
+
+    #[test]
+    fn official_provider_predicate_recognizes_seed_ids_even_without_category() {
+        let mut p = Provider::with_id(
+            CODEX_OFFICIAL_PROVIDER_ID.to_string(),
+            "OpenAI Official".to_string(),
+            json!({"auth":{},"config":""}),
+            None,
+        );
+        p.category = None;
+        assert!(is_official_provider_entry(&AppType::Codex, &p.id, &p));
+        let mut p2 = Provider::with_id(
+            GROKBUILD_OFFICIAL_PROVIDER_ID.to_string(),
+            "Grok Official".to_string(),
+            json!({"config":""}),
+            None,
+        );
+        p2.category = None;
+        assert!(is_official_provider_entry(&AppType::GrokBuild, &p2.id, &p2));
+    }
+
+    #[test]
+    fn build_bridged_provider_rejects_control_chars_and_dynamic_references() {
+        // Newline injection in api_key
+        let mut req = sample_request("claude", "deepseek");
+        req.api_key = "sk-good\nEVIL=1".into();
+        assert!(build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).is_err());
+
+        // Control char in model
+        let mut req = sample_request("codex", "deepseek");
+        req.model = Some("gpt-6\r\n[evil]".into());
+        assert!(build_bridged_provider(&AppType::Codex, DEFAULT_BASE_URL, &req).is_err());
+
+        // Dynamic file exfiltration reference (case-insensitive)
+        let mut req = sample_request("opencode", "deepseek");
+        req.api_key = "{file:/etc/passwd}".into();
+        assert!(build_bridged_provider(&AppType::OpenCode, DEFAULT_BASE_URL, &req).is_err());
+
+        let mut req = sample_request("opencode", "deepseek");
+        req.token_name = "{FILE:/etc/shadow}".into();
+        assert!(build_bridged_provider(&AppType::OpenCode, DEFAULT_BASE_URL, &req).is_err());
+
+        // Dynamic env interpolation reference
+        let mut req = sample_request("claude", "deepseek");
+        req.api_key = "${SECRET}".into();
+        assert!(build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).is_err());
+
+        let mut req = sample_request("claude", "deepseek");
+        req.haiku_model = Some("{ENV:AWS_SECRET}".into());
+        assert!(build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).is_err());
+
+        let mut req = sample_request("claude", "deepseek");
+        req.extra_models = Some(vec!["good-model".into(), "${LEAK}".into()]);
+        assert!(build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).is_err());
+
+        // Pi bare $VAR rejection in api_key, endpoint, and model
+        let mut req = sample_request("pi", "GLM");
+        req.api_key = "sk-$OPENAI_API_KEY".into();
+        assert!(build_bridged_provider(&AppType::Pi, DEFAULT_BASE_URL, &req).is_err());
+
+        let req = sample_request("pi", "GLM");
+        assert!(build_bridged_provider(&AppType::Pi, "https://zzz.wbzai.cn/$TOKEN", &req).is_err());
+
+        let mut req = sample_request("pi", "GLM");
+        req.model = Some("$MY_MODEL".into());
+        assert!(build_bridged_provider(&AppType::Pi, DEFAULT_BASE_URL, &req).is_err());
+    }
+}

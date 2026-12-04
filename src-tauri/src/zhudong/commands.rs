@@ -1,0 +1,394 @@
+//! 诛冬AI管家 19 个 Tauri IPC 命令入口。
+
+use tauri::{AppHandle, State};
+
+use crate::store::AppState;
+
+use super::auth::{
+    login_with_access_token, login_with_api_key, logout, open_login_window,
+    persist_refreshed_cookie, refresh_profile, resolve_account_auth, resolve_account_auth_blocking,
+};
+use super::bridge::{deactivate_provider, get_apps_sync_status, inject_provider, switch_official};
+use super::client::{normalize_page_number, ZhudongClient};
+use super::types::{
+    mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput, ApiKeyLoginInput,
+    ZhudongAppSyncStatus, ZhudongCreateTokenInput, ZhudongInjectRequest, ZhudongInjectResult,
+    ZhudongKeyBilling, ZhudongLoginWindowResult, ZhudongLogsPage, ZhudongLogsQuery,
+    ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken,
+    ZhudongTokenListResponse, ZhudongTopupResult, AUTH_MODE_API_KEY,
+};
+use super::ZhudongState;
+
+/// 1. 获取当前本地会话快照（脱敏）
+#[tauri::command]
+pub async fn zhudong_get_session(
+    zhudong: State<'_, ZhudongState>,
+) -> Result<ZhudongSessionSnapshot, String> {
+    let store = zhudong.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.snapshot())
+        .await
+        .map_err(|e| format!("读取本地会话失败: {e}"))
+}
+
+/// 2. 获取站点状态（`/api/status`）
+#[tauri::command]
+pub async fn zhudong_get_site_status(
+    zhudong: State<'_, ZhudongState>,
+    base_url: Option<String>,
+) -> Result<ZhudongSiteStatus, String> {
+    let store_read = zhudong.store.clone();
+    let (current_base, _) =
+        tauri::async_runtime::spawn_blocking(move || store_read.base_url_and_unit())
+            .await
+            .map_err(|e| format!("读取站点配置失败: {e}"))?;
+    let target = normalize_base_url(base_url.as_deref().or(Some(&current_base)))?;
+    let status = ZhudongClient::get_site_status(&target).await?;
+    let current_normalized = normalize_base_url(Some(&current_base)).unwrap_or(current_base);
+    if target == current_normalized {
+        let store_write = zhudong.store.clone();
+        let unit = status.quota_per_unit.clamp(1, 1_000_000_000);
+        let _ =
+            tauri::async_runtime::spawn_blocking(move || store_write.update_site_meta(None, unit))
+                .await;
+    }
+    Ok(status)
+}
+
+/// 3. 打开或聚焦安全网页登录弹窗并启动会话接力监听
+#[tauri::command]
+pub async fn zhudong_open_login_window(
+    app: AppHandle,
+    zhudong: State<'_, ZhudongState>,
+    path: Option<String>,
+) -> Result<ZhudongLoginWindowResult, String> {
+    open_login_window(app, zhudong.inner(), path).await
+}
+
+/// 4. 使用 Access Token 登录
+#[tauri::command]
+pub async fn zhudong_login_with_access_token(
+    app: AppHandle,
+    zhudong: State<'_, ZhudongState>,
+    input: AccessTokenLoginInput,
+) -> Result<ZhudongSessionSnapshot, String> {
+    login_with_access_token(&app, zhudong.inner(), input).await
+}
+
+/// 5. 使用已有 `sk-` API Key 免登极速接入
+#[tauri::command]
+pub async fn zhudong_login_with_api_key(
+    app: AppHandle,
+    zhudong: State<'_, ZhudongState>,
+    input: ApiKeyLoginInput,
+) -> Result<ZhudongSessionSnapshot, String> {
+    login_with_api_key(&app, zhudong.inner(), input).await
+}
+
+/// 6. 刷新当前用户画像与余额
+#[tauri::command]
+pub async fn zhudong_refresh_profile(
+    app: AppHandle,
+    zhudong: State<'_, ZhudongState>,
+) -> Result<ZhudongSessionSnapshot, String> {
+    refresh_profile(&app, zhudong.inner()).await
+}
+
+/// 7. 登出并清空 OS 凭据管理器与本地会话文件
+#[tauri::command]
+pub async fn zhudong_logout(
+    app: AppHandle,
+    zhudong: State<'_, ZhudongState>,
+) -> Result<ZhudongSessionSnapshot, String> {
+    logout(&app, zhudong.inner()).await
+}
+
+/// 8. 获取令牌列表（自动补齐 `sk-` 前缀；免登 API Key 模式返回单条合成条目并附带实时额度）
+#[tauri::command]
+pub async fn zhudong_list_tokens(
+    zhudong: State<'_, ZhudongState>,
+    page: Option<u32>,
+    size: Option<u32>,
+) -> Result<ZhudongTokenListResponse, String> {
+    let store_snap = zhudong.store.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(move || store_snap.snapshot())
+        .await
+        .map_err(|e| format!("读取本地会话失败: {e}"))?;
+    let req_page = normalize_page_number(page);
+    let req_size = size.unwrap_or(100);
+
+    if snapshot.auth_mode.as_deref() == Some(AUTH_MODE_API_KEY) {
+        let store_sec = zhudong.store.clone();
+        let secrets = tauri::async_runtime::spawn_blocking(move || store_sec.load_secrets())
+            .await
+            .map_err(|e| format!("读取本地安全凭据任务失败: {e}"))?
+            .map_err(|e| format!("读取本地安全凭据失败: {e}"))?;
+        let raw_key = secrets
+            .quick_api_key
+            .ok_or_else(|| "免登 API Key 不存在，请重新接入".to_string())?;
+        let key = normalize_api_key(&raw_key);
+        let billing = ZhudongClient::probe_api_key(&snapshot.base_url, &key)
+            .await
+            .ok();
+        let (remain_cny, used_cny, unlimited_quota) = match billing {
+            Some(ref b) if b.valid => {
+                // new-api 无限额度常以超大上限（如 100,000,000）或 0 表示
+                let unlimited = b.hard_limit_usd >= 100_000_000.0 || b.hard_limit_usd == 0.0;
+                (b.remaining_usd, b.used_usd, unlimited)
+            }
+            _ => (0.0, 0.0, false),
+        };
+        let status = match billing {
+            Some(ref b) if !b.valid => 0,
+            _ => 1,
+        };
+        let unit = snapshot.quota_per_unit.max(1) as f64;
+        let synthetic = ZhudongToken {
+            id: 0,
+            name: snapshot
+                .quick_key_label
+                .unwrap_or_else(|| "极速接入密钥".to_string()),
+            masked_key: mask_secret(&key),
+            key,
+            status,
+            remain_quota: (remain_cny * unit).round() as i64,
+            used_quota: (used_cny * unit).round() as i64,
+            remain_cny,
+            used_cny,
+            unlimited_quota,
+            group: snapshot
+                .quick_key_group
+                .unwrap_or_else(|| "default".to_string()),
+            expired_time: -1,
+            created_time: snapshot.last_synced_at.unwrap_or(0),
+            accessed_time: snapshot.last_synced_at.unwrap_or(0),
+            model_limits_enabled: false,
+            model_limits: String::new(),
+        };
+        return Ok(ZhudongTokenListResponse {
+            items: vec![synthetic],
+            total: 1,
+            page: req_page,
+            size: req_size,
+        });
+    }
+
+    let (base_url, quota_per_unit, auth, session_gen) =
+        resolve_account_auth(zhudong.inner()).await?;
+    let (resp, refreshed) =
+        ZhudongClient::list_tokens(&base_url, &auth, req_page, req_size, quota_per_unit).await?;
+    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
+    Ok(resp)
+}
+
+/// 9. 创建新的站内令牌
+#[tauri::command]
+pub async fn zhudong_create_token(
+    zhudong: State<'_, ZhudongState>,
+    input: ZhudongCreateTokenInput,
+) -> Result<ZhudongToken, String> {
+    let (base_url, quota_per_unit, auth, session_gen) =
+        resolve_account_auth(zhudong.inner()).await?;
+    let (token, refreshed) =
+        ZhudongClient::create_token(&base_url, &auth, &input, quota_per_unit).await?;
+    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
+    Ok(token)
+}
+
+/// 10. 删除站内令牌
+#[tauri::command]
+pub async fn zhudong_delete_token(
+    zhudong: State<'_, ZhudongState>,
+    id: i64,
+) -> Result<bool, String> {
+    let (base_url, _, auth, session_gen) = resolve_account_auth(zhudong.inner()).await?;
+    let (deleted, refreshed) = ZhudongClient::delete_token(&base_url, &auth, id).await?;
+    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
+    Ok(deleted)
+}
+
+/// 11. 拉取站内账单日志（`/api/log/self`）
+#[tauri::command]
+pub async fn zhudong_fetch_logs(
+    zhudong: State<'_, ZhudongState>,
+    input: Option<ZhudongLogsQuery>,
+) -> Result<ZhudongLogsPage, String> {
+    let (base_url, quota_per_unit, auth, session_gen) =
+        resolve_account_auth(zhudong.inner()).await?;
+    let query = input.unwrap_or_default();
+    let (page, refreshed) =
+        ZhudongClient::fetch_logs(&base_url, &auth, &query, quota_per_unit).await?;
+    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
+    Ok(page)
+}
+
+/// 12. 获取在线定价与分组目录（自动与 13 商业分组 / 35 模型兜底合并，永不因 401 报错）
+#[tauri::command]
+pub async fn zhudong_fetch_pricing(
+    zhudong: State<'_, ZhudongState>,
+) -> Result<ZhudongPricingSnapshot, String> {
+    let store = zhudong.store.clone();
+    let (base_url, auth) = tauri::async_runtime::spawn_blocking(move || {
+        let (base_url, _) = store.base_url_and_unit();
+        let auth = resolve_account_auth_blocking(&store)
+            .ok()
+            .map(|(_, _, auth)| auth);
+        (base_url, auth)
+    })
+    .await
+    .map_err(|e| format!("读取本地站点与认证信息失败: {e}"))?;
+    Ok(ZhudongClient::fetch_pricing(&base_url, auth.as_ref()).await)
+}
+
+/// 13. 核销充值兑换码（成功后自动刷新账户余额；`refresh_profile` 内部已广播事件）
+#[tauri::command]
+pub async fn zhudong_redeem_code(
+    app: AppHandle,
+    zhudong: State<'_, ZhudongState>,
+    key: String,
+) -> Result<ZhudongTopupResult, String> {
+    let (base_url, quota_per_unit, auth, session_gen) =
+        resolve_account_auth(zhudong.inner()).await?;
+    let (result, refreshed) =
+        ZhudongClient::redeem_code(&base_url, &auth, &key, quota_per_unit).await?;
+    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
+    if result.success {
+        let _ = refresh_profile(&app, zhudong.inner()).await;
+    }
+    Ok(result)
+}
+
+/// 14. 探测指定 API Key（或当前保存的快速 Key）的连通性、可用模型与剩余额度
+#[tauri::command]
+pub async fn zhudong_probe_api_key(
+    zhudong: State<'_, ZhudongState>,
+    api_key: Option<String>,
+) -> Result<ZhudongKeyBilling, String> {
+    let store = zhudong.store.clone();
+    let (base_url, effective_key) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(String, String), String> {
+            let (base_url, _) = store.base_url_and_unit();
+            let effective_key = match api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(k) => k.to_string(),
+                None => store
+                    .load_secrets()
+                    .map_err(|e| format!("读取本地安全凭据失败: {e}"))?
+                    .quick_api_key
+                    .ok_or_else(|| "请提供要探测的 API Key".to_string())?,
+            };
+            Ok((base_url, effective_key))
+        })
+        .await
+        .map_err(|e| format!("读取本地安全凭据任务失败: {e}"))??;
+    ZhudongClient::probe_api_key(&base_url, &effective_key).await
+}
+
+/// 15. 批量巡检各 AI 应用的诛冬同步状态与激活状态
+#[tauri::command]
+pub async fn zhudong_get_apps_sync_status(
+    state: State<'_, AppState>,
+    zhudong: State<'_, ZhudongState>,
+    apps: Option<Vec<String>>,
+) -> Result<Vec<ZhudongAppSyncStatus>, String> {
+    let store = zhudong.store.clone();
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (base_url, _) = store.base_url_and_unit();
+        get_apps_sync_status(&app_state, &base_url, apps)
+    })
+    .await
+    .map_err(|e| format!("读取应用同步状态失败: {e}"))?
+}
+
+/// 16. 向单个 AI 应用一键注入/原地更新诛冬供应商
+#[tauri::command]
+pub async fn zhudong_inject_provider(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    zhudong: State<'_, ZhudongState>,
+    request: ZhudongInjectRequest,
+) -> Result<ZhudongInjectResult, String> {
+    let store = zhudong.store.clone();
+    let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
+        .await
+        .map_err(|e| format!("读取站点配置失败: {e}"))?;
+    inject_provider(&app, state.inner(), &base_url, request, true).await
+}
+
+/// 17. 批量向多个 AI 应用一键注入/更新诛冬供应商（即使后续某项失败，已成功激活项仍刷新托盘）
+#[tauri::command]
+pub async fn zhudong_batch_inject_providers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    zhudong: State<'_, ZhudongState>,
+    requests: Vec<ZhudongInjectRequest>,
+) -> Result<Vec<ZhudongInjectResult>, String> {
+    if requests.len() > 64 {
+        return Err("单次批量注入最多支持 64 个应用".to_string());
+    }
+    let store = zhudong.store.clone();
+    let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
+        .await
+        .map_err(|e| format!("读取站点配置失败: {e}"))?;
+    let mut results = Vec::with_capacity(requests.len());
+    let mut any_activated = false;
+    let mut batch_err: Option<String> = None;
+
+    for req in requests {
+        match inject_provider(&app, state.inner(), &base_url, req, false).await {
+            Ok(res) => {
+                if res.activated || res.proxy_routed {
+                    any_activated = true;
+                    if let Ok(app_type) = res.app.parse::<crate::app_config::AppType>() {
+                        super::bridge::notify_provider_switched(
+                            &app,
+                            state.inner(),
+                            &app_type,
+                            &res.provider_id,
+                            false,
+                        )
+                        .await;
+                    }
+                }
+                results.push(res);
+            }
+            Err(err) => {
+                batch_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    if any_activated {
+        crate::tray::refresh_tray_menu(&app);
+    }
+    if let Some(err) = batch_err {
+        return Err(err);
+    }
+    Ok(results)
+}
+
+/// 18. 一键切回指定应用的官方账号
+#[tauri::command]
+pub async fn zhudong_switch_official(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    app: String,
+) -> Result<ZhudongInjectResult, String> {
+    switch_official(&app_handle, state.inner(), app).await
+}
+
+/// 19. 一键关闭/停用指定应用中正在启用的诛冬配置（累加式应用从 live 配置移除，切换式应用还原官方配置）
+#[tauri::command]
+pub async fn zhudong_deactivate_provider(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    zhudong: State<'_, ZhudongState>,
+    app: String,
+    provider_id: Option<String>,
+) -> Result<ZhudongInjectResult, String> {
+    let store = zhudong.store.clone();
+    let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
+        .await
+        .map_err(|e| format!("读取站点配置失败: {e}"))?;
+    deactivate_provider(&app_handle, state.inner(), &base_url, app, provider_id).await
+}

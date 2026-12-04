@@ -1,0 +1,1887 @@
+//! 诛冬API（new-api 后端）HTTP 客户端。
+//!
+//! - 复用上游 `crate::proxy::http_client::no_redirect_for_url`（禁止跨主机重定向泄密与协议降级，同时遵守全局代理规则）
+//! - 通过 `reqwest::header::{COOKIE, SET_COOKIE}` 手动维护会话 Cookie，零新增 Crate 依赖
+//! - 严禁在日志中输出明文 `apiKey`、`accessToken` 或 `Cookie`
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
+    COOKIE, SET_COOKIE,
+};
+use serde_json::{json, Value};
+
+use super::types::{
+    fallback_groups, fallback_models, fallback_pricing_snapshot, infer_vendor, mask_secret,
+    normalize_api_key, quota_to_cny, ZhudongCreateTokenInput, ZhudongGroupInfo, ZhudongKeyBilling,
+    ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary, ZhudongModelInfo,
+    ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse,
+    ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QUOTA_PER_UNIT,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const NEW_API_USER_HEADER: &str = "New-Api-User";
+/// 单次 HTTP 响应体最大原始字节数（16 MiB）
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// 单次 HTTP 响应解压后的最大字节数（32 MiB，防压缩炸弹 OOM）
+const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+/// 保存在 OS 凭据管理器中的会话 Cookie 上限（避开 Windows Credential Manager 2560B 限制）
+pub const MAX_STORED_COOKIE_BYTES: usize = 2400;
+
+/// 站内控制面鉴权上下文（仅内存短生命周期使用）
+#[derive(Debug, Clone)]
+pub enum ZhudongAuth {
+    WebSession {
+        cookie: String,
+        user_id: Option<i64>,
+    },
+    AccessToken {
+        token: String,
+        user_id: Option<i64>,
+    },
+}
+
+impl ZhudongAuth {
+    fn apply_headers(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let mut req = builder
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity");
+        match self {
+            ZhudongAuth::WebSession { cookie, user_id } => {
+                let val = HeaderValue::from_str(cookie.trim())
+                    .map_err(|_| "会话 Cookie 包含非法请求头字符".to_string())?;
+                req = req.header(COOKIE, val);
+                if let Some(uid) = user_id.filter(|&id| id > 0) {
+                    req = req.header(NEW_API_USER_HEADER, uid.to_string());
+                }
+            }
+            ZhudongAuth::AccessToken { token, user_id } => {
+                let bearer = format!("Bearer {}", token.trim());
+                let val = HeaderValue::from_str(&bearer)
+                    .map_err(|_| "Access Token 包含非法请求头字符".to_string())?;
+                req = req.header(AUTHORIZATION, val);
+                if let Some(uid) = user_id.filter(|&id| id > 0) {
+                    req = req.header(NEW_API_USER_HEADER, uid.to_string());
+                }
+            }
+        }
+        Ok(req)
+    }
+
+    fn current_cookie(&self) -> Option<&str> {
+        match self {
+            ZhudongAuth::WebSession { cookie, .. } => Some(cookie.as_str()),
+            ZhudongAuth::AccessToken { .. } => None,
+        }
+    }
+}
+
+fn is_valid_cookie_pair(key: &str, val: &str) -> bool {
+    if key.is_empty()
+        || val.is_empty()
+        || !key.is_ascii()
+        || !val.is_ascii()
+        || key
+            .bytes()
+            .any(|b| !(0x21..0x7f).contains(&b) || b == b';' || b == b'=')
+        || val.bytes().any(|b| !(0x20..0x7f).contains(&b) || b == b';')
+    {
+        return false;
+    }
+    HeaderValue::from_str(&format!("{key}={val}")).is_ok()
+}
+
+/// 将 `name=val; name2=val2` 解析为有序映射（自动过滤含非法请求头字符的非 ASCII 条目）
+pub fn parse_cookie_header(header: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if is_valid_cookie_pair(key, val) {
+                map.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// 将有序 Cookie 映射序列化为 `Cookie` 请求头值
+pub fn serialize_cookie_map(map: &BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// 合并响应头中的所有 `Set-Cookie` 到已有 Cookie 字符串；若发生变更则返回经 2400B 裁剪后的 `Some(new_cookie)`
+pub fn merge_set_cookies(existing: &str, headers: &HeaderMap) -> Option<String> {
+    let mut map = parse_cookie_header(existing);
+    let mut changed = false;
+    for raw in headers.get_all(SET_COOKIE) {
+        let Ok(text) = raw.to_str() else { continue };
+        let Some(first_pair) = text.split(';').next() else {
+            continue;
+        };
+        let Some((k, v)) = first_pair.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if val.is_empty() || val.eq_ignore_ascii_case("deleted") {
+            if map.remove(key).is_some() {
+                changed = true;
+            }
+        } else if is_valid_cookie_pair(key, val) && map.get(key).map(String::as_str) != Some(val) {
+            map.insert(key.to_string(), val.to_string());
+            changed = true;
+        }
+    }
+    if changed && !map.is_empty() {
+        let pairs: Vec<(String, String)> = map.into_iter().collect();
+        let compacted = compact_cookie_header(&pairs, MAX_STORED_COOKIE_BYTES);
+        if compacted.is_empty() {
+            None
+        } else {
+            Some(compacted)
+        }
+    } else {
+        None
+    }
+}
+
+/// 裁剪过长的浏览器 Cookie 串（防止 Windows 凭据管理器超 2560 字节），优先保留会话相关键，
+/// 同时过滤任何无法通过 `HeaderValue::from_str` 的非 ASCII / 控制字符条目。
+pub fn compact_cookie_header(cookies: &[(String, String)], max_bytes: usize) -> String {
+    let mut map = BTreeMap::new();
+    for (k, v) in cookies {
+        let key = k.trim();
+        let val = v.trim();
+        if is_valid_cookie_pair(key, val) {
+            map.insert(key.to_string(), val.to_string());
+        }
+    }
+    let full = serialize_cookie_map(&map);
+    if full.len() <= max_bytes {
+        return full;
+    }
+
+    // 优先保留认证/会话/安全校验相关 Cookie
+    let mut prioritized = BTreeMap::new();
+    for (k, v) in &map {
+        let lower = k.to_ascii_lowercase();
+        if lower.contains("session")
+            || lower.contains("token")
+            || lower.contains("auth")
+            || lower.contains("user")
+            || lower.contains("cf_")
+            || lower.contains("new_api")
+            || lower.contains("zhudong")
+        {
+            prioritized.insert(k.clone(), v.clone());
+        }
+    }
+    let compact = serialize_cookie_map(&prioritized);
+    if !compact.is_empty() && compact.len() <= max_bytes {
+        return compact;
+    }
+
+    // 进一步按长度贪心填充
+    let mut result = BTreeMap::new();
+    let mut current_len = 0usize;
+    let source = if prioritized.is_empty() {
+        &map
+    } else {
+        &prioritized
+    };
+    for (k, v) in source {
+        let piece_len = k.len() + 1 + v.len() + if current_len == 0 { 0 } else { 2 };
+        if current_len + piece_len <= max_bytes {
+            result.insert(k.clone(), v.clone());
+            current_len += piece_len;
+        }
+    }
+    serialize_cookie_map(&result)
+}
+
+/// 将 Cookie 请求头字符串过滤非法字符并裁剪至 `max_bytes` 以内
+pub fn compact_cookie_str(header: &str, max_bytes: usize) -> String {
+    let pairs: Vec<(String, String)> = parse_cookie_header(header).into_iter().collect();
+    compact_cookie_header(&pairs, max_bytes)
+}
+
+fn read_bounded<R: Read>(reader: R) -> std::io::Result<Result<Vec<u8>, String>> {
+    let mut out = Vec::new();
+    reader
+        .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+        .read_to_end(&mut out)?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Ok(Err("响应解压后超过安全体积上限".to_string()));
+    }
+    Ok(Ok(out))
+}
+
+/// 解压响应字节并转为 UTF-8 文本（支持空体短路与 gzip / deflate(zlib+raw) / br / zstd，严格限制解压体积）
+pub(crate) fn decode_response_bytes(raw: &[u8], content_encoding: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let encoding = content_encoding.to_ascii_lowercase();
+    let decoded = if encoding.contains("gzip") {
+        read_bounded(flate2::read::GzDecoder::new(raw))
+            .map_err(|e| format!("解压 gzip 响应失败: {e}"))??
+    } else if encoding.contains("deflate") {
+        match read_bounded(flate2::read::ZlibDecoder::new(raw)) {
+            Ok(res) => res?,
+            Err(zlib_err) => {
+                read_bounded(flate2::read::DeflateDecoder::new(raw)).map_err(|raw_err| {
+                    format!("解压 deflate 响应失败 (zlib: {zlib_err}; raw: {raw_err})")
+                })??
+            }
+        }
+    } else if encoding.contains("br") {
+        read_bounded(brotli::Decompressor::new(raw, 4096))
+            .map_err(|e| format!("解压 brotli 响应失败: {e}"))??
+    } else if encoding.contains("zstd") {
+        let decoder = zstd::stream::read::Decoder::new(raw)
+            .map_err(|e| format!("初始化 zstd 解压失败: {e}"))?;
+        read_bounded(decoder).map_err(|e| format!("解压 zstd 响应失败: {e}"))??
+    } else {
+        if raw.len() > MAX_DECOMPRESSED_BYTES {
+            return Err("响应解压后超过安全体积上限".to_string());
+        }
+        raw.to_vec()
+    };
+
+    Ok(String::from_utf8_lossy(&decoded).to_string())
+}
+
+/// 读取响应体并兼容上游可能强制返回的 gzip / deflate / br / zstd 压缩（严格限制原始体与解压体积）
+async fn read_response_text(resp: reqwest::Response) -> Result<(u16, HeaderMap, String), String> {
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err("响应体超过安全体积上限".to_string());
+    }
+
+    let mut raw = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读取响应体失败: {e}"))?;
+        if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err("响应体超过安全体积上限".to_string());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+
+    let encoding = headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let text = decode_response_bytes(&raw, encoding)?;
+    Ok((status, headers, text))
+}
+
+fn parse_json_body(status: u16, body: &str, endpoint: &str) -> Result<Value, String> {
+    serde_json::from_str::<Value>(body).map_err(|e| {
+        let snippet: String = body.chars().take(160).collect();
+        format!(
+            "接口 {endpoint} 返回非 JSON 响应 (HTTP {status}): {e}{}",
+            if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(" — {snippet}")
+            }
+        )
+    })
+}
+
+fn check_new_api_envelope(status: u16, json: &Value, endpoint: &str) -> Result<(), String> {
+    if let Some(false) = json.get("success").and_then(Value::as_bool) {
+        let msg = json
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("服务端拒绝请求");
+        return Err(format!("{msg} (HTTP {status})"));
+    }
+    if !(200..300).contains(&status) {
+        let msg = json
+            .get("message")
+            .or_else(|| json.pointer("/error/message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("请求失败");
+        return Err(format!("{endpoint} 请求失败 (HTTP {status}): {msg}"));
+    }
+    Ok(())
+}
+
+fn str_field(obj: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn coerce_i64(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(n) = v.as_u64() {
+        return i64::try_from(n).ok();
+    }
+    if let Some(n) = v.as_f64() {
+        if n.is_finite() {
+            return Some(n.round() as i64);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Some(n);
+        }
+        if let Ok(n) = trimmed.parse::<f64>() {
+            if n.is_finite() {
+                return Some(n.round() as i64);
+            }
+        }
+    }
+    None
+}
+
+/// 统一规范化 1-based 分页页码（与 QuantumNous/new-api 与前端 UsageCenterView 对齐）
+pub(crate) fn normalize_page_number(page: Option<u32>) -> u32 {
+    page.unwrap_or(1).max(1)
+}
+
+/// 从接口 `data` 字段提取配额数值（兼容 i64 / f64 / 数字字符串与嵌套字段）
+pub(crate) fn extract_quota_value(data: Option<&Value>, keys: &[&str]) -> i64 {
+    let Some(d) = data else {
+        return 0;
+    };
+    if let Some(n) = coerce_i64(d) {
+        return n;
+    }
+    for key in keys {
+        if let Some(n) = d.get(key).and_then(coerce_i64) {
+            return n;
+        }
+    }
+    0
+}
+
+fn i64_field(obj: &Value, keys: &[&str]) -> i64 {
+    for key in keys {
+        if let Some(n) = obj.get(key).and_then(coerce_i64) {
+            return n;
+        }
+    }
+    0
+}
+
+fn f64_field(obj: &Value, keys: &[&str]) -> f64 {
+    for key in keys {
+        if let Some(v) = obj.get(key) {
+            if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+                return n;
+            }
+            if let Some(n) = v.as_i64() {
+                return n as f64;
+            }
+            if let Some(s) = v
+                .as_str()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+            {
+                return s;
+            }
+        }
+    }
+    0.0
+}
+
+fn bool_field(obj: &Value, keys: &[&str]) -> bool {
+    for key in keys {
+        if let Some(v) = obj.get(key) {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+            if let Some(n) = v.as_i64() {
+                return n != 0;
+            }
+        }
+    }
+    false
+}
+
+fn parse_user_profile(data: &Value, quota_per_unit: i64) -> Result<ZhudongUserProfile, String> {
+    if !data.is_object() {
+        return Err("用户信息格式异常（缺少 data 对象）".to_string());
+    }
+    let id = i64_field(data, &["id"]);
+    let username = str_field(data, &["username"]);
+    if id <= 0 && username.is_empty() {
+        return Err("未能识别有效的登录用户信息".to_string());
+    }
+    let display_name = {
+        let raw = str_field(data, &["display_name", "displayName"]);
+        if raw.trim().is_empty() {
+            username.clone()
+        } else {
+            raw
+        }
+    };
+    let quota = i64_field(data, &["quota"]);
+    let used_quota = i64_field(data, &["used_quota", "usedQuota"]);
+    Ok(ZhudongUserProfile {
+        id,
+        username,
+        display_name,
+        email: str_field(data, &["email"]),
+        group: {
+            let g = str_field(data, &["group"]);
+            if g.is_empty() {
+                "default".to_string()
+            } else {
+                g
+            }
+        },
+        quota,
+        used_quota,
+        quota_cny: quota_to_cny(quota, quota_per_unit),
+        used_quota_cny: quota_to_cny(used_quota, quota_per_unit),
+        request_count: i64_field(data, &["request_count", "requestCount"]),
+        aff_code: str_field(data, &["aff_code", "affCode"]),
+        status: i32::try_from(i64_field(data, &["status"])).unwrap_or(0),
+    })
+}
+
+fn parse_token_item(item: &Value, quota_per_unit: i64) -> ZhudongToken {
+    let raw_key = str_field(item, &["key"]);
+    let key = normalize_api_key(&raw_key);
+    let remain_quota = i64_field(item, &["remain_quota", "remainQuota"]);
+    let used_quota = i64_field(item, &["used_quota", "usedQuota"]);
+    let group = {
+        let g = str_field(item, &["group"]);
+        if g.is_empty() {
+            "default".to_string()
+        } else {
+            g
+        }
+    };
+    ZhudongToken {
+        id: i64_field(item, &["id"]),
+        name: str_field(item, &["name"]),
+        masked_key: mask_secret(&key),
+        key,
+        status: i32::try_from(i64_field(item, &["status"])).unwrap_or(0),
+        remain_quota,
+        used_quota,
+        remain_cny: quota_to_cny(remain_quota, quota_per_unit),
+        used_cny: quota_to_cny(used_quota, quota_per_unit),
+        unlimited_quota: bool_field(item, &["unlimited_quota", "unlimitedQuota"]),
+        group,
+        expired_time: i64_field(item, &["expired_time", "expiredTime"]),
+        created_time: i64_field(item, &["created_time", "createdTime"]),
+        accessed_time: i64_field(item, &["accessed_time", "accessedTime"]),
+        model_limits_enabled: bool_field(item, &["model_limits_enabled", "modelLimitsEnabled"]),
+        model_limits: str_field(item, &["model_limits", "modelLimits"]),
+    }
+}
+
+fn parse_log_item(item: &Value, quota_per_unit: i64) -> ZhudongLogItem {
+    let quota = i64_field(item, &["quota"]);
+    ZhudongLogItem {
+        id: i64_field(item, &["id"]),
+        created_at: i64_field(item, &["created_at", "createdAt"]),
+        log_type: i32::try_from(i64_field(item, &["type", "log_type", "logType"])).unwrap_or(0),
+        model_name: str_field(item, &["model_name", "modelName"]),
+        token_name: str_field(item, &["token_name", "tokenName"]),
+        group: str_field(item, &["group"]),
+        prompt_tokens: i64_field(item, &["prompt_tokens", "promptTokens"]),
+        completion_tokens: i64_field(item, &["completion_tokens", "completionTokens"]),
+        quota,
+        cost_cny: quota_to_cny(quota, quota_per_unit),
+        use_time: i64_field(item, &["use_time", "useTime"]),
+        is_stream: bool_field(item, &["is_stream", "isStream"]),
+        content: str_field(item, &["content"]),
+    }
+}
+
+/// 校验站点返回的外链字段（`top_up_link` / `server_address`）：仅保留空字符串或与 `base_url` 同主机的合法 `https://` 地址。
+pub(crate) fn sanitize_site_url(raw: &str, base_url: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(base) = url::Url::parse(base_url.trim()) else {
+        return String::new();
+    };
+    let Some(base_host) = base.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return String::new();
+    };
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return String::new();
+    };
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref() != Some(base_host.as_str())
+    {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+/// 诛冬API 异步客户端入口
+pub struct ZhudongClient;
+
+impl ZhudongClient {
+    /// 获取站点状态（公开接口 `GET /api/status`）
+    pub async fn get_site_status(base_url: &str) -> Result<ZhudongSiteStatus, String> {
+        let url = format!("{}/api/status", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let resp = client
+            .get(&url)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("连接诛冬站点失败: {e}"))?;
+
+        let (status, _headers, body) = read_response_text(resp).await?;
+        let json = parse_json_body(status, &body, "/api/status")?;
+        check_new_api_envelope(status, &json, "/api/status")?;
+
+        let data = json.get("data").unwrap_or(&json);
+        let quota_per_unit = {
+            let v = i64_field(data, &["quota_per_unit", "quotaPerUnit"]);
+            if v > 0 {
+                v.clamp(1, 1_000_000_000)
+            } else {
+                DEFAULT_QUOTA_PER_UNIT
+            }
+        };
+        let server_address = sanitize_site_url(
+            &str_field(data, &["server_address", "serverAddress"]),
+            base_url,
+        );
+        let top_up_link =
+            sanitize_site_url(&str_field(data, &["top_up_link", "topUpLink"]), base_url);
+        Ok(ZhudongSiteStatus {
+            system_name: {
+                let s = str_field(data, &["system_name", "systemName"]);
+                if s.is_empty() {
+                    "诛冬API".to_string()
+                } else {
+                    s
+                }
+            },
+            version: str_field(data, &["version"]),
+            email_verification: bool_field(data, &["email_verification", "emailVerification"]),
+            turnstile_check: bool_field(data, &["turnstile_check", "turnstileCheck"]),
+            quota_per_unit,
+            display_in_currency: if data.get("display_in_currency").is_some()
+                || data.get("displayInCurrency").is_some()
+            {
+                bool_field(data, &["display_in_currency", "displayInCurrency"])
+            } else {
+                true
+            },
+            enable_online_topup: bool_field(data, &["enable_online_topup", "enableOnlineTopup"]),
+            top_up_link,
+            server_address,
+        })
+    }
+
+    /// 尝试刷新网页会话 Cookie（`POST /api/user/auth/refresh`，仅 2xx 成功时吸收新 Cookie）
+    pub async fn refresh_web_auth(base_url: &str, cookie: &str) -> Option<String> {
+        let url = format!("{}/api/user/auth/refresh", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url).ok()?;
+        let Ok(cookie_val) = HeaderValue::from_str(cookie.trim()) else {
+            return None;
+        };
+        let resp = client
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(COOKIE, cookie_val)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        let (status, headers, body) = read_response_text(resp).await.ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        if !body.trim().is_empty() {
+            if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                if json.get("success") == Some(&Value::Bool(false)) {
+                    return None;
+                }
+            }
+        }
+        merge_set_cookies(cookie, &headers)
+    }
+
+    /// 获取当前登录用户详情（`GET /api/user/self`）
+    pub async fn get_self(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        quota_per_unit: i64,
+    ) -> Result<(ZhudongUserProfile, Option<String>), String> {
+        let url = format!("{}/api/user/self", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let req = auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("获取用户信息失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let json = parse_json_body(status, &body, "/api/user/self")?;
+        if let Err(err) = check_new_api_envelope(status, &json, "/api/user/self") {
+            if matches!(auth, ZhudongAuth::AccessToken { user_id: None, .. })
+                && (status == 401 || err.contains("New-Api-User") || err.contains("用户"))
+            {
+                return Err(format!(
+                    "{err}（使用 Access Token 登录时通常需要同时填写用户 ID）"
+                ));
+            }
+            return Err(err);
+        }
+        let data = json.get("data").unwrap_or(&Value::Null);
+        let profile = parse_user_profile(data, quota_per_unit)?;
+        Ok((profile, refreshed_cookie))
+    }
+
+    /// 分页获取站内令牌列表（`GET /api/token/?p={page}&size={size}`，1-based）
+    pub async fn list_tokens(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        page: u32,
+        size: u32,
+        quota_per_unit: i64,
+    ) -> Result<(ZhudongTokenListResponse, Option<String>), String> {
+        let safe_page = page.max(1);
+        let safe_size = size.clamp(1, 200);
+        let url = format!(
+            "{}/api/token/?p={safe_page}&size={safe_size}",
+            base_url.trim_end_matches('/')
+        );
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let req = auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("拉取令牌列表失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let json = parse_json_body(status, &body, "/api/token/")?;
+        check_new_api_envelope(status, &json, "/api/token/")?;
+
+        let data = json.get("data").unwrap_or(&Value::Null);
+        let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
+            (arr.clone(), arr.len(), safe_page, safe_size)
+        } else if let Some(obj) = data.as_object() {
+            let items = obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let total = obj
+                .get("total")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(items.len());
+            let p = obj
+                .get("page")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(safe_page);
+            let s = obj
+                .get("page_size")
+                .or_else(|| obj.get("pageSize"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(safe_size);
+            (items, total, p, s)
+        } else {
+            (Vec::new(), 0, safe_page, safe_size)
+        };
+
+        let items = raw_items
+            .iter()
+            .map(|item| parse_token_item(item, quota_per_unit))
+            .collect();
+
+        Ok((
+            ZhudongTokenListResponse {
+                items,
+                total,
+                page: resp_page,
+                size: resp_size,
+            },
+            refreshed_cookie,
+        ))
+    }
+
+    /// 新建站内 API 令牌（`POST /api/token/`），若接口未直接返回令牌对象则回查列表补全
+    pub async fn create_token(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        input: &ZhudongCreateTokenInput,
+        quota_per_unit: i64,
+    ) -> Result<(ZhudongToken, Option<String>), String> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err("令牌名称不能为空".to_string());
+        }
+        let group = if input.group.trim().is_empty() {
+            "default"
+        } else {
+            input.group.trim()
+        };
+        let default_remain = if input.unlimited_quota {
+            0
+        } else {
+            quota_per_unit.saturating_mul(10)
+        };
+        let payload = json!({
+            "name": name,
+            "group": group,
+            "remain_quota": input.remain_quota.unwrap_or(default_remain),
+            "unlimited_quota": input.unlimited_quota,
+            "expired_time": input.expired_time.unwrap_or(-1),
+            "model_limits_enabled": input.model_limits_enabled.unwrap_or(false),
+            "model_limits": input.model_limits.clone().unwrap_or_default(),
+        });
+
+        let url = format!("{}/api/token/", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let req = auth.apply_headers(
+            client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&payload)
+                .timeout(REQUEST_TIMEOUT),
+        )?;
+        let resp = req.send().await.map_err(|e| format!("创建令牌失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let mut refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let json = parse_json_body(status, &body, "POST /api/token/")?;
+        check_new_api_envelope(status, &json, "POST /api/token/")?;
+
+        if let Some(data) = json.get("data").filter(|d| d.is_object()) {
+            let token = parse_token_item(data, quota_per_unit);
+            if !token.key.is_empty() {
+                return Ok((token, refreshed_cookie));
+            }
+        }
+
+        // new-api 标准实现 POST /api/token/ 成功时常返回 data: null，立即回查首屏列表取回最新创建项
+        let next_auth = match (auth, refreshed_cookie.as_ref()) {
+            (ZhudongAuth::WebSession { user_id, .. }, Some(new_cookie)) => {
+                ZhudongAuth::WebSession {
+                    cookie: new_cookie.clone(),
+                    user_id: *user_id,
+                }
+            }
+            _ => auth.clone(),
+        };
+        let (list, cookie2) =
+            Self::list_tokens(base_url, &next_auth, 1, 50, quota_per_unit).await?;
+        if cookie2.is_some() {
+            refreshed_cookie = cookie2;
+        }
+        let matched = list
+            .items
+            .into_iter()
+            .filter(|t| t.name == name)
+            .max_by_key(|t| (t.created_time, t.id))
+            .ok_or_else(|| "令牌已创建，但回查令牌列表未找到新建条目，请刷新重试".to_string())?;
+        Ok((matched, refreshed_cookie))
+    }
+
+    /// 删除站内令牌（`DELETE /api/token/{id}`）
+    pub async fn delete_token(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        id: i64,
+    ) -> Result<(bool, Option<String>), String> {
+        if id <= 0 {
+            return Err("无效的令牌 ID".to_string());
+        }
+        let url = format!("{}/api/token/{id}", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let req = auth.apply_headers(client.delete(&url).timeout(REQUEST_TIMEOUT))?;
+        let resp = req.send().await.map_err(|e| format!("删除令牌失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let json = parse_json_body(status, &body, "DELETE /api/token")?;
+        check_new_api_envelope(status, &json, "DELETE /api/token")?;
+        Ok((true, refreshed_cookie))
+    }
+
+    /// 拉取站内调用账单日志（`GET /api/log/self`，1-based 分页）
+    pub async fn fetch_logs(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        query: &ZhudongLogsQuery,
+        quota_per_unit: i64,
+    ) -> Result<(ZhudongLogsPage, Option<String>), String> {
+        let page = normalize_page_number(query.page);
+        let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+        let mut url = url::Url::parse(&format!("{}/api/log/self", base_url.trim_end_matches('/')))
+            .map_err(|e| format!("构造日志地址失败: {e}"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("p", &page.to_string());
+            pairs.append_pair("page_size", &page_size.to_string());
+            if let Some(model) = query
+                .model_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("model_name", model);
+            }
+            if let Some(token) = query
+                .token_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("token_name", token);
+            }
+        }
+        let url_str = url.to_string();
+        let client = crate::proxy::http_client::no_redirect_for_url(&url_str)?;
+        let req = auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("获取站内日志失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let json = parse_json_body(status, &body, "/api/log/self")?;
+        check_new_api_envelope(status, &json, "/api/log/self")?;
+
+        let data = json.get("data").unwrap_or(&Value::Null);
+        let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
+            (arr.clone(), arr.len(), page, page_size)
+        } else if let Some(obj) = data.as_object() {
+            let items = obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let total = obj
+                .get("total")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(items.len());
+            let p = obj
+                .get("page")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(page);
+            let s = obj
+                .get("page_size")
+                .or_else(|| obj.get("pageSize"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(page_size);
+            (items, total, p, s)
+        } else {
+            (Vec::new(), 0, page, page_size)
+        };
+
+        let items: Vec<ZhudongLogItem> = raw_items
+            .iter()
+            .map(|item| parse_log_item(item, quota_per_unit))
+            .collect();
+
+        let mut total_quota = 0i64;
+        let mut total_prompt = 0i64;
+        let mut total_completion = 0i64;
+        for item in &items {
+            total_quota = total_quota.saturating_add(item.quota);
+            total_prompt = total_prompt.saturating_add(item.prompt_tokens);
+            total_completion = total_completion.saturating_add(item.completion_tokens);
+        }
+        let summary = ZhudongLogsSummary {
+            total_cny: quota_to_cny(total_quota, quota_per_unit),
+            total_prompt_tokens: total_prompt,
+            total_completion_tokens: total_completion,
+            total_requests: items.len(),
+        };
+
+        Ok((
+            ZhudongLogsPage {
+                items,
+                total,
+                page: resp_page,
+                page_size: resp_size,
+                summary,
+            },
+            refreshed_cookie,
+        ))
+    }
+
+    /// 兑换码充值（`POST /api/user/topup`）
+    pub async fn redeem_code(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        key: &str,
+        quota_per_unit: i64,
+    ) -> Result<(ZhudongTopupResult, Option<String>), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("请输入兑换码".to_string());
+        }
+        let url = format!("{}/api/user/topup", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let req = auth.apply_headers(
+            client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&json!({ "key": key }))
+                .timeout(REQUEST_TIMEOUT),
+        )?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("兑换码核销请求失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let json = parse_json_body(status, &body, "/api/user/topup")?;
+        let success = json
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or((200..300).contains(&status));
+        let message = json
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if success {
+                    "兑换成功".to_string()
+                } else {
+                    format!("兑换失败 (HTTP {status})")
+                }
+            });
+        let quota_added = extract_quota_value(json.get("data"), &["quota", "amount"]);
+        Ok((
+            ZhudongTopupResult {
+                success,
+                quota_added,
+                amount_cny: quota_to_cny(quota_added, quota_per_unit),
+                message,
+            },
+            refreshed_cookie,
+        ))
+    }
+
+    /// 探测 API Key 有效性、可用模型列表、延迟及额度（`/v1/models` + `/v1/dashboard/billing/*`）
+    pub async fn probe_api_key(base_url: &str, raw_key: &str) -> Result<ZhudongKeyBilling, String> {
+        let key = normalize_api_key(raw_key);
+        if key.is_empty() {
+            return Err("请输入有效的 API Key（sk- 开头）".to_string());
+        }
+        let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| "API Key 包含非法请求头字符".to_string())?;
+        let base = base_url.trim_end_matches('/');
+
+        // 1. 测速并拉取 /v1/models
+        let models_url = format!("{base}/v1/models");
+        let client = crate::proxy::http_client::no_redirect_for_url(&models_url)?;
+        let started = Instant::now();
+        let models_resp = client
+            .get(&models_url)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, bearer.clone())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await;
+
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut valid = false;
+        let mut models = Vec::new();
+        let mut status_msg;
+
+        match models_resp {
+            Ok(resp) => match read_response_text(resp).await {
+                Ok((status, _headers, body)) => match parse_probe_models_response(status, &body) {
+                    Ok(parsed_models) => {
+                        valid = true;
+                        models = parsed_models;
+                        status_msg = format!("密钥有效，可用模型 {} 个", models.len());
+                    }
+                    Err(detail) => {
+                        status_msg = format!("模型探测未通过: {detail}");
+                    }
+                },
+                Err(err) => {
+                    status_msg = format!("读取模型探测响应失败: {err}");
+                }
+            },
+            Err(err) => {
+                status_msg = format!("连接网关失败: {err}");
+            }
+        }
+
+        // 2. 查询 /v1/dashboard/billing/subscription 与 usage（部分场景下 /v1/models 被限但 billing 仍可验证）
+        let sub_url = format!("{base}/v1/dashboard/billing/subscription");
+        let mut hard_limit_usd = 0.0_f64;
+        if let Ok(resp) = client
+            .get(&sub_url)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, bearer.clone())
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
+            if let Ok((status, _headers, body)) = read_response_text(resp).await {
+                if let Some(limit) = parse_probe_subscription_response(status, &body) {
+                    hard_limit_usd = limit;
+                    if !valid {
+                        valid = true;
+                        status_msg = "密钥已通过额度接口验证".to_string();
+                    }
+                }
+            }
+        }
+
+        let usage_url = format!("{base}/v1/dashboard/billing/usage");
+        let mut used_usd = 0.0_f64;
+        if let Ok(resp) = client
+            .get(&usage_url)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(AUTHORIZATION, bearer)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
+            if let Ok((status, _headers, body)) = read_response_text(resp).await {
+                if (200..300).contains(&status) {
+                    if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                        if json.get("success") != Some(&Value::Bool(false))
+                            && json.get("error").is_none()
+                        {
+                            // OpenAI / new-api billing usage 单位为美分（cents）
+                            let total_cents = f64_field(&json, &["total_usage"]);
+                            used_usd = (total_cents / 100.0 * 10_000.0).round() / 10_000.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        let remaining_usd = ((hard_limit_usd - used_usd).max(0.0) * 10_000.0).round() / 10_000.0;
+        let hard_limit_usd = (hard_limit_usd * 10_000.0).round() / 10_000.0;
+
+        Ok(ZhudongKeyBilling {
+            valid,
+            hard_limit_usd,
+            used_usd,
+            remaining_usd,
+            models,
+            latency_ms,
+            message: status_msg,
+        })
+    }
+
+    /// 获取定价与商业分组目录：优先拉取在线 `/api/pricing` + `/api/user/self/groups` + `/api/user/models`
+    /// 并与内置 13 分组 / 35 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
+    pub async fn fetch_pricing(
+        base_url: &str,
+        auth: Option<&ZhudongAuth>,
+    ) -> ZhudongPricingSnapshot {
+        let base = base_url.trim_end_matches('/');
+        let pricing_url = format!("{base}/api/pricing");
+        let Ok(client) = crate::proxy::http_client::no_redirect_for_url(&pricing_url) else {
+            return fallback_pricing_snapshot();
+        };
+
+        let pricing_req = client
+            .get(&pricing_url)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(12));
+        let pricing_req = match auth {
+            Some(a) => a.apply_headers(pricing_req).unwrap_or_else(|_| {
+                client
+                    .get(&pricing_url)
+                    .header(ACCEPT, "application/json")
+                    .header(ACCEPT_ENCODING, "identity")
+                    .timeout(Duration::from_secs(12))
+            }),
+            None => pricing_req,
+        };
+
+        let live_pricing = match pricing_req.send().await {
+            Ok(resp) => match read_response_text(resp).await {
+                Ok((status, _, body)) if (200..300).contains(&status) => {
+                    serde_json::from_str::<Value>(&body).ok()
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+
+        // 若已登录，额外探测用户可用分组与可用模型列表
+        let mut usable_groups: Option<HashMap<String, (f64, String)>> = None;
+        let mut user_models: Vec<String> = Vec::new();
+        if let Some(a) = auth {
+            let groups_url = format!("{base}/api/user/self/groups");
+            if let Ok(req) =
+                a.apply_headers(client.get(&groups_url).timeout(Duration::from_secs(8)))
+            {
+                if let Ok(resp) = req.send().await {
+                    if let Ok((status, _, body)) = read_response_text(resp).await {
+                        if (200..300).contains(&status) {
+                            if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                                if let Some(obj) = json.get("data").and_then(Value::as_object) {
+                                    let mut map = HashMap::new();
+                                    for (name, info) in obj {
+                                        let ratio = f64_field(info, &["ratio"]);
+                                        let desc = str_field(info, &["desc", "description"]);
+                                        map.insert(name.clone(), (ratio, desc));
+                                    }
+                                    if !map.is_empty() {
+                                        usable_groups = Some(map);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let models_url = format!("{base}/api/user/models");
+            if let Ok(req) =
+                a.apply_headers(client.get(&models_url).timeout(Duration::from_secs(8)))
+            {
+                if let Ok(resp) = req.send().await {
+                    if let Ok((status, _, body)) = read_response_text(resp).await {
+                        if (200..300).contains(&status) {
+                            if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                                if let Some(arr) = json.get("data").and_then(Value::as_array) {
+                                    user_models = arr
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        merge_pricing_snapshot(live_pricing.as_ref(), usable_groups.as_ref(), &user_models)
+    }
+}
+
+/// 校验 `/v1/models` 响应体：必须为 2xx 合法 JSON、`success != false`、无 `error` 且包含 `data` 数组。
+pub(crate) fn parse_probe_models_response(status: u16, body: &str) -> Result<Vec<String>, String> {
+    if !(200..300).contains(&status) {
+        let detail = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|j| {
+                j.pointer("/error/message")
+                    .or_else(|| j.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(detail);
+    }
+    let json = serde_json::from_str::<Value>(body)
+        .map_err(|_| "响应非有效 JSON（可能为网关错误页或登录页）".to_string())?;
+    if json.get("success") == Some(&Value::Bool(false)) {
+        let detail = json
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("服务端返回 success=false");
+        return Err(detail.to_string());
+    }
+    if let Some(err_val) = json.get("error") {
+        let detail = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err_val.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("服务端返回 error 字段");
+        return Err(detail.to_string());
+    }
+    let Some(arr) = json.get("data").and_then(Value::as_array) else {
+        return Err("响应缺少 data 模型数组".to_string());
+    };
+    let mut models: Vec<String> = arr
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+/// 校验 `/v1/dashboard/billing/subscription` 响应体：必须为 2xx 合法 JSON、`success != false`、
+/// 无 `error` 且包含数值型 `hard_limit_usd`/`system_hard_limit_usd` 或布尔型 `has_payment_method`。
+pub(crate) fn parse_probe_subscription_response(status: u16, body: &str) -> Option<f64> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let json = serde_json::from_str::<Value>(body).ok()?;
+    if json.get("success") == Some(&Value::Bool(false)) || json.get("error").is_some() {
+        return None;
+    }
+    let has_numeric_limit = json
+        .get("hard_limit_usd")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .is_some()
+        || json
+            .get("system_hard_limit_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .is_some();
+    let has_payment_method = json
+        .get("has_payment_method")
+        .and_then(Value::as_bool)
+        .is_some();
+    if !has_numeric_limit && !has_payment_method {
+        return None;
+    }
+    Some(f64_field(
+        &json,
+        &["hard_limit_usd", "system_hard_limit_usd"],
+    ))
+}
+
+fn fallback_with_usable_groups(
+    usable_groups: Option<&HashMap<String, (f64, String)>>,
+) -> ZhudongPricingSnapshot {
+    let mut snap = fallback_pricing_snapshot();
+    if let Some(ug) = usable_groups {
+        let mut seen = std::collections::HashSet::new();
+        for g in &mut snap.groups {
+            seen.insert(g.name.clone());
+            if let Some((ratio, desc)) = ug.get(&g.name) {
+                if *ratio > 0.0 {
+                    g.ratio = *ratio;
+                }
+                if !desc.is_empty() && g.description.is_empty() {
+                    g.description = desc.clone();
+                }
+                g.usable = true;
+            } else {
+                g.usable = false;
+            }
+        }
+        let mut extra_names: Vec<&String> =
+            ug.keys().filter(|name| !seen.contains(*name)).collect();
+        extra_names.sort();
+        for name in extra_names {
+            let (ratio, desc) = &ug[name];
+            let effective_ratio = if *ratio > 0.0 { *ratio } else { 1.0 };
+            snap.groups.push(ZhudongGroupInfo {
+                name: name.clone(),
+                ratio: effective_ratio,
+                ratio_label: format!("{effective_ratio:.2}x"),
+                description: desc.clone(),
+                highlight: false,
+                usable: true,
+            });
+        }
+    }
+    snap
+}
+
+/// 将在线 `/api/pricing` 数据与 13 商业分组 / 35 模型兜底合并（纯函数，便于单测）
+pub fn merge_pricing_snapshot(
+    live_pricing: Option<&Value>,
+    usable_groups: Option<&HashMap<String, (f64, String)>>,
+    user_models: &[String],
+) -> ZhudongPricingSnapshot {
+    let fallback_group_list = fallback_groups();
+    let fallback_model_list = fallback_models();
+
+    let Some(pricing_json) = live_pricing else {
+        // 即使 /api/pricing 返回 401，若用户已登录拿到了 self/groups，仍同步可用态并追加新分组
+        return fallback_with_usable_groups(usable_groups);
+    };
+
+    if pricing_json.get("success").and_then(Value::as_bool) == Some(false) {
+        return fallback_with_usable_groups(usable_groups);
+    }
+
+    let fallback_group_map: HashMap<String, ZhudongGroupInfo> = fallback_group_list
+        .iter()
+        .cloned()
+        .map(|g| (g.name.clone(), g))
+        .collect();
+    let fallback_model_map: HashMap<String, ZhudongModelInfo> = fallback_model_list
+        .iter()
+        .cloned()
+        .map(|m| (m.id.clone(), m))
+        .collect();
+
+    // 解析 group_ratio
+    let mut groups: Vec<ZhudongGroupInfo> = Vec::new();
+    let mut seen_groups = std::collections::HashSet::new();
+
+    if let Some(group_ratio_obj) = pricing_json
+        .get("group_ratio")
+        .or_else(|| pricing_json.pointer("/data/group_ratio"))
+        .and_then(Value::as_object)
+    {
+        for (name, val) in group_ratio_obj {
+            let raw_ratio = val.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+            let fb = fallback_group_map.get(name);
+            let effective_ratio = if raw_ratio > 0.0 {
+                raw_ratio
+            } else {
+                fb.map(|g| g.ratio).unwrap_or(1.0)
+            };
+            let ug_entry = usable_groups.and_then(|ug| ug.get(name));
+            let description = ug_entry
+                .map(|(_, d)| d.clone())
+                .filter(|d| !d.is_empty())
+                .or_else(|| fb.map(|g| g.description.clone()))
+                .unwrap_or_default();
+            let ratio_label = fb
+                .map(|g| g.ratio_label.clone())
+                .unwrap_or_else(|| format!("{effective_ratio:.2}x"));
+            groups.push(ZhudongGroupInfo {
+                name: name.clone(),
+                ratio: effective_ratio,
+                ratio_label,
+                description,
+                highlight: fb.map(|g| g.highlight).unwrap_or(false),
+                usable: usable_groups
+                    .map(|ug| ug.contains_key(name))
+                    .unwrap_or(true),
+            });
+            seen_groups.insert(name.clone());
+        }
+    }
+
+    // 补充 usable_groups 中存在但 group_ratio 未列出的分组
+    if let Some(ug) = usable_groups {
+        let mut extra_names: Vec<&String> = ug.keys().collect();
+        extra_names.sort();
+        for name in extra_names {
+            let (ratio, desc) = &ug[name];
+            if seen_groups.insert(name.clone()) {
+                let fb = fallback_group_map.get(name);
+                let effective_ratio = if *ratio > 0.0 {
+                    *ratio
+                } else {
+                    fb.map(|g| g.ratio).unwrap_or(1.0)
+                };
+                groups.push(ZhudongGroupInfo {
+                    name: name.clone(),
+                    ratio: effective_ratio,
+                    ratio_label: fb
+                        .map(|g| g.ratio_label.clone())
+                        .unwrap_or_else(|| format!("{effective_ratio:.2}x")),
+                    description: if !desc.is_empty() {
+                        desc.clone()
+                    } else {
+                        fb.map(|g| g.description.clone()).unwrap_or_default()
+                    },
+                    highlight: fb.map(|g| g.highlight).unwrap_or(false),
+                    usable: true,
+                });
+            }
+        }
+    }
+
+    // 若在线未返回任何分组，则回填权威 13 分组
+    if groups.is_empty() {
+        groups = fallback_group_list;
+    }
+
+    // 解析 data 模型数组（new-api `/api/pricing` 返回 `{ data: [ { model_name, quota_type, model_ratio, model_price, completion_ratio, enable_groups, ... } ], group_ratio: {...} }`）
+    let mut models: Vec<ZhudongModelInfo> = Vec::new();
+    let mut seen_models = std::collections::HashSet::new();
+
+    if let Some(arr) = pricing_json.get("data").and_then(Value::as_array) {
+        for item in arr {
+            let id = str_field(item, &["model_name", "modelName", "id"]);
+            if id.is_empty() || !seen_models.insert(id.clone()) {
+                continue;
+            }
+            let fb = fallback_model_map.get(&id);
+            let quota_type = i64_field(item, &["quota_type", "quotaType"]);
+            let model_ratio = f64_field(item, &["model_ratio", "modelRatio"]);
+            let model_price = f64_field(item, &["model_price", "modelPrice"]);
+            let completion_ratio = {
+                let r = f64_field(item, &["completion_ratio", "completionRatio"]);
+                if r > 0.0 {
+                    r
+                } else {
+                    fb.map(|m| m.completion_ratio).unwrap_or(1.0)
+                }
+            };
+            let enable_groups: Vec<String> = item
+                .get("enable_groups")
+                .or_else(|| item.get("enableGroups"))
+                .and_then(Value::as_array)
+                .map(|g_arr| {
+                    g_arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .filter(|g: &Vec<String>| !g.is_empty())
+                .or_else(|| fb.map(|m| m.groups.clone()))
+                .unwrap_or_else(|| vec!["default".to_string()]);
+
+            let (billing_type, input_price_cny, output_price_cny) = if quota_type == 1 {
+                (
+                    "per_call".to_string(),
+                    if model_price > 0.0 {
+                        model_price
+                    } else {
+                        fb.map(|m| m.input_price_cny).unwrap_or(0.0)
+                    },
+                    0.0,
+                )
+            } else {
+                // new-api 标准公式：基准 $2 / 1M tokens * model_ratio
+                let inp = if model_ratio > 0.0 {
+                    (model_ratio * 2.0 * 10_000.0).round() / 10_000.0
+                } else {
+                    fb.map(|m| m.input_price_cny).unwrap_or(0.0)
+                };
+                let out = if model_ratio > 0.0 {
+                    (inp * completion_ratio * 10_000.0).round() / 10_000.0
+                } else {
+                    fb.map(|m| m.output_price_cny).unwrap_or(0.0)
+                };
+                (
+                    fb.map(|m| m.billing_type.clone())
+                        .unwrap_or_else(|| "token".to_string()),
+                    inp,
+                    out,
+                )
+            };
+
+            let vendor = fb
+                .map(|m| m.vendor.clone())
+                .unwrap_or_else(|| infer_vendor(&id));
+            let protocol = fb.map(|m| m.protocol.clone()).unwrap_or_else(|| {
+                if id.to_ascii_lowercase().starts_with("claude") {
+                    "Anthropic / OpenAI".to_string()
+                } else if id.to_ascii_lowercase().starts_with("gpt-image") {
+                    "OpenAI Images".to_string()
+                } else {
+                    "OpenAI Chat".to_string()
+                }
+            });
+            let tag = fb.map(|m| m.tag.clone()).unwrap_or_default();
+
+            models.push(ZhudongModelInfo {
+                id,
+                vendor,
+                protocol,
+                groups: enable_groups,
+                billing_type,
+                input_price_cny,
+                output_price_cny,
+                model_ratio,
+                completion_ratio,
+                tag,
+            });
+        }
+    }
+
+    // 补充 /api/user/models 返回但 /api/pricing 未涵盖的模型
+    for model_id in user_models {
+        if !model_id.is_empty() && seen_models.insert(model_id.clone()) {
+            if let Some(fb) = fallback_model_map.get(model_id) {
+                models.push(fb.clone());
+            } else {
+                models.push(ZhudongModelInfo {
+                    id: model_id.clone(),
+                    vendor: infer_vendor(model_id),
+                    protocol: "OpenAI Chat".to_string(),
+                    groups: vec!["default".to_string()],
+                    billing_type: "token".to_string(),
+                    input_price_cny: 0.0,
+                    output_price_cny: 0.0,
+                    model_ratio: 0.0,
+                    completion_ratio: 1.0,
+                    tag: String::new(),
+                });
+            }
+        }
+    }
+
+    if models.is_empty() {
+        return fallback_with_usable_groups(usable_groups);
+    }
+
+    ZhudongPricingSnapshot {
+        source: "live".to_string(),
+        groups,
+        models,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_set_cookies_updates_and_preserves_existing_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("session=new_sess_456; Path=/; HttpOnly; Secure"),
+        );
+        headers.append(SET_COOKIE, HeaderValue::from_static("theme=ivory; Path=/"));
+
+        let merged = merge_set_cookies("session=old_123; lang=zh", &headers).unwrap();
+        let parsed = parse_cookie_header(&merged);
+        assert_eq!(
+            parsed.get("session").map(String::as_str),
+            Some("new_sess_456")
+        );
+        assert_eq!(parsed.get("lang").map(String::as_str), Some("zh"));
+        assert_eq!(parsed.get("theme").map(String::as_str), Some("ivory"));
+    }
+
+    #[test]
+    fn compact_cookie_header_prioritizes_session_cookies_under_budget() {
+        let mut cookies = vec![
+            ("session".to_string(), "sess_abc123".to_string()),
+            ("cf_clearance".to_string(), "cf_xyz".to_string()),
+        ];
+        for i in 0..40 {
+            cookies.push((format!("analytics_{i}"), "x".repeat(80)));
+        }
+        let compact = compact_cookie_header(&cookies, 512);
+        assert!(compact.len() <= 512);
+        assert!(compact.contains("session=sess_abc123"));
+        assert!(compact.contains("cf_clearance=cf_xyz"));
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_falls_back_when_live_absent_or_unauth() {
+        let snap = merge_pricing_snapshot(None, None, &[]);
+        assert_eq!(snap.source, "fallback");
+        assert_eq!(snap.groups.len(), 13);
+        assert_eq!(snap.models.len(), 35);
+
+        let unauth = json!({ "success": false, "message": "无权进行此操作，未登录" });
+        let snap2 = merge_pricing_snapshot(Some(&unauth), None, &[]);
+        assert_eq!(snap2.source, "fallback");
+        assert_eq!(snap2.groups.len(), 13);
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_merges_live_payload_with_fallback_metadata() {
+        let live = json!({
+            "success": true,
+            "group_ratio": {
+                "deepseek": 0.12,
+                "Claude Code官方纯血max-可外接": 1.38
+            },
+            "data": [
+                {
+                    "model_name": "claude-sonnet-5-5",
+                    "quota_type": 0,
+                    "model_ratio": 0.32,
+                    "completion_ratio": 5.0,
+                    "enable_groups": ["Claude Code官方纯血max-可外接"]
+                },
+                {
+                    "model_name": "gpt-image-2.6-sunburst",
+                    "quota_type": 1,
+                    "model_price": 0.0635,
+                    "enable_groups": ["GPT生图"]
+                }
+            ]
+        });
+        let snap = merge_pricing_snapshot(Some(&live), None, &[]);
+        assert_eq!(snap.source, "live");
+        assert_eq!(snap.groups.len(), 2);
+        assert_eq!(snap.models.len(), 2);
+        let sonnet = snap
+            .models
+            .iter()
+            .find(|m| m.id == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(sonnet.vendor, "Anthropic");
+        assert_eq!(sonnet.tag, "热门");
+        assert!((sonnet.input_price_cny - 0.64).abs() < 1e-6);
+        assert!((sonnet.output_price_cny - 3.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cookie_helpers_filter_non_ascii_and_enforce_2400b_budget() {
+        let pairs = vec![
+            ("session".to_string(), "ok_ascii_123".to_string()),
+            ("bad_utf8".to_string(), "中文值".to_string()),
+            ("bad_crlf".to_string(), "val\r\nX-Inject: 1".to_string()),
+        ];
+        let compact = compact_cookie_header(&pairs, MAX_STORED_COOKIE_BYTES);
+        assert_eq!(compact, "session=ok_ascii_123");
+        assert!(HeaderValue::from_str(&compact).is_ok());
+
+        let parsed = parse_cookie_header("session=abc; nick=用户; valid=1");
+        assert_eq!(parsed.get("session").map(String::as_str), Some("abc"));
+        assert_eq!(parsed.get("valid").map(String::as_str), Some("1"));
+        assert!(!parsed.contains_key("nick"));
+
+        // merge_set_cookies enforces <= 2400B compaction
+        let mut headers = HeaderMap::new();
+        for i in 0..45 {
+            let header = format!("noise_{i}={}; Path=/", "a".repeat(80));
+            headers.append(SET_COOKIE, HeaderValue::from_str(&header).unwrap());
+        }
+        let merged = merge_set_cookies("session=keep_me", &headers).unwrap();
+        assert!(merged.len() <= MAX_STORED_COOKIE_BYTES);
+        assert!(merged.contains("session=keep_me"));
+        assert!(HeaderValue::from_str(&merged).is_ok());
+    }
+
+    #[test]
+    fn probe_api_key_parsers_reject_html_and_error_envelopes() {
+        assert!(parse_probe_models_response(200, "<html><body>Login</body></html>").is_err());
+        assert!(
+            parse_probe_models_response(200, r#"{"success":false,"message":"bad key"}"#).is_err()
+        );
+        assert!(parse_probe_models_response(200, r#"{"error":{"message":"invalid"}}"#).is_err());
+        assert!(parse_probe_models_response(200, r#"{"object":"list"}"#).is_err());
+        let ok = parse_probe_models_response(
+            200,
+            r#"{"object":"list","data":[{"id":"gpt-6.2-sol"},{"id":"claude-sonnet-5-5"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["claude-sonnet-5-5", "gpt-6.2-sol"]);
+
+        assert!(parse_probe_subscription_response(200, "<html>error</html>").is_none());
+        assert!(parse_probe_subscription_response(200, r#"{"success":false}"#).is_none());
+        assert!(parse_probe_subscription_response(200, r#"{"error":"denied"}"#).is_none());
+        assert!(parse_probe_subscription_response(200, r#"{}"#).is_none());
+        assert_eq!(
+            parse_probe_subscription_response(200, r#"{"hard_limit_usd":42.5}"#),
+            Some(42.5)
+        );
+        assert_eq!(
+            parse_probe_subscription_response(200, r#"{"has_payment_method":true}"#),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn decode_response_bytes_handles_empty_body_and_deflate_variants() {
+        use std::io::Write;
+        for enc in ["", "gzip", "deflate", "br", "zstd"] {
+            assert_eq!(decode_response_bytes(b"", enc).unwrap(), "");
+        }
+
+        let payload = br#"{"success":true,"data":[]}"#;
+
+        let mut zlib_enc =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib_enc.write_all(payload).unwrap();
+        let zlib_bytes = zlib_enc.finish().unwrap();
+        assert_eq!(
+            decode_response_bytes(&zlib_bytes, "deflate").unwrap(),
+            std::str::from_utf8(payload).unwrap()
+        );
+
+        let mut raw_enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw_enc.write_all(payload).unwrap();
+        let raw_bytes = raw_enc.finish().unwrap();
+        assert_eq!(
+            decode_response_bytes(&raw_bytes, "deflate").unwrap(),
+            std::str::from_utf8(payload).unwrap()
+        );
+    }
+
+    #[test]
+    fn pagination_and_quota_coercion_helpers_handle_edge_cases() {
+        assert_eq!(normalize_page_number(None), 1);
+        assert_eq!(normalize_page_number(Some(0)), 1);
+        assert_eq!(normalize_page_number(Some(1)), 1);
+        assert_eq!(normalize_page_number(Some(4)), 4);
+
+        assert_eq!(
+            extract_quota_value(Some(&json!(500_000)), &["quota"]),
+            500_000
+        );
+        assert_eq!(
+            extract_quota_value(Some(&json!(500_000.0)), &["quota"]),
+            500_000
+        );
+        assert_eq!(
+            extract_quota_value(Some(&json!("250000")), &["quota"]),
+            250_000
+        );
+        assert_eq!(
+            extract_quota_value(
+                Some(&json!({"quota_awarded": "125000.4"})),
+                &["quota_awarded", "quota"]
+            ),
+            125_000
+        );
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_normalizes_ratio_label_and_syncs_fallback_groups() {
+        let mut usable = HashMap::new();
+        usable.insert("deepseek".to_string(), (0.12, "live desc".to_string()));
+        usable.insert("vip-new-group".to_string(), (0.0, "新分组".to_string()));
+
+        // Fallback branch: syncs usable=false for missing groups and appends unknown live group
+        let fb_snap = merge_pricing_snapshot(None, Some(&usable), &[]);
+        assert_eq!(fb_snap.source, "fallback");
+        let ds = fb_snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek")
+            .unwrap();
+        assert!(ds.usable);
+        let glm = fb_snap.groups.iter().find(|g| g.name == "GLM").unwrap();
+        assert!(!glm.usable);
+        let vip = fb_snap
+            .groups
+            .iter()
+            .find(|g| g.name == "vip-new-group")
+            .unwrap();
+        assert!(vip.usable);
+        assert!((vip.ratio - 1.0).abs() < 1e-6);
+        assert_eq!(vip.ratio_label, "1.00x");
+
+        // Live branch: usable_groups entry with ratio=0.0 normalizes both ratio and ratio_label to 1.00x
+        let live = json!({
+            "success": true,
+            "group_ratio": { "deepseek": 0.12 },
+            "data": [
+                {
+                    "model_name": "deepseek-v4-pro",
+                    "quota_type": 0,
+                    "model_ratio": 0.54,
+                    "completion_ratio": 3.0,
+                    "enable_groups": ["deepseek"]
+                }
+            ]
+        });
+        let live_snap = merge_pricing_snapshot(Some(&live), Some(&usable), &[]);
+        let live_vip = live_snap
+            .groups
+            .iter()
+            .find(|g| g.name == "vip-new-group")
+            .unwrap();
+        assert!((live_vip.ratio - 1.0).abs() < 1e-6);
+        assert_eq!(live_vip.ratio_label, "1.00x");
+    }
+
+    #[test]
+    fn sanitize_site_url_keeps_only_empty_or_same_host_https() {
+        let base = "https://zzz.wbzai.cn";
+        assert_eq!(sanitize_site_url("", base), "");
+        assert_eq!(sanitize_site_url("   ", base), "");
+        assert_eq!(
+            sanitize_site_url("https://zzz.wbzai.cn/wallet", base),
+            "https://zzz.wbzai.cn/wallet"
+        );
+        assert_eq!(
+            sanitize_site_url("https://ZZZ.WBZAI.CN/topup", base),
+            "https://ZZZ.WBZAI.CN/topup"
+        );
+        for bad in [
+            "http://zzz.wbzai.cn/wallet",
+            "https://evil.example.com/wallet",
+            "https://user:pass@zzz.wbzai.cn/wallet",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(sanitize_site_url(bad, base), "", "must clear {bad:?}");
+        }
+    }
+
+    #[test]
+    fn decode_response_bytes_rejects_decompression_bombs_and_f64_rejects_non_finite() {
+        use std::io::Write;
+        let chunk = vec![b'A'; 1024 * 1024];
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..33 {
+            gz.write_all(&chunk).unwrap();
+        }
+        let bomb = gz.finish().unwrap();
+        let err = decode_response_bytes(&bomb, "gzip").unwrap_err();
+        assert!(err.contains("安全体积上限"), "unexpected error: {err}");
+
+        let bad_floats = json!({
+            "nan": "NaN",
+            "inf": "inf",
+            "neg_inf": "-Infinity",
+            "ok": "12.5"
+        });
+        assert!(f64_field(&bad_floats, &["nan"]).abs() < 1e-9);
+        assert!(f64_field(&bad_floats, &["inf"]).abs() < 1e-9);
+        assert!(f64_field(&bad_floats, &["neg_inf"]).abs() < 1e-9);
+        assert!((f64_field(&bad_floats, &["ok"]) - 12.5).abs() < 1e-6);
+    }
+}

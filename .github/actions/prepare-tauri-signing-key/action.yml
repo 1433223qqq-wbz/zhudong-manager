@@ -1,0 +1,81 @@
+name: Prepare Tauri signing key
+description: >-
+  Normalize the updater signing key (two-line minisign file, its base64, or the
+  bare base64 key line) and export TAURI_SIGNING_PRIVATE_KEY (and its password)
+  to GITHUB_ENV for the Tauri CLI.
+inputs:
+  private-key:
+    description: TAURI_SIGNING_PRIVATE_KEY secret
+    required: true
+  password:
+    description: TAURI_SIGNING_PRIVATE_KEY_PASSWORD secret
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Prepare Tauri signing key
+      shell: bash
+      env:
+        RAW: ${{ inputs.private-key }}
+        KEY_PASSWORD: ${{ inputs.password }}
+      run: |
+        # 调试：检查 Secret 是否存在
+        if [ -z "$RAW" ]; then
+          echo "❌ TAURI_SIGNING_PRIVATE_KEY Secret 为空或不存在" >&2
+          echo "请检查 GitHub 仓库 Settings > Secrets and variables > Actions" >&2
+          exit 1
+        fi
+
+        # 去除 Windows CRLF 可能带入的 \r，避免正则校验与 base64 解码失败
+        CLEAN_RAW=$(printf '%s' "$RAW" | tr -d '\r')
+
+        # 限制临时私钥文件权限并在退出时自动清理
+        umask 077
+        KEY_PATH="$RUNNER_TEMP/tauri_signing.key"
+        trap 'rm -f "$KEY_PATH"' EXIT
+
+        # 情况 1：原始两行文本（第一行以 "untrusted comment:" 开头）
+        if printf '%s\n' "$CLEAN_RAW" | head -n1 | grep -q '^untrusted comment:'; then
+          printf '%s\n' "$CLEAN_RAW" > "$KEY_PATH"
+          echo "✅ 使用原始两行密钥文件格式"
+        else
+          # 情况 2：整体被 base64 包裹（解包后应当是两行）
+          if DECODED=$(printf '%s' "$CLEAN_RAW" | (base64 --decode 2>/dev/null || base64 -D 2>/dev/null)) \
+             && printf '%s\n' "$DECODED" | tr -d '\r' | head -n1 | grep -q '^untrusted comment:'; then
+            printf '%s\n' "$DECODED" | tr -d '\r' > "$KEY_PATH"
+            echo "✅ 成功解码 base64 包裹密钥，已还原为两行文件"
+          else
+            # 情况 3：已是第二行（纯 Base64 一行）→ 构造两行文件
+            if printf '%s\n' "$RAW" | tr -d '\r' | grep -Eq '^[A-Za-z0-9+/=]+$'; then
+              ONE=$(printf '%s' "$RAW" | tr -d '\r\n')
+              printf '%s\n%s\n' "untrusted comment: tauri signing key" "$ONE" > "$KEY_PATH"
+              echo "✅ 使用一行 Base64 私钥，已构造两行文件"
+            else
+              echo "❌ TAURI_SIGNING_PRIVATE_KEY 格式无法识别：既不是两行原文，也不是其 base64，亦非一行 base64" >&2
+              exit 1
+            fi
+          fi
+        fi
+        # 将完整两行私钥内容进行 base64 编码，作为单行内容注入环境变量
+        if command -v base64 >/dev/null 2>&1; then
+          KEY_B64=$(base64 < "$KEY_PATH" | tr -d '\r\n')
+        elif command -v openssl >/dev/null 2>&1; then
+          KEY_B64=$(openssl base64 -A -in "$KEY_PATH")
+        else
+          KEY_B64=$(KEY_PATH="$KEY_PATH" node -e "process.stdout.write(require('fs').readFileSync(process.env.KEY_PATH).toString('base64'))")
+        fi
+        if [ -z "$KEY_B64" ]; then
+          echo "❌ 无法生成私钥 base64 内容" >&2
+          exit 1
+        fi
+        echo "::add-mask::$KEY_B64"
+        echo "TAURI_SIGNING_PRIVATE_KEY=$KEY_B64" >> "$GITHUB_ENV"
+        if [ -n "$KEY_PASSWORD" ]; then
+          CLEAN_PASS=$(printf '%s' "$KEY_PASSWORD" | tr -d '\r\n')
+          if [ -n "$CLEAN_PASS" ]; then
+            echo "::add-mask::$CLEAN_PASS"
+            printf 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD=%s\n' "$CLEAN_PASS" >> "$GITHUB_ENV"
+          fi
+        fi
+        echo "✅ Tauri signing key prepared"

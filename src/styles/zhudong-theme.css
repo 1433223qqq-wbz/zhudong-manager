@@ -1,0 +1,211 @@
+/* ============================================================================
+   诛冬AI管家 · 象牙美术馆（Ivory Gallery）& 暗夜黑金（Warm Obsidian）主题令牌
+   作用域限定在 html[data-shell="zhudong"]，确保专家模式 (CC Switch) 保持原貌。
+   同时全面覆盖 shadcn 与 v7 CSS 变量，让内嵌的 MCP / Skills / Usage / Apps /
+   Routing / Settings 组件自然融为一体。
+   ============================================================================ */
+
+html[data-shell="zhudong"] {
+  /* Core Ivory Gallery Surface Palette */
+  --bg-app: #faf8f4;
+  --bg-sidebar: #f3efe6;
+  --bg-card: #ffffff;
+  --bg-subtle: #f5f0e7;
+  --bg-selected: #ece4d6;
+
+  /* Borders & Rings (HSL for Tailwind opacity support) */
+  --background: 40 33% 97%;
+  --foreground: 36 11% 8%;
+  --card: 0 0% 100%;
+  --card-foreground: 36 11% 8%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 36 11% 8%;
+
+  --primary: 26 90% 37%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 39 36% 93%;
+  --secondary-foreground: 36 11% 8%;
+  --muted: 39 36% 93%;
+  --muted-foreground: 36 9% 38%;
+  --accent: 39 36% 93%;
+  --accent-foreground: 36 11% 8%;
+
+  --border: 34 20% 88%;
+  --input: 34 20% 85%;
+  --border-strong: #d8cfc1;
+  --ring: 32 95% 37%;
+
+  /* Typography hierarchy */
+  --text-1: #181613;
+  --text-2: #575249;
+  --text-3: #6b645a;
+
+  /* Brand Amber Gold Actions */
+  --action-bg: #b45309;
+  --action-fg: #ffffff;
+  --action-hover: #92400e;
+  --action-text: #92400e;
+  --action-soft: #fef3c7;
+
+  /* Inverse dark button (authentic Ivory Gallery charcoal ink) */
+  --inverse-bg: #1c1917;
+  --inverse-fg: #faf8f4;
+  --inverse-hover: #312a24;
+  --overlay: rgba(24, 20, 15, 0.38);
+  --control-off: #a89f91;
+
+  /* Semantic tones (low-saturation ivory paper harmony) */
+  --success: #059669;
+  --success-text: #047857;
+  --success-soft: #eef9f4;
+  --warning: #b45309;
+  --warning-text: #9a4a06;
+  --warning-soft: #fef6e4;
+  --danger: #dc2626;
+  --danger-text: #b91c1c;
+  --danger-soft: #fef2f2;
+
+  /* Charts */
+  --chart-1: #b45309;
+  --chart-usage: #b45309;
+  --heat-1: color-mix(in srgb, #b45309 22%, transparent);
+  --heat-2: color-mix(in srgb, #b45309 48%, transparent);
+  --heat-3: color-mix(in srgb, #b45309 74%, transparent);
+  --heat-4: #92400e;
+  --chart-2: #0f766e;
+  --chart-grid: #ece5d9;
+
+  /* Zhudong-specific decorative tokens */
+  --zd-brand: #b45309;
+  --zd-brand-2: #d97706;
+  --zd-brand-border: rgba(180, 83, 9, 0.24);
+  --zd-brand-glow: rgba(180, 83, 9, 0.14);
+  --zd-hero-bg: linear-gradient(135deg, #fffdf9 0%, #f9f2e4 100%);
+  --zd-card-bg: linear-gradient(180deg, #ffffff 0%, #fdfbf7 100%);
+  --zd-accent-btn: linear-gradient(135deg, #1c1917 0%, #3a3128 100%);
+
+  --shadow-sm:
+    0 1px 2px rgba(24, 22, 19, 0.04), 0 6px 18px -12px rgba(56, 42, 24, 0.1);
+  --shadow-md:
+    0 2px 6px rgba(24, 22, 19, 0.06), 0 14px 32px -16px rgba(84, 54, 22, 0.14);
+  --shadow-lg:
+    0 18px 42px -12px rgba(24, 22, 19, 0.18), 0 4px 12px rgba(24, 22, 19, 0.08);
+}
+
+html[data-shell="zhudong"].dark {
+  /* Refined Warm Obsidian */
+  --bg-app: #141210;
+  --bg-sidebar: #1b1815;
+  --bg-card: #211d19;
+  --bg-subtle: #29241f;
+  --bg-selected: #332c25;
+
+  --background: 30 11% 7%;
+  --foreground: 39 36% 93%;
+  --card: 30 14% 11%;
+  --card-foreground: 39 36% 93%;
+  --popover: 30 14% 12%;
+  --popover-foreground: 39 36% 93%;
+
+  --primary: 32 95% 44%;
+  --primary-foreground: 30 11% 8%;
+  --secondary: 30 14% 15%;
+  --secondary-foreground: 39 36% 93%;
+  --muted: 30 14% 15%;
+  --muted-foreground: 34 14% 64%;
+  --accent: 30 14% 16%;
+  --accent-foreground: 39 36% 93%;
+
+  --border: 30 12% 21%;
+  --input: 30 12% 24%;
+  --border-strong: #463d34;
+  --ring: 38 92% 50%;
+
+  /* Typography */
+  --text-1: #f5f0e7;
+  --text-2: #b8afa2;
+  --text-3: #9e9588;
+
+  /* Warm Gold Actions */
+  --action-bg: #d97706;
+  --action-fg: #141210;
+  --action-hover: #f59e0b;
+  --action-text: #fbbf24;
+  --action-soft: rgba(217, 119, 6, 0.16);
+
+  --inverse-bg: #f5f0e7;
+  --inverse-fg: #181613;
+  --inverse-hover: #e7dfd1;
+  --overlay: rgba(8, 6, 5, 0.65);
+  --control-off: #5f564b;
+
+  --success: #34d399;
+  --success-text: #34d399;
+  --success-soft: rgba(16, 185, 129, 0.14);
+  --warning: #fbbf24;
+  --warning-text: #fcd34d;
+  --warning-soft: rgba(217, 119, 6, 0.18);
+  --danger: #f87171;
+  --danger-text: #fca5a5;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+
+  --chart-1: #f59e0b;
+  --chart-usage: #f59e0b;
+  --heat-1: color-mix(in srgb, #f59e0b 24%, transparent);
+  --heat-2: color-mix(in srgb, #f59e0b 48%, transparent);
+  --heat-3: color-mix(in srgb, #f59e0b 75%, transparent);
+  --heat-4: #fbbf24;
+  --chart-2: #2dd4bf;
+  --chart-grid: #2b2621;
+
+  --zd-brand: #d97706;
+  --zd-brand-2: #f59e0b;
+  --zd-brand-border: rgba(245, 158, 11, 0.28);
+  --zd-brand-glow: rgba(245, 158, 11, 0.14);
+  --zd-hero-bg: linear-gradient(135deg, #211d19 0%, #1b1713 100%);
+  --zd-card-bg: linear-gradient(180deg, #231f1a 0%, #1d1a16 100%);
+  --zd-accent-btn: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+
+  --shadow-sm:
+    0 0 0 1px rgba(245, 240, 231, 0.05), 0 2px 6px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 22px 44px rgba(0, 0, 0, 0.58), 0 6px 14px rgba(0, 0, 0, 0.42);
+}
+
+/* Zhudong Ivory Gallery surface helpers */
+.zd-card {
+  background: var(--zd-card-bg, var(--bg-card));
+  border: 1px solid hsl(var(--border));
+  box-shadow: var(--shadow-sm);
+}
+
+.zd-hero {
+  background: var(--zd-hero-bg, var(--bg-card));
+  border: 1px solid var(--zd-brand-border, hsl(var(--border)));
+  box-shadow: var(--shadow-sm);
+}
+
+.zd-nav-active {
+  background-color: var(--action-soft);
+  color: var(--action-text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--zd-brand-border);
+}
+
+html[data-shell="zhudong"].dark .zd-nav-active {
+  background-color: rgba(217, 119, 6, 0.16);
+  color: #fbbf24;
+}
+
+.zd-amber-pill {
+  background-color: var(--action-soft);
+  color: var(--action-text);
+  border: 1px solid var(--zd-brand-border);
+}
+
+/* Smooth embedded header harmonization inside ZhudongShell */
+html[data-shell="zhudong"] .zd-embedded-usage header {
+  height: 44px;
+  border-bottom-color: hsl(var(--border));
+  background: transparent;
+}

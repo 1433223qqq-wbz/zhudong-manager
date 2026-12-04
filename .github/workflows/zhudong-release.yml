@@ -1,0 +1,690 @@
+name: Zhudong Manager Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选版本标签（如 v0.1.0；留空时自动使用 tauri.conf.json 中的版本号）'
+        required: false
+        default: ''
+      publish_release:
+        description: '是否创建/更新 GitHub Release（默认仅干跑产出构建产物）'
+        required: false
+        type: boolean
+        default: false
+      updater_base_url:
+        description: '生成 latest-nginx.json 时使用的自建静态下载前缀'
+        required: false
+        default: 'https://zzz.wbzai.cn/client'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhudong-release-${{ github.event_name }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Preflight Checks (Version & Signing)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      updater_signing: ${{ steps.check.outputs.updater_signing }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate release version and updater configuration
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          RAW_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          TAURI_VERSION=$(node -e "const fs = require('node:fs'); const c = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')); process.stdout.write(String(c.version || '').trim())")
+          UPDATER_PUBKEY=$(node -e "const fs = require('node:fs'); const c = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')); process.stdout.write(String(c.plugins?.updater?.pubkey || '').trim())")
+          PKG_VERSION=$(node -e "const fs = require('node:fs'); const p = JSON.parse(fs.readFileSync('package.json', 'utf8')); process.stdout.write(String(p.version || '').trim())")
+          CARGO_VERSION=$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' src-tauri/Cargo.toml | head -n1)
+
+          if [ -z "$TAURI_VERSION" ]; then
+            echo "::error file=src-tauri/tauri.conf.json::version 不能为空"
+            exit 1
+          fi
+
+          if [ -n "$RAW_KEY" ]; then
+            UPDATER_SIGNING="true"
+            if [ -z "$UPDATER_PUBKEY" ]; then
+              echo "::error file=src-tauri/tauri.conf.json::已配置 TAURI_SIGNING_PRIVATE_KEY，但 plugins.updater.pubkey 为空！请先将公钥写入 src-tauri/tauri.conf.json，否则客户端无法验签更新包。"
+              exit 1
+            fi
+            echo "✅ 更新签名预检通过（已配置私钥且 tauri.conf.json 存在 pubkey）"
+          else
+            UPDATER_SIGNING="false"
+            echo "⚠️ 未配置 TAURI_SIGNING_PRIVATE_KEY，本次仅构建安装包，跳过更新签名"
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            SAFE_TAG="${REF_NAME//\//-}"
+            VERSION="${SAFE_TAG#v}"
+          elif [ -n "$INPUT_TAG" ]; then
+            SAFE_TAG="${INPUT_TAG//\//-}"
+            VERSION="${SAFE_TAG#v}"
+          else
+            VERSION="$TAURI_VERSION"
+            SAFE_TAG="v${TAURI_VERSION}"
+          fi
+
+          if { [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; } || [ "$PUBLISH_RELEASE" = "true" ] || [ -n "$INPUT_TAG" ]; then
+            if [ "$VERSION" != "$TAURI_VERSION" ]; then
+              echo "::error file=src-tauri/tauri.conf.json::发布版本 (${VERSION}，来自 ${SAFE_TAG}) 与 src-tauri/tauri.conf.json 中的 version (${TAURI_VERSION}) 不一致！继续发布会导致客户端陷入无限更新循环。"
+              exit 1
+            fi
+            if [ "$PKG_VERSION" != "$TAURI_VERSION" ] || [ "$CARGO_VERSION" != "$TAURI_VERSION" ]; then
+              echo "::error::版本不同步：tauri.conf.json=${TAURI_VERSION}, package.json=${PKG_VERSION}, Cargo.toml=${CARGO_VERSION}"
+              exit 1
+            fi
+          fi
+
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            echo "::error::解析出的版本号 '${VERSION}' 不是合法的 SemVer（来自 tag='${SAFE_TAG}'）"
+            exit 1
+          fi
+
+          echo "tag=$SAFE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "updater_signing=$UPDATER_SIGNING" >> "$GITHUB_OUTPUT"
+          echo "✅ Preflight passed: tag=$SAFE_TAG, version=$VERSION, updater_signing=$UPDATER_SIGNING"
+
+  build-windows:
+    name: Build Windows x64 (NSIS + MSI)
+    needs: preflight
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup pnpm
+        shell: bash
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          corepack enable
+          corepack install
+          node --version
+          pnpm --version
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: zhudong-win-x64
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare Tauri signing key
+        if: needs.preflight.outputs.updater_signing == 'true'
+        uses: ./.github/actions/prepare-tauri-signing-key
+        with:
+          private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Build Windows x64 NSIS & MSI installers
+        shell: pwsh
+        env:
+          UPDATER_SIGNING: ${{ needs.preflight.outputs.updater_signing }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $extraArgs = @()
+          if ($env:UPDATER_SIGNING -eq 'true') {
+            $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-updater-enable.json'
+            '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Path $overridePath -Encoding UTF8
+            $extraArgs += @('--config', $overridePath)
+          }
+          $tauriArgs = @('tauri', 'build', '--bundles', 'nsis,msi') + $extraArgs
+          pnpm @tauriArgs
+
+      - name: Prepare Windows release assets
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          UPDATER_SIGNING: ${{ needs.preflight.outputs.updater_signing }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          $VER = $env:RELEASE_VERSION
+          $targetRoot = 'src-tauri/target/release'
+
+          # 1) NSIS 安装包 (*-setup.exe) + 可选 .sig
+          $nsis = Get-ChildItem -Path (Join-Path $targetRoot 'bundle/nsis') -Recurse -Filter '*-setup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $nsis) {
+            throw "No Windows NSIS *-setup.exe installer found under $targetRoot/bundle/nsis"
+          }
+          $nsisDest = "ZhudongAI-Setup-${VER}.exe"
+          Copy-Item $nsis.FullName (Join-Path release-assets $nsisDest)
+          Write-Host "✅ NSIS installer ready: $nsisDest"
+
+          $nsisSig = "$($nsis.FullName).sig"
+          if (Test-Path $nsisSig) {
+            Copy-Item $nsisSig (Join-Path release-assets "$nsisDest.sig")
+            Write-Host "✅ NSIS updater signature ready: $nsisDest.sig"
+          } elseif ($env:UPDATER_SIGNING -eq 'true') {
+            throw "Updater signing enabled, but NSIS signature missing: $nsisSig"
+          }
+
+          # 2) MSI 安装包 (*.msi) + REBOOT=ReallySuppress 校验 + 可选 .sig
+          $msi = Get-ChildItem -Path (Join-Path $targetRoot 'bundle/msi') -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $msi) {
+            throw "No Windows MSI installer found under $targetRoot/bundle/msi"
+          }
+
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msi.FullName, 0))
+          $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @('SELECT `Value` FROM `Property` WHERE `Property`=''REBOOT'''))
+          $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
+          $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+          $reboot = if ($null -ne $record) { $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1) } else { $null }
+          $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) | Out-Null
+          if ($reboot -ne 'ReallySuppress') {
+            throw "MSI Property table must set REBOOT=ReallySuppress (found: '$reboot')"
+          }
+          Write-Host "✅ MSI REBOOT property verified: $reboot"
+
+          $msiDest = "ZhudongAI-Setup-${VER}.msi"
+          Copy-Item $msi.FullName (Join-Path release-assets $msiDest)
+          Write-Host "✅ MSI installer ready: $msiDest"
+
+          $msiSig = "$($msi.FullName).sig"
+          if (Test-Path $msiSig) {
+            Copy-Item $msiSig (Join-Path release-assets "$msiDest.sig")
+            Write-Host "✅ MSI updater signature ready: $msiDest.sig"
+          } elseif ($env:UPDATER_SIGNING -eq 'true') {
+            throw "Updater signing enabled, but MSI signature missing: $msiSig"
+          }
+
+          # 3) 绿色便携版 (.zip)
+          $exePath = @(
+            'src-tauri/target/release/zhudong-manager.exe',
+            'src-tauri/target/x86_64-pc-windows-msvc/release/zhudong-manager.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($null -eq $exePath) {
+            $fallbackExe = Get-ChildItem -Path 'src-tauri/target' -Recurse -Filter 'zhudong-manager.exe' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'release' } | Select-Object -First 1
+            if ($null -ne $fallbackExe) {
+              $exePath = $fallbackExe.FullName
+            }
+          }
+
+          if ($null -eq $exePath) {
+            throw 'Portable exe not found (expected zhudong-manager.exe under src-tauri/target/release)'
+          }
+
+          $portableDir = 'release-assets/ZhudongAI-Portable'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exePath (Join-Path $portableDir 'zhudong-manager.exe')
+          @(
+            '# Zhudong AI Manager portable build marker',
+            'portable=true'
+          ) | Set-Content -Path (Join-Path $portableDir 'portable.ini') -Encoding UTF8
+          $portableZip = "release-assets/ZhudongAI-Portable-${VER}.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $portableZip -Force
+          Remove-Item -Recurse -Force $portableDir
+          Write-Host "✅ Windows portable zip ready: $portableZip"
+
+          Get-ChildItem release-assets | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhudong-assets-windows-x64
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch_label }})
+    needs: preflight
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: aarch64
+            asset_arch: AppleSilicon
+          - target: x86_64-apple-darwin
+            arch_label: x86_64
+            asset_arch: Intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup pnpm
+        shell: bash
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          corepack enable
+          corepack install
+          node --version
+          pnpm --version
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: zhudong-macos-${{ matrix.arch_label }}
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare Tauri signing key
+        if: needs.preflight.outputs.updater_signing == 'true'
+        uses: ./.github/actions/prepare-tauri-signing-key
+        with:
+          private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Import optional Apple signing certificate
+        id: apple-sign
+        shell: bash
+        env:
+          APPLE_CERT_B64: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_CERT_B64" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ 未配置 APPLE_CERTIFICATE，将以 ad-hoc 签名构建 macOS 应用"
+            exit 0
+          fi
+
+          umask 077
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
+          printf '%s' "$APPLE_CERT_B64" | (base64 --decode 2>/dev/null || base64 -D) > "$CERT_PATH"
+
+          ORIGINAL_DEFAULT_KEYCHAIN=$(security default-keychain -d user | tr -d '"' | xargs)
+          echo "ORIGINAL_DEFAULT_KEYCHAIN=$ORIGINAL_DEFAULT_KEYCHAIN" >> "$GITHUB_ENV"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/zhudong-build.keychain-db"
+          KC_PASS="${KEYCHAIN_PASSWORD:-$(openssl rand -hex 24)}"
+          echo "::add-mask::$KC_PASS"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERT_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | grep "Developer ID Application" | grep -oE '"[^"]+"' | head -1 | tr -d '"')
+          rm -f "$CERT_PATH"
+
+          if [ -z "$IDENTITY" ]; then
+            echo "❌ 未找到 Developer ID Application 证书身份" >&2
+            exit 1
+          fi
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "✅ 已导入 Apple 签名证书: $IDENTITY"
+
+      - name: Build macOS app (${{ matrix.target }})
+        shell: bash
+        timeout-minutes: 60
+        env:
+          CI: 'true'
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
+          UPDATER_SIGNING: ${{ needs.preflight.outputs.updater_signing }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          export LANG=en_US.UTF-8
+          export LC_ALL=en_US.UTF-8
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ -n "${_APPLE_ID:-}" ] && [ -n "${_APPLE_PASSWORD:-}" ] && [ -n "${_APPLE_TEAM_ID:-}" ]; then
+            export APPLE_ID="$_APPLE_ID"
+            export APPLE_PASSWORD="$_APPLE_PASSWORD"
+            export APPLE_TEAM_ID="$_APPLE_TEAM_ID"
+            echo "✅ 已启用 Apple 公证环境变量"
+          else
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID || true
+          fi
+          EXTRA_ARGS=()
+          if [ "$UPDATER_SIGNING" = "true" ]; then
+            OVERRIDE_PATH="$RUNNER_TEMP/tauri-updater-enable.json"
+            printf '{"bundle":{"createUpdaterArtifacts":true}}\n' > "$OVERRIDE_PATH"
+            EXTRA_ARGS+=(--config "$OVERRIDE_PATH")
+          fi
+          pnpm tauri build --target "${{ matrix.target }}" --bundles app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
+      - name: Prepare macOS release assets
+        shell: bash
+        env:
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch_label }}
+          ASSET_ARCH: ${{ matrix.asset_arch }}
+          UPDATER_SIGNING: ${{ needs.preflight.outputs.updater_signing }}
+        run: |
+          set -euo pipefail
+          export LANG=en_US.UTF-8
+          export LC_ALL=en_US.UTF-8
+          mkdir -p release-assets
+
+          VER="$RELEASE_VERSION"
+          BUNDLE_ROOT="src-tauri/target/${TARGET}/release/bundle"
+
+          APP_PATH=$(find "${BUNDLE_ROOT}/macos" -maxdepth 1 -name "*.app" -type d | head -1 || true)
+          if [ -z "$APP_PATH" ]; then
+            echo "❌ 未在 ${BUNDLE_ROOT}/macos 找到 .app 产物" >&2
+            exit 1
+          fi
+
+          # 1) 始终使用 hdiutil 稳定构建 .dmg 安装镜像（避免无头 Runner 上 Tauri bundle_dmg.sh 因中文卷名/Finder 失败）
+          NEW_DMG="ZhudongAI-${VER}-macOS-${ASSET_ARCH}.dmg"
+          DMG_STAGE_DIR="$RUNNER_TEMP/dmg-stage-${ARCH}"
+          rm -rf "$DMG_STAGE_DIR"
+          mkdir -p "$DMG_STAGE_DIR"
+          ditto "$APP_PATH" "$DMG_STAGE_DIR/$(basename "$APP_PATH")"
+          ln -s /Applications "$DMG_STAGE_DIR/Applications"
+          hdiutil create \
+            -volname "诛冬AI管家" \
+            -srcfolder "$DMG_STAGE_DIR" \
+            -ov \
+            -format UDZO \
+            "release-assets/$NEW_DMG"
+          rm -rf "$DMG_STAGE_DIR"
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" "release-assets/$NEW_DMG"
+          fi
+          echo "✅ macOS DMG ready: $NEW_DMG"
+
+          # 2) .app.tar.gz（Tauri 自动更新产物 / 免 DMG 解压包）
+          TAR_GZ=$(find "${BUNDLE_ROOT}/macos" -maxdepth 1 -name "*.app.tar.gz" -type f 2>/dev/null | head -1 || true)
+          NEW_TAR_GZ="ZhudongAI-${VER}-macOS-${ASSET_ARCH}.app.tar.gz"
+          if [ -n "$TAR_GZ" ]; then
+            cp "$TAR_GZ" "release-assets/$NEW_TAR_GZ"
+            if [ -f "${TAR_GZ}.sig" ]; then
+              cp "${TAR_GZ}.sig" "release-assets/${NEW_TAR_GZ}.sig"
+              echo "✅ macOS updater signature ready: ${NEW_TAR_GZ}.sig"
+            elif [ "$UPDATER_SIGNING" = "true" ]; then
+              echo "❌ 已开启更新签名，但缺失签名文件: ${TAR_GZ}.sig" >&2
+              exit 1
+            fi
+          else
+            if [ "$UPDATER_SIGNING" = "true" ]; then
+              echo "❌ 已开启更新签名，但未生成 .app.tar.gz" >&2
+              exit 1
+            fi
+            COPYFILE_DISABLE=1 tar -czf "release-assets/$NEW_TAR_GZ" -C "${BUNDLE_ROOT}/macos" "$(basename "$APP_PATH")"
+          fi
+          echo "✅ macOS app.tar.gz ready: $NEW_TAR_GZ"
+
+          ls -lh release-assets
+
+      - name: Clean up temporary Apple keychain
+        if: always() && steps.apple-sign.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          if [ -n "${ORIGINAL_DEFAULT_KEYCHAIN:-}" ]; then
+            security default-keychain -s "$ORIGINAL_DEFAULT_KEYCHAIN" || true
+          fi
+          if [ -f "$RUNNER_TEMP/zhudong-build.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/zhudong-build.keychain-db" || true
+          fi
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhudong-assets-macos-${{ matrix.arch_label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Assemble Manifest & Publish Release
+    runs-on: ubuntu-latest
+    needs: [preflight, build-windows, build-macos]
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zhudong-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and Tauri updater manifests (latest.json)
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          UPDATER_SIGNING: ${{ needs.preflight.outputs.updater_signing }}
+          NGINX_BASE_URL: ${{ inputs.updater_base_url || 'https://zzz.wbzai.cn/client' }}
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            shopt -s nullglob
+            sum_files=(*.exe *.msi *.zip *.dmg *.tar.gz)
+            if [ ${#sum_files[@]} -gt 0 ]; then
+              sha256sum "${sum_files[@]}" > SHA256SUMS.txt
+            else
+              : > SHA256SUMS.txt
+            fi
+          )
+          cat release-assets/SHA256SUMS.txt
+
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const assetsDir = 'release-assets';
+          const repo = process.env.REPO;
+          const tag = process.env.TAG;
+          const version = process.env.VERSION;
+          const updaterSigning = process.env.UPDATER_SIGNING === 'true';
+          const rawNginxBase = (process.env.NGINX_BASE_URL || 'https://zzz.wbzai.cn/client').trim();
+          const nginxBase = rawNginxBase.replace(/\/+$/, '');
+          const nginxBaseRe = /^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._/-]*)?$/;
+          if (!nginxBaseRe.test(nginxBase) || nginxBase.includes('..')) {
+            console.error(`::error::非法的 NGINX_BASE_URL: '${rawNginxBase}'（必须匹配 ^https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._/-]*)?$）`);
+            process.exit(1);
+          }
+          const ghBase = `https://github.com/${repo}/releases/download/${tag}`;
+
+          const files = fs.readdirSync(assetsDir);
+          const sigFiles = files.filter((f) => f.endsWith('.sig'));
+
+          if (sigFiles.length === 0) {
+            if (updaterSigning) {
+              console.error('::error::UPDATER_SIGNING=true，但未找到任何 .sig 签名文件，拒绝发布残缺更新清单。');
+              process.exit(1);
+            }
+            console.log('ℹ️ 未发现 .sig 签名文件（未配置 TAURI_SIGNING_PRIVATE_KEY），跳过 latest.json 生成。');
+            process.exit(0);
+          }
+
+          const readSig = (assetName) => {
+            const p = path.join(assetsDir, `${assetName}.sig`);
+            return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim() : null;
+          };
+
+          const findAsset = (suffix) => files.find((f) => f.endsWith(suffix) && !f.endsWith('.sig'));
+
+          const winNsis = findAsset(`-Setup-${version}.exe`) || findAsset('.exe');
+          const winMsi = findAsset(`-Setup-${version}.msi`) || findAsset('.msi');
+          const macArm = findAsset('-macOS-AppleSilicon.app.tar.gz');
+          const macX64 = findAsset('-macOS-Intel.app.tar.gz');
+
+          const buildManifest = (baseUrl) => {
+            const platforms = {};
+
+            if (winNsis && readSig(winNsis)) {
+              const entry = { signature: readSig(winNsis), url: `${baseUrl}/${winNsis}` };
+              platforms['windows-x86_64-nsis'] = entry;
+              platforms['windows-x86_64'] = entry;
+            }
+            if (winMsi && readSig(winMsi)) {
+              const entry = { signature: readSig(winMsi), url: `${baseUrl}/${winMsi}` };
+              platforms['windows-x86_64-msi'] = entry;
+              if (!platforms['windows-x86_64']) {
+                platforms['windows-x86_64'] = entry;
+              }
+            }
+            if (macArm && readSig(macArm)) {
+              platforms['darwin-aarch64'] = {
+                signature: readSig(macArm),
+                url: `${baseUrl}/${macArm}`,
+              };
+            }
+            if (macX64 && readSig(macX64)) {
+              platforms['darwin-x86_64'] = {
+                signature: readSig(macX64),
+                url: `${baseUrl}/${macX64}`,
+              };
+            }
+
+            return {
+              version,
+              notes: `诛冬AI管家 ${tag} 正式发布`,
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+          };
+
+          const ghManifest = buildManifest(ghBase);
+          const nginxManifest = buildManifest(`${nginxBase}/${tag}`);
+
+          if (updaterSigning) {
+            const expectedPlatforms = [
+              'windows-x86_64-nsis',
+              'windows-x86_64-msi',
+              'darwin-aarch64',
+              'darwin-x86_64',
+            ];
+            const missingPlatforms = expectedPlatforms.filter((p) => !ghManifest.platforms[p]);
+            if (missingPlatforms.length > 0) {
+              console.error(
+                `::error::UPDATER_SIGNING=true，但 latest.json 缺少必需平台条目: ${missingPlatforms.join(', ')}`,
+              );
+              process.exit(1);
+            }
+          }
+
+          fs.writeFileSync(
+            path.join(assetsDir, 'latest.json'),
+            `${JSON.stringify(ghManifest, null, 2)}\n`,
+          );
+          fs.writeFileSync(
+            path.join(assetsDir, 'latest-nginx.json'),
+            `${JSON.stringify(nginxManifest, null, 2)}\n`,
+          );
+
+          console.log('✅ Generated release-assets/latest.json (GitHub Releases):');
+          console.log(JSON.stringify(ghManifest, null, 2));
+          console.log('✅ Generated release-assets/latest-nginx.json (Nginx /client/):');
+          console.log(JSON.stringify(nginxManifest, null, 2));
+          EOF
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhudong-release-bundle-${{ needs.preflight.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: >-
+          (github.event_name == 'push' && github.ref_type == 'tag') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: 诛冬AI管家 ${{ needs.preflight.outputs.tag }}
+          draft: false
+          prerelease: false
+          body: |
+            ## 诛冬AI管家 ${{ needs.preflight.outputs.tag }}
+
+            **诛冬API 桌面端一体化 AI 编程工具管家** · 官网：[https://zzz.wbzai.cn](https://zzz.wbzai.cn)
+
+            ### 下载安装包
+
+            - **Windows x64（推荐 NSIS 安装版）**：`ZhudongAI-Setup-${{ needs.preflight.outputs.version }}.exe`
+            - **Windows x64（MSI 安装版）**：`ZhudongAI-Setup-${{ needs.preflight.outputs.version }}.msi`
+            - **Windows x64（免安装绿色版）**：`ZhudongAI-Portable-${{ needs.preflight.outputs.version }}.zip`
+            - **macOS Apple Silicon (M1/M2/M3/M4)**：`ZhudongAI-${{ needs.preflight.outputs.version }}-macOS-AppleSilicon.dmg`
+            - **macOS Intel (x86_64)**：`ZhudongAI-${{ needs.preflight.outputs.version }}-macOS-Intel.dmg`
+
+            > 说明：
+            > - `.app.tar.gz`、`.sig`、`latest.json` 为 Tauri 自动更新专用文件，普通用户无需手动下载。
+            > - `latest-nginx.json` 已预配置 `https://zzz.wbzai.cn/client/${{ needs.preflight.outputs.tag }}/...` 下载路径，可直接重命名为 `latest.json` 上传至官网 Nginx 静态目录。
+            > - 如 macOS 安装包未经过 Apple 公证、首次打开提示“已损坏”或“无法验证开发者”，请在终端执行：`xattr -cr /Applications/诛冬AI管家.app`。
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "zhudong-manager",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "诛冬AI管家",
+        "width": 1000,
+        "height": 650,
+        "minWidth": 900,
+        "minHeight": 600,
+        "visible": false,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "linux": {
+      "deb": {
+        "desktopTemplate": "desktop/cc-switch.desktop.hbs"
+      },
+      "rpm": {
+        "desktopTemplate": "desktop/cc-switch.desktop.hbs"
+      }
+    }
+  }
+}

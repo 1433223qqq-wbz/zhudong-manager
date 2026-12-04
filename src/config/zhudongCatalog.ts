@@ -1,0 +1,808 @@
+import type { AppId } from "@/lib/api/types";
+import type { ToolName } from "@/components/apps/useToolManagement";
+
+export const ZHUDONG_SITE_ORIGIN = "https://zzz.wbzai.cn";
+export const ZHUDONG_OPENAI_BASE = "https://zzz.wbzai.cn/v1";
+export const ZHUDONG_DOCS_URL = "https://zzz.wbzai.cn/docs";
+export const ZHUDONG_CONSOLE_URL = "https://zzz.wbzai.cn/console";
+export const ZHUDONG_TOPUP_URL = "https://zzz.wbzai.cn/console/topup";
+export const ZHUDONG_TOKEN_URL = "https://zzz.wbzai.cn/console/token";
+export const ZHUDONG_QQ_GROUP = "534440158";
+export const ZHUDONG_SHELL_STORAGE_KEY = "zhudong-shell-mode";
+
+export type ZhudongShellMode = "zhudong" | "expert";
+
+export interface ZhudongAppSpec {
+  id: AppId;
+  name: string;
+  shortName: string;
+  tagline: string;
+  protocol:
+    | "Anthropic 原生"
+    | "OpenAI Responses"
+    | "OpenAI 兼容"
+    | "Gemini 原生"
+    | "双协议";
+  endpoint: string;
+  endpointNote: string;
+  recommendedGroups: string[];
+  defaultModel: string;
+  suggestedModels: string[];
+  supportsOfficialSwitch: boolean;
+  supportsLocalProxy: boolean;
+  supportsTerminalLaunch: boolean;
+  toolName?: ToolName;
+  configPathHint: string;
+}
+
+export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    shortName: "Claude Code",
+    tagline:
+      "Anthropic 官方终端编码 Agent，支持 1M 上下文与最高 95% 提示词缓存",
+    protocol: "Anthropic 原生",
+    endpoint: ZHUDONG_SITE_ORIGIN,
+    endpointNote: "必须填写根域名，切勿追加 /v1（自动拼接 /v1/messages）",
+    recommendedGroups: [
+      "Claude Code官方纯血max-可外接",
+      "Claude Code官方纯血max",
+      "Claude Kiro 正价满智商",
+    ],
+    defaultModel: "claude-sonnet-5-5",
+    suggestedModels: [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-sonnet-4-6",
+      "claude-opus-4-6",
+      "claude-haiku-5-5",
+    ],
+    supportsOfficialSwitch: true,
+    supportsLocalProxy: true,
+    supportsTerminalLaunch: true,
+    toolName: "claude",
+    configPathHint: "~/.claude/settings.json",
+  },
+  {
+    id: "codex",
+    name: "Codex CLI",
+    shortName: "Codex",
+    tagline: "OpenAI 官方编程 Agent，走 /v1/responses 协议，擅长重构与测试修复",
+    protocol: "OpenAI Responses",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote:
+      "包含 /v1，自动配置 wire_api = responses 与 disable_response_storage",
+    recommendedGroups: [
+      "ChatGPT【企业】propmax",
+      "ChatGPT【企业】pro",
+      "ChatGPTpro",
+      "ChatGPT【特惠】",
+    ],
+    defaultModel: "gpt-6.2-astra",
+    suggestedModels: [
+      "gpt-6.2-astra",
+      "gpt-6-astra",
+      "gpt-6.2-sol",
+      "gpt-6-sol",
+      "gpt-5.6-sol",
+    ],
+    supportsOfficialSwitch: true,
+    supportsLocalProxy: true,
+    supportsTerminalLaunch: true,
+    toolName: "codex",
+    configPathHint: "~/.codex/config.toml",
+  },
+  {
+    id: "claude-desktop",
+    name: "Claude Desktop",
+    shortName: "Claude 桌面",
+    tagline: "桌面端 Claude 协作与 MCP 工作台，经本地路由无侵入桥接诛冬网关",
+    protocol: "Anthropic 原生",
+    endpoint: ZHUDONG_SITE_ORIGIN,
+    endpointNote: "切换配置后请彻底退出托盘再重开 Claude Desktop",
+    recommendedGroups: [
+      "Claude Code官方纯血max-可外接",
+      "Claude Code官方纯血max",
+      "Claude Kiro 正价满智商",
+    ],
+    defaultModel: "claude-sonnet-5-5",
+    suggestedModels: [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-haiku-5-5",
+    ],
+    supportsOfficialSwitch: true,
+    supportsLocalProxy: true,
+    supportsTerminalLaunch: false,
+    configPathHint: "Claude Desktop Managed Profile",
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    shortName: "OpenCode",
+    tagline:
+      "开源多协议终端编程 Agent，一份配置畅切 Anthropic 与 OpenAI 双通道",
+    protocol: "双协议",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "支持同时挂载 Anthropic 原生（根域名）与 OpenAI 兼容（/v1）",
+    recommendedGroups: [
+      "Claude Code官方纯血max-可外接",
+      "ChatGPT【企业】pro",
+      "deepseek",
+    ],
+    defaultModel: "claude-sonnet-5-5",
+    suggestedModels: [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "gpt-6.2-astra",
+      "deepseek-v4-pro",
+    ],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "opencode",
+    configPathHint: "~/.config/opencode/opencode.json",
+  },
+  {
+    id: "openclaw",
+    name: "OpenClaw",
+    shortName: "OpenClaw",
+    tagline: "本地 AI 助手与自动化工作流引擎，高频任务与多模型协作首选",
+    protocol: "OpenAI 兼容",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "推荐配合高性价比分组用于自动化与日常助理任务",
+    recommendedGroups: ["ChatGPT【企业】pro", "deepseek", "ChatGPT【特惠】"],
+    defaultModel: "gpt-6.2-sol",
+    suggestedModels: [
+      "gpt-6.2-sol",
+      "deepseek-v4-pro",
+      "claude-sonnet-5-5",
+      "kimi-k3.1-pro",
+    ],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "openclaw",
+    configPathHint: "~/.openclaw/openclaw.json",
+  },
+  {
+    id: "dsh",
+    name: "DeepSeek Harness",
+    shortName: "DeepSeek",
+    tagline: "DeepSeek 官方终端工具链，常驻 0.12x 低倍率或官 Key 峰谷优惠",
+    protocol: "OpenAI 兼容",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "推荐绑定 deepseek 或 deepseek官key 分组",
+    recommendedGroups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    defaultModel: "deepseek-v4-pro",
+    suggestedModels: ["deepseek-v4-pro", "deepseek-v4.1-flash"],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "dsh",
+    configPathHint: "~/.dsh/profiles",
+  },
+  {
+    id: "workbuddy",
+    name: "WorkBuddy",
+    shortName: "WorkBuddy",
+    tagline: "桌面端办公与代码协同助手，自定义模型统一由诛冬网关加速",
+    protocol: "OpenAI 兼容",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "自动写入 WorkBuddy models.json（端点到 /v1 结束）",
+    recommendedGroups: [
+      "ChatGPT【企业】pro",
+      "deepseek",
+      "GLM",
+      "Claude Code官方纯血max-可外接",
+    ],
+    defaultModel: "gpt-6.2-sol",
+    suggestedModels: [
+      "gpt-6.2-sol",
+      "deepseek-v4-pro",
+      "glm-5.3",
+      "claude-sonnet-5-5",
+    ],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    configPathHint: "~/.workbuddy/models.json",
+  },
+  {
+    id: "gemini",
+    name: "Gemini CLI",
+    shortName: "Gemini CLI",
+    tagline: "Google 终端多模态与代码工具，支持原生直连与本地路由接管",
+    protocol: "Gemini 原生",
+    endpoint: ZHUDONG_SITE_ORIGIN,
+    endpointNote:
+      "填写根域名（GOOGLE_GEMINI_BASE_URL），支持本地代理路由与一键切回官方登录",
+    recommendedGroups: ["default", "ChatGPT【特惠】", "deepseek"],
+    defaultModel: "gemini-2.5-pro",
+    suggestedModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    supportsOfficialSwitch: true,
+    supportsLocalProxy: true,
+    supportsTerminalLaunch: false,
+    toolName: "gemini",
+    configPathHint: "~/.gemini/settings.json",
+  },
+  {
+    id: "kimi",
+    name: "Kimi Code",
+    shortName: "Kimi Code",
+    tagline: "Moonshot 编码 CLI，高稳 kimi-k3 线路，超长上下文稳定输出",
+    protocol: "OpenAI 兼容",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "推荐绑定高稳kimi-k3分组调用 kimi-k3.1-pro / kimi-k3",
+    recommendedGroups: ["高稳kimi-k3", "deepseek"],
+    defaultModel: "kimi-k3.1-pro",
+    suggestedModels: ["kimi-k3.1-pro", "kimi-k3"],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "kimi",
+    configPathHint: "~/.kimi-code/config.toml",
+  },
+  {
+    id: "hermes",
+    name: "Hermes",
+    shortName: "Hermes",
+    tagline: "多步骤工具代理与记忆工作台，支持多厂商模型自由切换",
+    protocol: "OpenAI 兼容",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "写入 ~/.hermes/config.yaml，新开终端即可运行 hermes",
+    recommendedGroups: [
+      "ChatGPT【企业】pro",
+      "deepseek",
+      "Claude Code官方纯血max-可外接",
+    ],
+    defaultModel: "gpt-6.2-sol",
+    suggestedModels: ["gpt-6.2-sol", "deepseek-v4-pro", "claude-sonnet-5-5"],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "hermes",
+    configPathHint: "~/.hermes/config.yaml",
+  },
+  {
+    id: "pi",
+    name: "Pi",
+    shortName: "Pi",
+    tagline: "极简高效的终端编码 Agent，支持 Anthropic 与 OpenAI 双模式",
+    protocol: "双协议",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote:
+      "默认 OpenAI 兼容走 /v1，也可在专家模式切换 Anthropic 原生通道",
+    recommendedGroups: [
+      "Claude Code官方纯血max-可外接",
+      "deepseek",
+      "ChatGPT【企业】pro",
+    ],
+    defaultModel: "claude-sonnet-5-5",
+    suggestedModels: [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "deepseek-v4-pro",
+    ],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "pi",
+    configPathHint: "~/.pi/agent",
+  },
+  {
+    id: "omp",
+    name: "Oh My Pi",
+    shortName: "Oh My Pi",
+    tagline: "Pi 社区增强版，内置丰富自动化工作流与插件扩展",
+    protocol: "双协议",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote: "默认 OpenAI 兼容走 /v1，与 Pi 共享同类工作流配置，一键生效",
+    recommendedGroups: [
+      "Claude Code官方纯血max-可外接",
+      "deepseek",
+      "ChatGPT【企业】pro",
+    ],
+    defaultModel: "claude-sonnet-5-5",
+    suggestedModels: ["claude-sonnet-5-5", "deepseek-v4-pro", "gpt-6.2-sol"],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    toolName: "omp",
+    configPathHint: "~/.omp/agent",
+  },
+] as const;
+
+export const ZHUDONG_APP_MAP: Partial<Record<AppId, ZhudongAppSpec>> =
+  Object.fromEntries(ZHUDONG_APPS.map((app) => [app.id, app]));
+
+export interface FallbackGroupCatalogItem {
+  name: string;
+  ratioText: string;
+  numericRatio?: number;
+  note: string;
+  highlight: boolean;
+  category: "Claude" | "OpenAI" | "DeepSeek" | "国产模型" | "绘画";
+}
+
+export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
+  {
+    name: "Claude Code官方纯血max-可外接",
+    ratioText: "1.38x",
+    numericRatio: 1.38,
+    note: "官方满血号池，支持直接外接 Claude Code CLI / Agent 工具",
+    highlight: true,
+    category: "Claude",
+  },
+  {
+    name: "Claude Code官方纯血max",
+    ratioText: "按模型倍率",
+    note: "官方满血号池，支持 1M 上下文与最高 95% 提示词缓存",
+    highlight: true,
+    category: "Claude",
+  },
+  {
+    name: "Claude Kiro 正价满智商",
+    ratioText: "0.32x",
+    numericRatio: 0.32,
+    note: "Kiro 官号号池，稳定高缓存，长文叙事与日常开发高性价比",
+    highlight: false,
+    category: "Claude",
+  },
+  {
+    name: "ChatGPT【企业】propmax",
+    ratioText: "0.22x",
+    numericRatio: 0.22,
+    note: "ChatGPT 企业级满配线路，Codex CLI 主力首选",
+    highlight: true,
+    category: "OpenAI",
+  },
+  {
+    name: "ChatGPT【企业】pro",
+    ratioText: "0.20x",
+    numericRatio: 0.2,
+    note: "ChatGPT 企业线路，全模型稳定高并发输出",
+    highlight: false,
+    category: "OpenAI",
+  },
+  {
+    name: "ChatGPTpro",
+    ratioText: "0.16x",
+    numericRatio: 0.16,
+    note: "高性价比 ChatGPT Pro 线路",
+    highlight: false,
+    category: "OpenAI",
+  },
+  {
+    name: "ChatGPT【特惠】",
+    ratioText: "0.06x",
+    numericRatio: 0.06,
+    note: "超低倍率特惠体验线路，适合高频轻量问答",
+    highlight: true,
+    category: "OpenAI",
+  },
+  {
+    name: "GPT生图",
+    ratioText: "按次计费",
+    note: "单张约 ¥0.06–0.08，支持 gpt-image-2 / 2.5 / 2.6 系列",
+    highlight: false,
+    category: "绘画",
+  },
+  {
+    name: "deepseek",
+    ratioText: "0.12x",
+    numericRatio: 0.12,
+    note: "支持 DeepSeek 全系模型，常驻低倍率与高缓存命中",
+    highlight: true,
+    category: "DeepSeek",
+  },
+  {
+    name: "deepseek官key",
+    ratioText: "0.35x 低谷 / 0.7x 高峰",
+    numericRatio: 0.35,
+    note: "官方原生 Key，工作日峰谷自动切换，周末及节假日全天低谷",
+    highlight: false,
+    category: "DeepSeek",
+  },
+  {
+    name: "deepseek不限量卡专属",
+    ratioText: "套餐计费",
+    note: "配合 DeepSeek 不限量订阅卡专属通道",
+    highlight: false,
+    category: "DeepSeek",
+  },
+  {
+    name: "高稳kimi-k3",
+    ratioText: "0.12x",
+    numericRatio: 0.12,
+    note: "支持 kimi-k3 / kimi-k3.1-pro，超长上下文正常缓存",
+    highlight: false,
+    category: "国产模型",
+  },
+  {
+    name: "GLM",
+    ratioText: "0.12x",
+    numericRatio: 0.12,
+    note: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash 全系智谱模型",
+    highlight: false,
+    category: "国产模型",
+  },
+] as const;
+
+export interface FallbackModelCatalogItem {
+  id: string;
+  vendor: "Anthropic" | "OpenAI" | "DeepSeek" | "智谱 GLM" | "Moonshot Kimi";
+  protocol: string;
+  groups: readonly string[];
+  billing: "token" | "per_call" | "group";
+  inPrice: number;
+  outPrice: number;
+  tag: string;
+}
+
+export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
+  // Anthropic Claude (15)
+  {
+    id: "claude-opus-5-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 1.28,
+    outPrice: 6.4,
+    tag: "旗舰",
+  },
+  {
+    id: "claude-sonnet-5-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 0.64,
+    outPrice: 3.2,
+    tag: "热门",
+  },
+  {
+    id: "claude-sonnet-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 0.64,
+    outPrice: 3.2,
+    tag: "",
+  },
+  {
+    id: "claude-opus-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Kiro 正价满智商"],
+    billing: "token",
+    inPrice: 1.6,
+    outPrice: 8,
+    tag: "",
+  },
+  {
+    id: "claude-opus-4-8",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max"],
+    billing: "token",
+    inPrice: 1.6,
+    outPrice: 8,
+    tag: "",
+  },
+  {
+    id: "claude-opus-4-7",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max"],
+    billing: "token",
+    inPrice: 1.6,
+    outPrice: 8,
+    tag: "",
+  },
+  {
+    id: "claude-opus-4-6",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max"],
+    billing: "token",
+    inPrice: 1.6,
+    outPrice: 8,
+    tag: "",
+  },
+  {
+    id: "claude-opus-4-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max"],
+    billing: "token",
+    inPrice: 1.6,
+    outPrice: 8,
+    tag: "",
+  },
+  {
+    id: "claude-sonnet-4-6",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 0.96,
+    outPrice: 4.8,
+    tag: "推荐",
+  },
+  {
+    id: "claude-sonnet-4-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 0.96,
+    outPrice: 4.8,
+    tag: "",
+  },
+  {
+    id: "claude-haiku-5-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["default", "Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 0.032,
+    outPrice: 0.16,
+    tag: "极速",
+  },
+  {
+    id: "claude-haiku-4-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["default"],
+    billing: "token",
+    inPrice: 0.32,
+    outPrice: 1.6,
+    tag: "",
+  },
+  {
+    id: "claude-fable-5-2",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Kiro 正价满智商"],
+    billing: "token",
+    inPrice: 11.04,
+    outPrice: 55.2,
+    tag: "长文",
+  },
+  {
+    id: "claude-fable-5-1",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Kiro 正价满智商"],
+    billing: "token",
+    inPrice: 13.8,
+    outPrice: 69,
+    tag: "",
+  },
+  {
+    id: "claude-fable-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Kiro 正价满智商"],
+    billing: "token",
+    inPrice: 13.8,
+    outPrice: 69,
+    tag: "",
+  },
+  // OpenAI GPT & Image (13)
+  {
+    id: "gpt-6.2-sol",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPT【特惠】", "ChatGPTpro"],
+    billing: "token",
+    inPrice: 0.12,
+    outPrice: 0.6,
+    tag: "热门",
+  },
+  {
+    id: "gpt-6.2-astra",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPT【企业】propmax", "ChatGPT【企业】pro"],
+    billing: "token",
+    inPrice: 0.48,
+    outPrice: 2.4,
+    tag: "旗舰",
+  },
+  {
+    id: "gpt-6-astra",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPT【企业】pro", "ChatGPT【企业】propmax"],
+    billing: "token",
+    inPrice: 0.6,
+    outPrice: 3,
+    tag: "",
+  },
+  {
+    id: "gpt-6.1-sol",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPT【特惠】"],
+    billing: "token",
+    inPrice: 0.12,
+    outPrice: 0.6,
+    tag: "",
+  },
+  {
+    id: "gpt-6-sol",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPTpro"],
+    billing: "token",
+    inPrice: 0.12,
+    outPrice: 0.6,
+    tag: "",
+  },
+  {
+    id: "gpt-5.6-sol",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPTpro"],
+    billing: "token",
+    inPrice: 0.24,
+    outPrice: 1.2,
+    tag: "",
+  },
+  {
+    id: "gpt-5.6-terra",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["ChatGPT【特惠】"],
+    billing: "token",
+    inPrice: 0.12,
+    outPrice: 0.72,
+    tag: "",
+  },
+  {
+    id: "gpt-image-2.6-sunburst",
+    vendor: "OpenAI",
+    protocol: "OpenAI Images",
+    groups: ["GPT生图"],
+    billing: "per_call",
+    inPrice: 0.0635,
+    outPrice: 0,
+    tag: "生图",
+  },
+  {
+    id: "gpt-image-2.6-flare",
+    vendor: "OpenAI",
+    protocol: "OpenAI Images",
+    groups: ["GPT生图"],
+    billing: "per_call",
+    inPrice: 0.0635,
+    outPrice: 0,
+    tag: "生图",
+  },
+  {
+    id: "gpt-image-2.5-sunburst",
+    vendor: "OpenAI",
+    protocol: "OpenAI Images",
+    groups: ["GPT生图"],
+    billing: "per_call",
+    inPrice: 0.0635,
+    outPrice: 0,
+    tag: "生图",
+  },
+  {
+    id: "gpt-image-2.5-flare",
+    vendor: "OpenAI",
+    protocol: "OpenAI Images",
+    groups: ["GPT生图"],
+    billing: "per_call",
+    inPrice: 0.0635,
+    outPrice: 0,
+    tag: "生图",
+  },
+  {
+    id: "gpt-image-2.5",
+    vendor: "OpenAI",
+    protocol: "OpenAI Images",
+    groups: ["GPT生图"],
+    billing: "per_call",
+    inPrice: 0.0803,
+    outPrice: 0,
+    tag: "生图",
+  },
+  {
+    id: "gpt-image-2",
+    vendor: "OpenAI",
+    protocol: "OpenAI Images",
+    groups: ["GPT生图"],
+    billing: "per_call",
+    inPrice: 0.0635,
+    outPrice: 0,
+    tag: "生图",
+  },
+  // DeepSeek (2)
+  {
+    id: "deepseek-v4.1-flash",
+    vendor: "DeepSeek",
+    protocol: "OpenAI Chat",
+    groups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    billing: "group",
+    inPrice: 0,
+    outPrice: 0,
+    tag: "高速",
+  },
+  {
+    id: "deepseek-v4-pro",
+    vendor: "DeepSeek",
+    protocol: "OpenAI Chat",
+    groups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    billing: "token",
+    inPrice: 1.08,
+    outPrice: 3.24,
+    tag: "推理",
+  },
+  // Zhipu GLM (3)
+  {
+    id: "glm-5.3",
+    vendor: "智谱 GLM",
+    protocol: "OpenAI Chat",
+    groups: ["GLM"],
+    billing: "token",
+    inPrice: 0.96,
+    outPrice: 3.36,
+    tag: "国模",
+  },
+  {
+    id: "glm-5.2",
+    vendor: "智谱 GLM",
+    protocol: "OpenAI Chat",
+    groups: ["GLM"],
+    billing: "token",
+    inPrice: 0.96,
+    outPrice: 3.36,
+    tag: "",
+  },
+  {
+    id: "glm-5.3-flash",
+    vendor: "智谱 GLM",
+    protocol: "OpenAI Chat",
+    groups: ["GLM"],
+    billing: "token",
+    inPrice: 0.096,
+    outPrice: 0.336,
+    tag: "超值",
+  },
+  // Moonshot Kimi (2)
+  {
+    id: "kimi-k3",
+    vendor: "Moonshot Kimi",
+    protocol: "OpenAI Chat",
+    groups: ["高稳kimi-k3"],
+    billing: "token",
+    inPrice: 1.6,
+    outPrice: 8,
+    tag: "高稳",
+  },
+  {
+    id: "kimi-k3.1-pro",
+    vendor: "Moonshot Kimi",
+    protocol: "OpenAI Chat",
+    groups: ["高稳kimi-k3"],
+    billing: "token",
+    inPrice: 1.04,
+    outPrice: 5.44,
+    tag: "新",
+  },
+] as const;
+
+export function getGroupRatioBadge(
+  groupName: string | null | undefined,
+): string {
+  if (!groupName) return "默认分组";
+  const found = ZHUDONG_FALLBACK_GROUPS.find((g) => g.name === groupName);
+  return found?.ratioText ?? "标准倍率";
+}

@@ -1,0 +1,1875 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  ArrowUpCircle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  KeyRound,
+  Layers,
+  Loader2,
+  MessageCircle,
+  Plus,
+  PowerOff,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Wallet,
+  Zap,
+} from "lucide-react";
+import { toast } from "@/lib/toast";
+import type { AppId } from "@/lib/api/types";
+import { providersApi } from "@/lib/api/providers";
+import { settingsApi } from "@/lib/api/settings";
+import {
+  DEFAULT_QUOTA_PER_UNIT,
+  formatCny,
+  zhudongApi,
+  type ZhudongInjectRequest,
+  type ZhudongToken,
+} from "@/lib/api/zhudong";
+import {
+  getGroupRatioBadge,
+  ZHUDONG_APPS,
+  ZHUDONG_DOCS_URL,
+  ZHUDONG_FALLBACK_GROUPS,
+  ZHUDONG_FALLBACK_MODELS,
+  ZHUDONG_QQ_GROUP,
+  ZHUDONG_SITE_ORIGIN,
+  type ZhudongAppSpec,
+} from "@/config/zhudongCatalog";
+import {
+  useZhudongAppsSyncStatus,
+  useZhudongBatchInjectProviders,
+  useZhudongCreateToken,
+  useZhudongDeactivateProvider,
+  useZhudongDeleteToken,
+  useZhudongInjectProvider,
+  useZhudongPricing,
+  useZhudongSession,
+  useZhudongSwitchOfficial,
+  useZhudongTokens,
+} from "@/hooks/useZhudong";
+import { useAppMode } from "@/lib/query/proxy";
+import { useTrayAppPageSeen } from "@/hooks/useTrayNavigation";
+import { useStreamCheck } from "@/hooks/useStreamCheck";
+import {
+  isDesktopManagedTool,
+  toolDisplayName,
+  useToolManagement,
+} from "@/components/apps/useToolManagement";
+import { ToolUpgradeConfirmDialog } from "@/components/settings/ToolUpgradeConfirmDialog";
+import { AppPageHeader } from "@/components/shell/AppPageHeader";
+import { AppGlyph } from "@/components/shell/AppGlyph";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { copyText } from "@/lib/clipboard";
+import { isUpdateAvailable } from "@/lib/version";
+import { extractErrorMessage } from "@/utils/errorUtils";
+import { cn } from "@/lib/utils";
+
+interface MyAiAppsViewProps {
+  initialAppId?: AppId;
+  focusRequest?: { app: AppId; nonce: number } | null;
+  onFocusHandled?: () => void;
+  onOpenLogin: () => void;
+  onNavigateWallet: () => void;
+  onNavigateTools: () => void;
+}
+
+const FLAGSHIP_APP_IDS: AppId[] = ZHUDONG_APPS.map((a) => a.id);
+const STREAM_CHECK_UNSUPPORTED_APPS = new Set<AppId>([
+  "dsh",
+  "workbuddy",
+  "kimi",
+]);
+
+function isRecommendedGroup(
+  group: string | null | undefined,
+  app: ZhudongAppSpec,
+): boolean {
+  if (!group) return false;
+  return app.recommendedGroups.includes(group);
+}
+
+function deriveApiFormat(appId: AppId, model: string): string {
+  const lower = model.trim().toLowerCase();
+  if (appId === "claude" || appId === "claude-desktop") {
+    return lower.startsWith("claude-") || lower.startsWith("claude")
+      ? "anthropic"
+      : "openai_chat";
+  }
+  if (appId === "codex") {
+    if (lower.startsWith("claude")) return "anthropic";
+    if (
+      lower.startsWith("gpt") ||
+      lower.startsWith("o1") ||
+      lower.startsWith("o3") ||
+      lower.startsWith("o4")
+    ) {
+      return "openai_responses";
+    }
+    return "openai_chat";
+  }
+  if (appId === "gemini") {
+    return lower.startsWith("gemini") ? "gemini_native" : "openai_chat";
+  }
+  return "openai_chat";
+}
+
+export function MyAiAppsView({
+  initialAppId,
+  focusRequest,
+  onFocusHandled,
+  onOpenLogin,
+  onNavigateWallet,
+  onNavigateTools,
+}: MyAiAppsViewProps) {
+  const [selectedAppId, setSelectedAppId] = useState<AppId>(() => {
+    const candidate = focusRequest?.app ?? initialAppId;
+    return candidate && FLAGSHIP_APP_IDS.includes(candidate)
+      ? candidate
+      : "claude";
+  });
+
+  const onFocusHandledRef = useRef(onFocusHandled);
+  onFocusHandledRef.current = onFocusHandled;
+
+  useEffect(() => {
+    if (initialAppId && FLAGSHIP_APP_IDS.includes(initialAppId)) {
+      setSelectedAppId(initialAppId);
+    }
+  }, [initialAppId]);
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    if (FLAGSHIP_APP_IDS.includes(focusRequest.app)) {
+      setSelectedAppId(focusRequest.app);
+    }
+    onFocusHandledRef.current?.();
+  }, [focusRequest]);
+
+  useTrayAppPageSeen(selectedAppId);
+
+  const selectedApp = useMemo(
+    () => ZHUDONG_APPS.find((a) => a.id === selectedAppId) ?? ZHUDONG_APPS[0],
+    [selectedAppId],
+  );
+
+  const sessionQuery = useZhudongSession();
+  const session = sessionQuery.data;
+  const isAuthenticated = Boolean(session?.authenticated);
+  const isAccountLoggedIn =
+    isAuthenticated &&
+    (session?.authMode === "web_session" ||
+      session?.authMode === "access_token");
+  const isApiKeyMode = isAuthenticated && session?.authMode === "api_key";
+
+  // Standardized 1-based pagination matching Rust zhudong_list_tokens
+  const tokensQuery = useZhudongTokens({
+    page: 1,
+    size: 100,
+    enabled: isAuthenticated,
+  });
+  const syncStatusQuery = useZhudongAppsSyncStatus(FLAGSHIP_APP_IDS);
+  const pricingQuery = useZhudongPricing(true);
+
+  const createTokenMutation = useZhudongCreateToken();
+  const deleteTokenMutation = useZhudongDeleteToken();
+  const injectMutation = useZhudongInjectProvider();
+  const batchInjectMutation = useZhudongBatchInjectProviders();
+  const switchOfficialMutation = useZhudongSwitchOfficial();
+  const deactivateMutation = useZhudongDeactivateProvider();
+
+  const {
+    toolVersionByName,
+    installReports,
+    busyTools,
+    toolProgress,
+    pendingUpgrade,
+    handleRunToolAction,
+    handleConfirmUpgrade,
+    handleCancelUpgrade,
+  } = useToolManagement(undefined, { autoCheckVersions: false });
+
+  const { checkProvider, isChecking } = useStreamCheck(selectedAppId);
+
+  const [selectedModels, setSelectedModels] = useState<Record<string, string>>(
+    {},
+  );
+  const [proxyModeByApp, setProxyModeByApp] = useState<
+    Partial<Record<AppId, boolean>>
+  >({});
+
+  // Create Token modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newTokenName, setNewTokenName] = useState("");
+  const [newTokenGroup, setNewTokenGroup] = useState<string>(
+    selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name,
+  );
+  const [newTokenUnlimited, setNewTokenUnlimited] = useState(true);
+  const [newTokenBudgetCny, setNewTokenBudgetCny] = useState("20");
+  const [injectAfterCreate, setInjectAfterCreate] = useState(true);
+
+  // Batch inject modal state
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchSelectedApps, setBatchSelectedApps] = useState<AppId[]>([
+    "claude",
+    "codex",
+    "opencode",
+    "dsh",
+  ]);
+  const [batchTokenByApp, setBatchTokenByApp] = useState<
+    Partial<Record<AppId, number>>
+  >({});
+
+  const [deleteTarget, setDeleteTarget] = useState<ZhudongToken | null>(null);
+  const [injectingKey, setInjectingKey] = useState<string | null>(null);
+  const [deactivatingKey, setDeactivatingKey] = useState<string | null>(null);
+  const [quickCreating, setQuickCreating] = useState(false);
+  const [launchingTerminal, setLaunchingTerminal] = useState(false);
+  const [probingGateway, setProbingGateway] = useState(false);
+
+  // Clear per-account ephemeral selections and targets whenever user / auth state changes
+  useEffect(() => {
+    setSelectedModels({});
+    setDeleteTarget(null);
+    setBatchTokenByApp({});
+  }, [
+    session?.authenticated,
+    session?.authMode,
+    session?.user?.id,
+    session?.quickApiKeyMasked,
+  ]);
+
+  const quotaPerUnit = session?.quotaPerUnit ?? DEFAULT_QUOTA_PER_UNIT;
+
+  const syncByApp = useMemo(() => {
+    const map = new Map<
+      AppId,
+      NonNullable<typeof syncStatusQuery.data>[number]
+    >();
+    for (const item of syncStatusQuery.data ?? []) {
+      map.set(item.app, item);
+    }
+    return map;
+  }, [syncStatusQuery.data]);
+
+  const currentAppSync = syncByApp.get(selectedAppId);
+
+  const availableGroups = useMemo(() => {
+    const names = new Set<string>();
+    const list: { name: string; ratioText: string }[] = [];
+    for (const g of ZHUDONG_FALLBACK_GROUPS) {
+      names.add(g.name);
+      list.push({ name: g.name, ratioText: g.ratioText });
+    }
+    for (const g of pricingQuery.data?.groups ?? []) {
+      if (g.name && !names.has(g.name)) {
+        names.add(g.name);
+        list.push({
+          name: g.name,
+          ratioText:
+            g.ratioLabel ||
+            (typeof g.ratio === "number" ? `${g.ratio}x` : "标准倍率"),
+        });
+      }
+    }
+    return list;
+  }, [pricingQuery.data?.groups]);
+
+  const getModelOptionsFor = (app: ZhudongAppSpec, group?: string | null) => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (id: string) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    };
+    // Exact group match FIRST so the selected group's models take priority over app defaults
+    if (group) {
+      for (const m of pricingQuery.data?.models ?? []) {
+        if (m.groups.includes(group)) {
+          pushUnique(m.id);
+        }
+      }
+      for (const m of ZHUDONG_FALLBACK_MODELS) {
+        if (m.groups.includes(group)) {
+          pushUnique(m.id);
+        }
+      }
+    }
+    const groupMatchedCount = ordered.length;
+    if (groupMatchedCount > 0) {
+      const defaultIdx = ordered.indexOf(app.defaultModel);
+      if (defaultIdx > 0) {
+        ordered.splice(defaultIdx, 1);
+        ordered.unshift(app.defaultModel);
+      }
+    }
+    for (const id of app.suggestedModels) {
+      pushUnique(id);
+    }
+    if (groupMatchedCount === 0) {
+      const defaultIdx = ordered.indexOf(app.defaultModel);
+      if (defaultIdx > 0) {
+        ordered.splice(defaultIdx, 1);
+        ordered.unshift(app.defaultModel);
+      }
+    }
+    return ordered;
+  };
+
+  const getSelectedModelForCard = (
+    cardKey: string,
+    app: ZhudongAppSpec,
+    group?: string | null,
+  ) => {
+    const options = getModelOptionsFor(app, group);
+    const chosen = selectedModels[cardKey];
+    if (chosen && options.includes(chosen)) return chosen;
+    return options[0] ?? app.defaultModel;
+  };
+
+  const getExpectedProviderIdForToken = (token: ZhudongToken): string => {
+    return token.id > 0
+      ? `zhudong-tok-${token.id}`
+      : `zhudong-quick-${selectedApp.id}`;
+  };
+
+  const isTokenActiveInCurrentApp = (token: ZhudongToken): boolean => {
+    if (!currentAppSync?.isActive) return false;
+    const expectedId = getExpectedProviderIdForToken(token);
+    if (currentAppSync.activeProviderId === expectedId) return true;
+    return currentAppSync.zhudongProviders.some(
+      (p) => p.id === expectedId && (p.isActive || p.inLiveConfig),
+    );
+  };
+
+  const sortedTokens = useMemo(() => {
+    const raw = tokensQuery.data?.items ?? [];
+    return [...raw].sort((a, b) => {
+      const aRec = isRecommendedGroup(a.group, selectedApp) ? 1 : 0;
+      const bRec = isRecommendedGroup(b.group, selectedApp) ? 1 : 0;
+      if (aRec !== bRec) return bRec - aRec;
+      const aEnabled = a.status === 1 ? 1 : 0;
+      const bEnabled = b.status === 1 ? 1 : 0;
+      if (aEnabled !== bEnabled) return bEnabled - aEnabled;
+      return b.id - a.id;
+    });
+  }, [tokensQuery.data?.items, selectedApp]);
+
+  const enabledTokens = useMemo(
+    () => sortedTokens.filter((tok) => tok.status === 1),
+    [sortedTokens],
+  );
+
+  const hasDisplayedActiveToken =
+    isAuthenticated &&
+    !tokensQuery.isError &&
+    sortedTokens.some((token) => isTokenActiveInCurrentApp(token));
+
+  const displayedProviderIds = useMemo(
+    () =>
+      new Set(
+        sortedTokens.map((token) =>
+          token.id > 0
+            ? `zhudong-tok-${token.id}`
+            : `zhudong-quick-${selectedApp.id}`,
+        ),
+      ),
+    [sortedTokens, selectedApp.id],
+  );
+
+  const hasUnmatchedActiveZhudongProvider = (() => {
+    if (!currentAppSync?.isActive) return false;
+    const activeProviders = currentAppSync.zhudongProviders.filter(
+      (p) => p.isActive || p.inLiveConfig,
+    );
+    if (activeProviders.length > 0) {
+      return activeProviders.some((p) => !displayedProviderIds.has(p.id));
+    }
+    if (currentAppSync.activeProviderId) {
+      return !displayedProviderIds.has(currentAppSync.activeProviderId);
+    }
+    return !hasDisplayedActiveToken;
+  })();
+
+  const showTopDeactivateButton =
+    Boolean(currentAppSync?.isActive) &&
+    (!isAuthenticated ||
+      tokensQuery.isError ||
+      (!tokensQuery.isLoading &&
+        (selectedApp.supportsOfficialSwitch
+          ? !hasDisplayedActiveToken
+          : hasUnmatchedActiveZhudongProvider)));
+
+  const currentAppActionPrefix = `${selectedApp.id}:`;
+  const anyActionPendingCurrentApp =
+    Boolean(injectingKey?.startsWith(currentAppActionPrefix)) ||
+    Boolean(deactivatingKey?.startsWith(currentAppActionPrefix)) ||
+    quickCreating ||
+    switchOfficialMutation.isPending;
+
+  const primaryRecommendedGroup =
+    selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name;
+
+  const hasRecommendedGroupToken = useMemo(() => {
+    return enabledTokens.some((tok) =>
+      isRecommendedGroup(tok.group, selectedApp),
+    );
+  }, [enabledTokens, selectedApp]);
+
+  const selectedToolInfo = selectedApp.toolName
+    ? toolVersionByName.get(selectedApp.toolName)
+    : undefined;
+  const selectedToolInstalled = Boolean(
+    (selectedToolInfo?.version && !selectedToolInfo.installed_but_broken) ||
+      (!selectedToolInfo?.installed_but_broken &&
+        selectedApp.toolName &&
+        (installReports?.[selectedApp.toolName]?.installs.length ?? 0) > 0),
+  );
+  const selectedToolDesktopManaged = Boolean(
+    selectedApp.toolName &&
+      isDesktopManagedTool(selectedApp.toolName, installReports),
+  );
+  const selectedToolNodeGap = selectedToolInfo?.update_blocked_by_node ?? null;
+  const selectedToolUpdatable = Boolean(
+    selectedToolInstalled &&
+      !selectedToolDesktopManaged &&
+      !selectedToolNodeGap &&
+      selectedToolInfo?.version &&
+      selectedToolInfo.latest_version &&
+      isUpdateAvailable(
+        selectedToolInfo.version,
+        selectedToolInfo.latest_version,
+      ),
+  );
+  const selectedToolBusyAction = selectedApp.toolName
+    ? busyTools.get(selectedApp.toolName)
+    : undefined;
+  const selectedToolProgress = selectedApp.toolName
+    ? toolProgress.get(selectedApp.toolName)
+    : undefined;
+  const selectedToolProgressLine =
+    selectedToolProgress?.stage === "running"
+      ? selectedToolProgress.line
+      : undefined;
+  const showSelectedToolProgress =
+    Boolean(selectedToolBusyAction) &&
+    (selectedToolProgress?.stage === "queued" ||
+      Boolean(selectedToolProgressLine));
+
+  const supportsLocalProxy =
+    currentAppSync?.supportsLocalProxy ?? selectedApp.supportsLocalProxy;
+  const appModeQuery = useAppMode(selectedAppId, supportsLocalProxy);
+  const backendProxyEnabled =
+    supportsLocalProxy && !appModeQuery.isPlaceholderData
+      ? appModeQuery.data?.mode === "route" ||
+        appModeQuery.data?.mode === "stack"
+      : false;
+
+  useEffect(() => {
+    if (
+      !supportsLocalProxy ||
+      !appModeQuery.data ||
+      appModeQuery.isPlaceholderData
+    ) {
+      return;
+    }
+    const isRouted =
+      appModeQuery.data.mode === "route" || appModeQuery.data.mode === "stack";
+    setProxyModeByApp((prev) =>
+      prev[selectedAppId] === isRouted
+        ? prev
+        : { ...prev, [selectedAppId]: isRouted },
+    );
+  }, [
+    selectedAppId,
+    supportsLocalProxy,
+    appModeQuery.data,
+    appModeQuery.isPlaceholderData,
+  ]);
+
+  const localProxyEnabled =
+    proxyModeByApp[selectedAppId] ?? backendProxyEnabled;
+
+  const handleCopyEndpoint = async () => {
+    try {
+      await copyText(selectedApp.endpoint);
+      toast.success(`已复制 ${selectedApp.name} 端点地址`);
+    } catch (error) {
+      toast.error("复制失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleCopyQq = async () => {
+    try {
+      await copyText(ZHUDONG_QQ_GROUP);
+      toast.success(`已复制官方 QQ 群号：${ZHUDONG_QQ_GROUP}`);
+    } catch {
+      toast.info(`官方 QQ 交流群：${ZHUDONG_QQ_GROUP}`);
+    }
+  };
+
+  const handleOpenCreateModal = () => {
+    if (!isAccountLoggedIn) {
+      toast.info("新建站内分组密钥需要先登录诛冬账号");
+      onOpenLogin();
+      return;
+    }
+    setNewTokenName(`${selectedApp.shortName}-诛冬专属`);
+    setNewTokenGroup(primaryRecommendedGroup);
+    setNewTokenUnlimited(true);
+    setNewTokenBudgetCny("20");
+    setInjectAfterCreate(true);
+    setCreateOpen(true);
+  };
+
+  const handleCreateTokenSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const name = newTokenName.trim();
+    if (!name) {
+      toast.error("请输入密钥名称");
+      return;
+    }
+    const cny = Number.parseFloat(newTokenBudgetCny);
+    const remainQuota = newTokenUnlimited
+      ? undefined
+      : Math.max(
+          1,
+          Math.round((Number.isFinite(cny) ? cny : 10) * quotaPerUnit),
+        );
+
+    try {
+      const created = await createTokenMutation.mutateAsync({
+        name,
+        group: newTokenGroup,
+        unlimitedQuota: newTokenUnlimited,
+        remainQuota,
+        expiredTime: -1,
+      });
+      toast.success(`已创建分组密钥「${created.name}」`);
+      setCreateOpen(false);
+
+      if (injectAfterCreate) {
+        const model =
+          getModelOptionsFor(selectedApp, created.group)[0] ??
+          selectedApp.defaultModel;
+        await handleInjectToken(created, model);
+      }
+    } catch (error) {
+      toast.error("创建密钥失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleQuickCreateAndInject = async () => {
+    if (!isAccountLoggedIn) {
+      onOpenLogin();
+      return;
+    }
+    setQuickCreating(true);
+    try {
+      const created = await createTokenMutation.mutateAsync({
+        name: `${selectedApp.shortName}-${primaryRecommendedGroup.slice(0, 12)}`,
+        group: primaryRecommendedGroup,
+        unlimitedQuota: true,
+        expiredTime: -1,
+      });
+      const group = created.group || primaryRecommendedGroup;
+      const model =
+        getModelOptionsFor(selectedApp, group)[0] ?? selectedApp.defaultModel;
+      const result = await injectMutation.mutateAsync({
+        app: selectedApp.id,
+        tokenId: created.id > 0 ? created.id : null,
+        apiKey: created.key,
+        tokenName: created.name,
+        group,
+        model,
+        apiFormat: deriveApiFormat(selectedApp.id, model),
+        activate: true,
+        enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
+      });
+      toast.success(
+        result.configSummary ||
+          `已自动创建「${primaryRecommendedGroup}」密钥并启用到 ${selectedApp.name}`,
+      );
+    } catch (error) {
+      toast.error("一键创建并接入失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      setQuickCreating(false);
+    }
+  };
+
+  const handleInjectToken = async (token: ZhudongToken, model: string) => {
+    const targetApp = selectedApp;
+    const keyId = `${targetApp.id}:tok-${token.id}`;
+    setInjectingKey(keyId);
+    try {
+      const result = await injectMutation.mutateAsync({
+        app: targetApp.id,
+        tokenId: token.id > 0 ? token.id : null,
+        apiKey: token.key,
+        tokenName: token.name,
+        group: token.group || "default",
+        model,
+        apiFormat: deriveApiFormat(targetApp.id, model),
+        activate: true,
+        enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
+      });
+      toast.success(
+        result.configSummary ||
+          `已将「${token.name}」同步并启用至 ${targetApp.name}`,
+      );
+    } catch (error) {
+      toast.error(`写入 ${targetApp.name} 配置失败`, {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      setInjectingKey((prev) => (prev === keyId ? null : prev));
+    }
+  };
+
+  const handleDeactivateToken = async (token?: ZhudongToken) => {
+    const targetApp = selectedApp;
+    const keyId = token
+      ? `${targetApp.id}:tok-${token.id}`
+      : `${targetApp.id}:__active__`;
+    setDeactivatingKey(keyId);
+    try {
+      const result = await deactivateMutation.mutateAsync({
+        app: targetApp.id,
+        providerId: token
+          ? token.id > 0
+            ? `zhudong-tok-${token.id}`
+            : `zhudong-quick-${targetApp.id}`
+          : undefined,
+      });
+      toast.success(
+        result.configSummary ||
+          (targetApp.supportsOfficialSwitch
+            ? `已关闭 ${targetApp.name} 的诛冬配置并还原官方配置`
+            : `已从 ${targetApp.name} 移除当前诛冬配置`),
+      );
+    } catch (error) {
+      toast.error(`关闭 ${targetApp.name} 诛冬配置失败`, {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      setDeactivatingKey((prev) => (prev === keyId ? null : prev));
+    }
+  };
+
+  const handleSwitchOfficial = async () => {
+    try {
+      const result = await switchOfficialMutation.mutateAsync(selectedApp.id);
+      toast.success(
+        result.configSummary || `${selectedApp.name} 已还原至官方账号配置`,
+      );
+    } catch (error) {
+      toast.error("切回官方账号失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleOpenBatchModal = () => {
+    if (!isAuthenticated) {
+      toast.info("请先登录诛冬账户或配置单 Key 后再使用一键全家桶配置");
+      onOpenLogin();
+      return;
+    }
+    const defaults: Partial<Record<AppId, number>> = {};
+    for (const app of ZHUDONG_APPS) {
+      const match =
+        enabledTokens.find((t) => isRecommendedGroup(t.group, app)) ??
+        enabledTokens[0];
+      if (match) {
+        defaults[app.id] = match.id;
+      }
+    }
+    setBatchTokenByApp(defaults);
+    setBatchOpen(true);
+  };
+
+  const handleConfirmBatchInject = async () => {
+    if (batchSelectedApps.length === 0) {
+      toast.warning("请至少选择一个要配置的 AI 应用");
+      return;
+    }
+    const requests: ZhudongInjectRequest[] = [];
+    for (const appId of batchSelectedApps) {
+      const appSpec = ZHUDONG_APPS.find((a) => a.id === appId);
+      if (!appSpec) continue;
+      const chosenId = batchTokenByApp[appId];
+      const tok =
+        enabledTokens.find((t) => t.id === chosenId) ?? enabledTokens[0];
+      if (!tok) continue;
+      const group = tok.group || "default";
+      const model =
+        getModelOptionsFor(appSpec, group)[0] ?? appSpec.defaultModel;
+      requests.push({
+        app: appId,
+        tokenId: tok.id > 0 ? tok.id : null,
+        apiKey: tok.key,
+        tokenName: tok.name,
+        group,
+        model,
+        apiFormat: deriveApiFormat(appId, model),
+        activate: true,
+        enableProxyRoute: undefined,
+      });
+    }
+
+    if (requests.length === 0) {
+      toast.warning(
+        "尚未找到可用（已启用）密钥，请先新建或启用至少一把 API 密钥",
+      );
+      return;
+    }
+
+    try {
+      const results = await batchInjectMutation.mutateAsync(requests);
+      const okCount = results.filter(
+        (r) => r.activated || r.proxyRouted,
+      ).length;
+      toast.success(
+        `全家桶配置完成：已写入 ${results.length} 款应用（激活 ${okCount} 款）`,
+      );
+      setBatchOpen(false);
+    } catch (error) {
+      toast.error("一键全家桶配置失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleLaunchTerminal = async () => {
+    if (!currentAppSync?.activeProviderId) {
+      toast.info(`请先为 ${selectedApp.name} 启用一个诛冬配置，再启动终端`);
+      return;
+    }
+    setLaunchingTerminal(true);
+    try {
+      await providersApi.openTerminal(
+        currentAppSync.activeProviderId,
+        selectedApp.id,
+      );
+      toast.success(`已在终端中启动 ${selectedApp.name}`);
+    } catch (error) {
+      toast.error("启动终端失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      setLaunchingTerminal(false);
+    }
+  };
+
+  const handleSpeedCheck = async () => {
+    if (
+      currentAppSync?.activeProviderId &&
+      !currentAppSync.isOfficialActive &&
+      !STREAM_CHECK_UNSUPPORTED_APPS.has(selectedAppId)
+    ) {
+      await checkProvider(
+        currentAppSync.activeProviderId,
+        currentAppSync.activeProviderName || `${selectedApp.name} · 诛冬API`,
+      );
+      return;
+    }
+
+    setProbingGateway(true);
+    const started = performance.now();
+    try {
+      const status = await zhudongApi.getSiteStatus(ZHUDONG_SITE_ORIGIN);
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      toast.success(`诛冬网关连通正常（${latencyMs}ms）`, {
+        description: status.systemName
+          ? `${status.systemName} · ${ZHUDONG_SITE_ORIGIN}`
+          : ZHUDONG_SITE_ORIGIN,
+        closeButton: true,
+      });
+    } catch (error) {
+      toast.error("诛冬网关不可达", {
+        description: extractErrorMessage(error) || ZHUDONG_SITE_ORIGIN,
+        closeButton: true,
+      });
+    } finally {
+      setProbingGateway(false);
+    }
+  };
+
+  const handleDeleteToken = async () => {
+    if (!deleteTarget) return;
+    try {
+      await deleteTokenMutation.mutateAsync(deleteTarget.id);
+      toast.success(`已删除密钥「${deleteTarget.name}」`);
+    } catch (error) {
+      toast.error("删除密钥失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      setDeleteTarget(null);
+    }
+  };
+
+  const activeProviderChecking =
+    probingGateway ||
+    (currentAppSync?.activeProviderId
+      ? isChecking(currentAppSync.activeProviderId)
+      : false);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <AppPageHeader
+        icon={
+          <Sparkles className="h-5 w-5 text-action-text" strokeWidth={1.7} />
+        }
+        title="我的 AI 应用"
+        actions={
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="quiet"
+              size="compact"
+              onClick={() => void settingsApi.openExternal(ZHUDONG_DOCS_URL)}
+              className="hidden lg:inline-flex"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              官网文档
+            </Button>
+            <Button
+              type="button"
+              variant="quiet"
+              size="compact"
+              onClick={onNavigateWallet}
+            >
+              <Wallet className="h-3.5 w-3.5" />
+              快速充值
+            </Button>
+            <Button
+              type="button"
+              variant="quiet"
+              size="compact"
+              onClick={() => void handleCopyQq()}
+              className="hidden xl:inline-flex"
+            >
+              <MessageCircle className="h-3.5 w-3.5" />
+              QQ群 {ZHUDONG_QQ_GROUP}
+            </Button>
+          </div>
+        }
+      />
+
+      <div
+        id="main-content"
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-4"
+      >
+        <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5">
+          {/* 1. Horizontal Scrollable 12-App Selector Strip */}
+          <section aria-label="AI 应用切换栏" className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-caption font-medium text-fg-2">
+                选择要管理的 AI 编程工具（已支持 {ZHUDONG_APPS.length}{" "}
+                款核心应用）
+              </span>
+              <button
+                type="button"
+                onClick={onNavigateTools}
+                className="text-caption font-medium text-action-text hover:underline"
+              >
+                前往工具安装中心管理全部 CLI →
+              </button>
+            </div>
+            <div className="flex gap-2 overflow-x-auto pb-1.5">
+              {ZHUDONG_APPS.map((app) => {
+                const isSelected = app.id === selectedAppId;
+                const sync = syncByApp.get(app.id);
+                const toolVer = app.toolName
+                  ? toolVersionByName.get(app.toolName)
+                  : undefined;
+                const isInstalled = Boolean(
+                  (toolVer?.version && !toolVer.installed_but_broken) ||
+                    (!toolVer?.installed_but_broken &&
+                      app.toolName &&
+                      (installReports?.[app.toolName]?.installs.length ?? 0) >
+                        0),
+                );
+                return (
+                  <button
+                    key={app.id}
+                    type="button"
+                    onClick={() => setSelectedAppId(app.id)}
+                    className={cn(
+                      "group relative flex shrink-0 items-center gap-2.5 rounded-panel border px-3.5 py-2.5 text-start transition-all",
+                      isSelected
+                        ? "border-[var(--zd-brand-border)] bg-surface shadow-v7-sm ring-1 ring-[var(--zd-brand-border)]"
+                        : "border-border bg-card/70 hover:border-border-strong hover:bg-surface",
+                    )}
+                  >
+                    <AppGlyph
+                      app={app.id}
+                      size={20}
+                      badgeClassName="bg-surface"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "whitespace-nowrap text-[13px] font-semibold",
+                            isSelected
+                              ? "text-fg-1"
+                              : "text-fg-2 group-hover:text-fg-1",
+                          )}
+                        >
+                          {app.shortName}
+                        </span>
+                        {sync?.isActive && (
+                          <span
+                            title="已启用诛冬API"
+                            className="h-2 w-2 shrink-0 rounded-full bg-success shadow-[0_0_0_3px_var(--success-soft)]"
+                          />
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-3">
+                        {app.toolName ? (
+                          isInstalled ? (
+                            <span className="font-medium text-success-text">
+                              已安装
+                            </span>
+                          ) : (
+                            <span>未检测 CLI</span>
+                          )
+                        ) : (
+                          <span>桌面端</span>
+                        )}
+                        {sync?.isActive && (
+                          <>
+                            <span>·</span>
+                            <span className="font-medium text-action-text">
+                              诛冬生效
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 2. Selected App Workspace Header & Action Toolbar */}
+          <section className="zd-hero rounded-panel p-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex min-w-0 items-start gap-3.5">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border bg-surface shadow-v7-sm">
+                  <AppGlyph
+                    app={selectedApp.id}
+                    size={26}
+                    badgeClassName="bg-surface"
+                  />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="m-0 text-[18px] font-semibold text-fg-1">
+                      {selectedApp.name}
+                    </h2>
+                    <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-2">
+                      {selectedApp.protocol}
+                    </span>
+                    {currentAppSync?.isActive ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2.5 py-0.5 text-[11px] font-semibold text-success-text">
+                        <Check className="h-3 w-3" />
+                        诛冬线路生效中
+                        {currentAppSync.activeProviderName
+                          ? ` · ${currentAppSync.activeProviderName}`
+                          : ""}
+                      </span>
+                    ) : currentAppSync?.isOfficialActive ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] font-medium text-fg-2">
+                        <Shield className="h-3 w-3" />
+                        官方原版配置
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] font-medium text-fg-3">
+                        尚未接入诛冬线路
+                      </span>
+                    )}
+                  </div>
+                  <p className="m-0 text-caption text-fg-2">
+                    {selectedApp.tagline}
+                  </p>
+                </div>
+              </div>
+
+              {/* Quick actions */}
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedApp.toolName && (
+                  <Button
+                    type="button"
+                    variant="neutral"
+                    size="compact"
+                    disabled={Boolean(selectedToolBusyAction)}
+                    title={
+                      selectedToolNodeGap
+                        ? `需要 Node ${selectedToolNodeGap.required}（当前 ${selectedToolNodeGap.current}），点击前往工具安装中心查看`
+                        : selectedToolDesktopManaged
+                          ? "由 OpenCode Desktop 管理更新，点击前往工具安装中心查看"
+                          : selectedToolInstalled && !selectedToolUpdatable
+                            ? "已是最新或已安装，点击前往工具安装中心管理"
+                            : undefined
+                    }
+                    onClick={() => {
+                      if (selectedToolUpdatable) {
+                        void handleRunToolAction(
+                          [selectedApp.toolName!],
+                          "update",
+                        );
+                      } else if (selectedToolInstalled) {
+                        onNavigateTools();
+                      } else {
+                        void handleRunToolAction(
+                          [selectedApp.toolName!],
+                          "install",
+                        );
+                      }
+                    }}
+                  >
+                    {selectedToolBusyAction ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : selectedToolUpdatable ? (
+                      <ArrowUpCircle className="h-3.5 w-3.5 text-action-text" />
+                    ) : selectedToolInstalled ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-success-text" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    {selectedToolBusyAction
+                      ? "处理中..."
+                      : selectedToolUpdatable
+                        ? `升级 CLI (${selectedToolInfo?.latest_version})`
+                        : selectedToolInstalled
+                          ? selectedToolNodeGap
+                            ? `CLI v${selectedToolInfo?.version} (需升级 Node)`
+                            : selectedToolDesktopManaged
+                              ? selectedToolInfo?.version
+                                ? `CLI v${selectedToolInfo.version} (桌面端管理)`
+                                : "已安装 CLI (桌面端管理)"
+                              : selectedToolInfo?.version
+                                ? `CLI v${selectedToolInfo.version}`
+                                : "已安装 CLI"
+                          : "安装 CLI"}
+                  </Button>
+                )}
+
+                {selectedApp.supportsTerminalLaunch && (
+                  <Button
+                    type="button"
+                    variant="neutral"
+                    size="compact"
+                    disabled={launchingTerminal}
+                    onClick={() => void handleLaunchTerminal()}
+                  >
+                    {launchingTerminal ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Terminal className="h-3.5 w-3.5" />
+                    )}
+                    启动终端
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  disabled={activeProviderChecking}
+                  onClick={() => void handleSpeedCheck()}
+                >
+                  {activeProviderChecking ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Activity className="h-3.5 w-3.5" />
+                  )}
+                  连通性测速
+                </Button>
+
+                {showTopDeactivateButton && (
+                  <Button
+                    type="button"
+                    variant="neutral"
+                    size="compact"
+                    disabled={anyActionPendingCurrentApp}
+                    title={
+                      selectedApp.supportsOfficialSwitch
+                        ? `关闭当前诛冬配置并还原 ${selectedApp.name} 为官方配置`
+                        : `从 ${selectedApp.name} 当前配置中移除诛冬配置（保留站内密钥）`
+                    }
+                    onClick={() => void handleDeactivateToken()}
+                    className="text-danger-text hover:bg-danger-soft"
+                  >
+                    {deactivatingKey === `${selectedApp.id}:__active__` ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <PowerOff className="h-3.5 w-3.5" />
+                    )}
+                    关闭当前配置
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  onClick={handleOpenBatchModal}
+                >
+                  <Layers className="h-3.5 w-3.5 text-action-text" />
+                  一键全家桶配置
+                </Button>
+
+                <Button
+                  type="button"
+                  variant="solid"
+                  size="compact"
+                  onClick={handleOpenCreateModal}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  新建分组密钥
+                </Button>
+              </div>
+            </div>
+
+            {showSelectedToolProgress && (
+              <div className="mt-3 flex items-center gap-2 rounded-control border border-border bg-subtle px-3 py-2 text-caption text-fg-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-action-text" />
+                <span
+                  className="min-w-0 flex-1 truncate font-mono text-[12px]"
+                  title={selectedToolProgressLine}
+                >
+                  {selectedToolProgress?.stage === "queued"
+                    ? "排队等待前序工具安装完成..."
+                    : selectedToolProgressLine || "正在执行安装任务..."}
+                </span>
+              </div>
+            )}
+
+            {/* Endpoint + Local Proxy Bar */}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5">
+              <div className="flex flex-wrap items-center gap-3 text-caption">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-fg-3">API 端点</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyEndpoint()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 font-mono text-[12px] text-fg-1 transition-colors hover:border-[var(--zd-brand-border)] hover:text-action-text"
+                  >
+                    <span>{selectedApp.endpoint}</span>
+                    <Copy className="h-3 w-3 text-fg-3" />
+                  </button>
+                </div>
+                <span className="hidden text-fg-3 md:inline">
+                  {selectedApp.endpointNote}
+                </span>
+              </div>
+
+              {supportsLocalProxy && (
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-control border border-border bg-surface px-2.5 py-1 text-caption">
+                  <Switch
+                    size="sm"
+                    checked={localProxyEnabled}
+                    onCheckedChange={(checked) =>
+                      setProxyModeByApp((prev) => ({
+                        ...prev,
+                        [selectedAppId]: checked,
+                      }))
+                    }
+                  />
+                  <span className="font-medium text-fg-1">
+                    经由本地反代路由
+                  </span>
+                </label>
+              )}
+            </div>
+          </section>
+
+          {/* 3. Token & Group Cards Section */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <h3 className="m-0 text-section text-fg-1">
+                  可用分组密钥（优先展示 {selectedApp.shortName} 推荐线路）
+                </h3>
+                <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-2">
+                  推荐：{primaryRecommendedGroup}
+                </span>
+              </div>
+              {isAuthenticated && (
+                <Button
+                  type="button"
+                  variant="quiet"
+                  size="compact"
+                  disabled={tokensQuery.isFetching}
+                  onClick={() => void tokensQuery.refetch()}
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3.5 w-3.5",
+                      tokensQuery.isFetching && "animate-spin",
+                    )}
+                  />
+                  刷新密钥
+                </Button>
+              )}
+            </div>
+
+            {!isAuthenticated ? (
+              <div className="zd-card flex flex-col items-center justify-center gap-3 rounded-panel p-8 text-center">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-action-soft text-action-text">
+                  <KeyRound className="h-5 w-5" />
+                </span>
+                <div className="space-y-1">
+                  <h4 className="m-0 text-[15px] font-semibold text-fg-1">
+                    登录诛冬账户，一键同步全部 API 密钥
+                  </h4>
+                  <p className="m-0 max-w-md text-caption text-fg-2">
+                    支持官网安全窗口登录（完整余额/令牌管理），也支持粘贴单把{" "}
+                    <span className="font-mono">sk-...</span> 密钥免登极速接入。
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <Button
+                    type="button"
+                    variant="solid"
+                    size="regular"
+                    onClick={onOpenLogin}
+                  >
+                    <Zap className="h-4 w-4" />
+                    立即登录 / 绑定密钥
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* 1-Click Create & Inject Card when recommended group token is missing */}
+                {isAccountLoggedIn &&
+                  !tokensQuery.isLoading &&
+                  !tokensQuery.isError &&
+                  !hasRecommendedGroupToken && (
+                    <div className="flex flex-wrap items-center justify-between gap-4 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 p-4">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
+                          <Sparkles className="h-4 w-4 text-action-text" />
+                          <span>
+                            尚未拥有「{primaryRecommendedGroup}」分组的专用密钥
+                          </span>
+                        </div>
+                        <p className="m-0 text-caption text-fg-2">
+                          点击右侧按钮将自动为您在诛冬后台创建该分组无限额密钥，并一键写入{" "}
+                          {selectedApp.name}（默认模型{" "}
+                          <span className="font-mono">
+                            {selectedApp.defaultModel}
+                          </span>
+                          ）。
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="solid"
+                        size="regular"
+                        disabled={quickCreating || anyActionPendingCurrentApp}
+                        onClick={() => void handleQuickCreateAndInject()}
+                      >
+                        {quickCreating ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Zap className="h-4 w-4" />
+                        )}
+                        一键为「{primaryRecommendedGroup}」创建密钥并接入
+                      </Button>
+                    </div>
+                  )}
+
+                {tokensQuery.isLoading ? (
+                  <div className="zd-card flex items-center justify-center gap-2 rounded-panel p-8 text-caption text-fg-2">
+                    <Loader2 className="h-4 w-4 animate-spin text-action-text" />
+                    正在从诛冬控制台拉取您的 API 密钥...
+                  </div>
+                ) : tokensQuery.isError ? (
+                  <div className="zd-card flex flex-col items-center justify-center gap-3 rounded-panel p-8 text-center">
+                    <span className="flex h-11 w-11 items-center justify-center rounded-full bg-danger-soft text-danger-text">
+                      <AlertTriangle className="h-5 w-5" />
+                    </span>
+                    <div className="space-y-1">
+                      <p className="m-0 text-body font-semibold text-fg-1">
+                        拉取 API 密钥列表失败
+                      </p>
+                      <p className="m-0 max-w-md text-caption text-danger-text">
+                        {extractErrorMessage(tokensQuery.error) ||
+                          "请检查网络连接或确认当前登录会话是否已过期"}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 pt-1">
+                      <Button
+                        type="button"
+                        variant="neutral"
+                        size="compact"
+                        disabled={tokensQuery.isFetching}
+                        onClick={() => void tokensQuery.refetch()}
+                      >
+                        <RefreshCw
+                          className={cn(
+                            "h-3.5 w-3.5",
+                            tokensQuery.isFetching && "animate-spin",
+                          )}
+                        />
+                        重试
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="solid"
+                        size="compact"
+                        onClick={onOpenLogin}
+                      >
+                        重新登录
+                      </Button>
+                    </div>
+                  </div>
+                ) : sortedTokens.length === 0 ? (
+                  <div className="zd-card flex flex-col items-center justify-center gap-2 rounded-panel p-8 text-center">
+                    <p className="m-0 text-body font-medium text-fg-1">
+                      当前账户下还没有创建 API 密钥
+                    </p>
+                    <p className="m-0 text-caption text-fg-2">
+                      点击上方按钮即可自动创建并接入推荐分组。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {sortedTokens.map((token) => {
+                      const recommended = isRecommendedGroup(
+                        token.group,
+                        selectedApp,
+                      );
+                      const isActive = isTokenActiveInCurrentApp(token);
+                      const cardKey = `${selectedApp.id}:tok-${token.id}`;
+                      const modelOptions = getModelOptionsFor(
+                        selectedApp,
+                        token.group,
+                      );
+                      const selectedModel = getSelectedModelForCard(
+                        cardKey,
+                        selectedApp,
+                        token.group,
+                      );
+                      const isDisabledToken = token.status !== 1;
+                      const quotaLabel = token.unlimitedQuota
+                        ? "无限额度"
+                        : `剩余 ${formatCny(token.remainCny)}`;
+                      const busyThis = injectingKey === cardKey;
+                      const busyDeactivate = deactivatingKey === cardKey;
+
+                      return (
+                        <div
+                          key={`${token.id}-${token.maskedKey}`}
+                          className={cn(
+                            "zd-card flex flex-wrap items-center justify-between gap-4 rounded-panel px-4 py-3.5 transition-all",
+                            isActive &&
+                              "border-[var(--zd-brand-border)] ring-1 ring-[var(--zd-brand-border)]",
+                            isDisabledToken && "opacity-65",
+                          )}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="truncate text-[14px] font-semibold text-fg-1">
+                                {token.name}
+                              </span>
+                              {isApiKeyMode && token.id === 0 && (
+                                <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
+                                  单 Key 极速模式
+                                </span>
+                              )}
+                              {recommended && (
+                                <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
+                                  推荐线路
+                                </span>
+                              )}
+                              {isActive && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success-text">
+                                  <Check className="h-3 w-3" />
+                                  使用中
+                                </span>
+                              )}
+                              {isDisabledToken && (
+                                <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
+                                  已禁用/耗尽
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-2">
+                              <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 font-medium text-fg-1">
+                                {token.group || "default"}
+                                <span className="text-action-text">
+                                  · {getGroupRatioBadge(token.group)}
+                                </span>
+                              </span>
+                              <span className="tabular-nums">{quotaLabel}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void copyText(token.key)
+                                    .then(() =>
+                                      toast.success(
+                                        `已复制密钥「${token.name}」`,
+                                      ),
+                                    )
+                                    .catch(() => toast.error("复制密钥失败"));
+                                }}
+                                className="inline-flex items-center gap-1 font-mono text-fg-3 hover:text-action-text"
+                                title="点击复制完整 sk- 密钥"
+                              >
+                                {token.maskedKey}
+                                <Copy className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Select
+                              value={selectedModel}
+                              onValueChange={(value) =>
+                                setSelectedModels((prev) => ({
+                                  ...prev,
+                                  [cardKey]: value,
+                                }))
+                              }
+                            >
+                              <SelectTrigger
+                                aria-label={`为 ${token.name} 选择默认模型`}
+                                className="h-control-sm w-[195px] font-mono text-[12px]"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {modelOptions.map((m) => (
+                                  <SelectItem
+                                    key={m}
+                                    value={m}
+                                    className="font-mono text-[12px]"
+                                  >
+                                    {m}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+
+                            {isActive ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  variant="neutral"
+                                  size="compact"
+                                  disabled={
+                                    anyActionPendingCurrentApp ||
+                                    isDisabledToken
+                                  }
+                                  title="按当前所选模型重新写入配置"
+                                  onClick={() =>
+                                    void handleInjectToken(token, selectedModel)
+                                  }
+                                >
+                                  {busyThis ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="h-3.5 w-3.5" />
+                                  )}
+                                  更新
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="neutral"
+                                  size="compact"
+                                  disabled={anyActionPendingCurrentApp}
+                                  title={
+                                    selectedApp.supportsOfficialSwitch
+                                      ? `关闭该密钥并还原 ${selectedApp.name} 为官方配置`
+                                      : `从 ${selectedApp.name} 当前配置中移除（保留站内密钥）`
+                                  }
+                                  onClick={() =>
+                                    void handleDeactivateToken(token)
+                                  }
+                                  className="text-danger-text hover:bg-danger-soft"
+                                >
+                                  {busyDeactivate ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <PowerOff className="h-3.5 w-3.5" />
+                                  )}
+                                  关闭
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="solid"
+                                size="compact"
+                                disabled={
+                                  anyActionPendingCurrentApp || isDisabledToken
+                                }
+                                onClick={() =>
+                                  void handleInjectToken(token, selectedModel)
+                                }
+                                className="min-w-[92px]"
+                              >
+                                {busyThis ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <>
+                                    启用
+                                    <ArrowRight className="h-3.5 w-3.5" />
+                                  </>
+                                )}
+                              </Button>
+                            )}
+
+                            {isAccountLoggedIn && token.id > 0 && (
+                              <Button
+                                type="button"
+                                variant="quiet"
+                                size="icon-compact"
+                                aria-label={`删除密钥 ${token.name}`}
+                                onClick={() => setDeleteTarget(token)}
+                                className="text-fg-3 hover:text-danger-text"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+
+          {/* 4. Pinned Bottom Official Account Restore Row */}
+          {selectedApp.supportsOfficialSwitch && (
+            <section className="rounded-panel border border-border bg-muted/60 px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface text-fg-2">
+                    <RotateCcw className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-1">
+                      <span>官方账号（原版配置）</span>
+                      {currentAppSync?.isOfficialActive && (
+                        <span className="rounded-full bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success-text">
+                          当前生效
+                        </span>
+                      )}
+                    </div>
+                    <p className="m-0 text-caption text-fg-2">
+                      需要临时使用官方订阅或 OAuth 登录时，可随时一键将{" "}
+                      {selectedApp.name} 切回原版官方配置，不丢失诛冬配置。
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  disabled={
+                    anyActionPendingCurrentApp ||
+                    Boolean(currentAppSync?.isOfficialActive)
+                  }
+                  onClick={() => void handleSwitchOfficial()}
+                >
+                  {switchOfficialMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  )}
+                  {currentAppSync?.isOfficialActive
+                    ? "✓ 官方使用中"
+                    : "切回官方 →"}
+                </Button>
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+
+      {/* Create New Group Token Modal */}
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>新建诛冬分组密钥</DialogTitle>
+            <DialogDescription>
+              为 {selectedApp.name} 创建一把专用分组 API
+              密钥，便于精细隔离费用与线路。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => void handleCreateTokenSubmit(e)}
+            className="space-y-4 px-6 pb-2"
+          >
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">
+                密钥名称
+              </span>
+              <Input
+                value={newTokenName}
+                onChange={(e) => setNewTokenName(e.target.value)}
+                placeholder="例如：Claude Code 专属"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">
+                绑定线路分组
+              </span>
+              <Select value={newTokenGroup} onValueChange={setNewTokenGroup}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {availableGroups.map((g) => (
+                    <SelectItem key={g.name} value={g.name}>
+                      {g.name} ({g.ratioText})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </label>
+
+            <div className="flex items-center justify-between rounded-control border border-border bg-muted/50 px-3 py-2.5">
+              <div>
+                <div className="text-body font-medium text-fg-1">不限额度</div>
+                <div className="text-caption text-fg-3">
+                  直接共享账户总余额（推荐）
+                </div>
+              </div>
+              <Switch
+                checked={newTokenUnlimited}
+                onCheckedChange={setNewTokenUnlimited}
+              />
+            </div>
+
+            {!newTokenUnlimited && (
+              <label className="block space-y-1.5">
+                <span className="text-caption font-medium text-fg-1">
+                  密钥额度上限（元 ¥）
+                </span>
+                <Input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={newTokenBudgetCny}
+                  onChange={(e) => setNewTokenBudgetCny(e.target.value)}
+                />
+              </label>
+            )}
+
+            <label className="flex cursor-pointer items-center justify-between rounded-control border border-border px-3 py-2.5">
+              <span className="text-body text-fg-1">
+                创建成功后立即注入并启用到 {selectedApp.name}
+              </span>
+              <Switch
+                checked={injectAfterCreate}
+                onCheckedChange={setInjectAfterCreate}
+              />
+            </label>
+
+            <DialogFooter className="px-0">
+              <Button
+                type="button"
+                variant="neutral"
+                onClick={() => setCreateOpen(false)}
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant="solid"
+                disabled={createTokenMutation.isPending}
+              >
+                {createTokenMutation.isPending && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                确认创建
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* One-Click Batch Inject Modal */}
+      <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>一键全家桶配置</DialogTitle>
+            <DialogDescription>
+              勾选需要接入诛冬API 的 AI
+              应用，一次性写入配置文件并同步到系统托盘。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[55vh] space-y-2 overflow-y-auto px-6 py-1">
+            {ZHUDONG_APPS.map((app) => {
+              const checked = batchSelectedApps.includes(app.id);
+              return (
+                <div
+                  key={app.id}
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-3 rounded-panel border px-3.5 py-2.5 transition-colors",
+                    checked
+                      ? "border-[var(--zd-brand-border)] bg-primary/10"
+                      : "border-border bg-surface",
+                  )}
+                >
+                  <label className="flex cursor-pointer items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      className="ui-checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        setBatchSelectedApps((prev) =>
+                          e.target.checked
+                            ? [...prev, app.id]
+                            : prev.filter((id) => id !== app.id),
+                        );
+                      }}
+                    />
+                    <AppGlyph
+                      app={app.id}
+                      size={18}
+                      badgeClassName="bg-surface"
+                    />
+                    <div>
+                      <div className="text-body font-semibold text-fg-1">
+                        {app.name}
+                      </div>
+                      <div className="font-mono text-[11px] text-fg-3">
+                        默认模型：{app.defaultModel}
+                      </div>
+                    </div>
+                  </label>
+
+                  {enabledTokens.length > 0 && (
+                    <Select
+                      value={String(
+                        batchTokenByApp[app.id] ?? enabledTokens[0]?.id ?? "",
+                      )}
+                      onValueChange={(value) =>
+                        setBatchTokenByApp((prev) => ({
+                          ...prev,
+                          [app.id]: Number(value),
+                        }))
+                      }
+                    >
+                      <SelectTrigger className="h-control-sm w-[200px] text-[12px]">
+                        <SelectValue placeholder="选择密钥" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {enabledTokens.map((tok) => (
+                          <SelectItem key={tok.id} value={String(tok.id)}>
+                            {tok.name} ({tok.group || "default"})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <DialogFooter>
+            <span className="me-auto text-caption text-fg-3">
+              已选择 {batchSelectedApps.length} 款应用
+            </span>
+            <Button
+              type="button"
+              variant="neutral"
+              onClick={() => setBatchOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="solid"
+              disabled={
+                batchInjectMutation.isPending ||
+                enabledTokens.length === 0 ||
+                tokensQuery.isLoading
+              }
+              onClick={() => void handleConfirmBatchInject()}
+            >
+              {batchInjectMutation.isPending && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              )}
+              立即批量写入配置
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Token Confirmation */}
+      <ConfirmDialog
+        isOpen={Boolean(deleteTarget)}
+        title="确认删除此 API 密钥？"
+        message={
+          deleteTarget
+            ? `删除密钥「${deleteTarget.name}」后，正在使用该密钥的终端或工具将无法继续调用诛冬API，此操作不可撤销。`
+            : ""
+        }
+        variant="destructive"
+        confirmText="确认删除"
+        onConfirm={() => void handleDeleteToken()}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* CLI Upgrade Confirmation if triggered from MyAiAppsView */}
+      <ToolUpgradeConfirmDialog
+        isOpen={Boolean(pendingUpgrade)}
+        plans={pendingUpgrade?.plans ?? []}
+        displayName={toolDisplayName}
+        onConfirm={handleConfirmUpgrade}
+        onCancel={handleCancelUpgrade}
+      />
+    </div>
+  );
+}
