@@ -15,6 +15,7 @@ import {
   Layers,
   Loader2,
   MessageCircle,
+  PlayCircle,
   Plus,
   PowerOff,
   RefreshCw,
@@ -100,6 +101,7 @@ interface MyAiAppsViewProps {
   focusRequest?: { app: AppId; nonce: number } | null;
   onFocusHandled?: () => void;
   onOpenLogin: () => void;
+  onOpenTutorial: () => void;
   onNavigateWallet: () => void;
   onNavigateTools: () => void;
 }
@@ -171,6 +173,7 @@ export function MyAiAppsView({
   focusRequest,
   onFocusHandled,
   onOpenLogin,
+  onOpenTutorial,
   onNavigateWallet,
   onNavigateTools,
 }: MyAiAppsViewProps) {
@@ -1264,6 +1267,15 @@ export function MyAiAppsView({
         title="我的 AI 应用"
         actions={
           <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="neutral"
+              size="compact"
+              onClick={onOpenTutorial}
+            >
+              <PlayCircle className="h-3.5 w-3.5 text-action-text" />
+              使用教程
+            </Button>
             <Button
               type="button"
               variant="neutral"

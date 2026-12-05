@@ -8,6 +8,7 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  PlayCircle,
   ShieldCheck,
   Sparkles,
   UserPlus,
@@ -47,6 +48,7 @@ interface ZhudongLoginGateProps {
   onOpenChange: (open: boolean) => void;
   onAuthenticated?: () => void;
   onSkip?: () => void;
+  onOpenTutorial?: () => void;
   allowSkip?: boolean;
   isAuthenticated?: boolean;
 }
@@ -74,6 +76,7 @@ export function ZhudongLoginGate({
   onOpenChange,
   onAuthenticated,
   onSkip,
+  onOpenTutorial,
   allowSkip = true,
   isAuthenticated = false,
 }: ZhudongLoginGateProps) {
@@ -345,27 +348,43 @@ export function ZhudongLoginGate({
               </div>
             </div>
 
-            <div className="mt-6 flex items-center justify-between border-t border-border pt-3 text-[11.5px] text-fg-3">
-              <span className="inline-flex items-center gap-1.5 font-mono">
-                <span
-                  className={cn(
-                    "h-2 w-2 rounded-full",
-                    siteReachable === true
-                      ? "bg-success"
-                      : siteReachable === false
-                        ? "bg-danger"
-                        : "bg-warning",
-                  )}
-                />
-                zzz.wbzai.cn
-              </span>
-              <span className="tabular-nums">
-                {siteStatusQuery.isLoading
-                  ? "检测网关中..."
-                  : siteReachable
-                    ? `在线${siteLatency ? ` · ${siteLatency}ms` : ""}`
-                    : "网关离线或受限"}
-              </span>
+            <div className="mt-5 space-y-3">
+              {onOpenTutorial && (
+                <button
+                  type="button"
+                  onClick={onOpenTutorial}
+                  className="flex w-full items-center justify-between gap-2 rounded-control border border-[var(--zd-brand-border)] bg-action-soft px-3 py-2 text-start text-[12px] font-semibold text-action-text transition-[border-color,background-color,transform] duration-150 hover:border-[var(--zd-brand)] active:scale-[0.985]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <PlayCircle className="h-4 w-4 shrink-0" />
+                    <span>观看 3 分钟上手视频教程</span>
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                </button>
+              )}
+
+              <div className="flex items-center justify-between border-t border-border pt-3 text-[11.5px] text-fg-3">
+                <span className="inline-flex items-center gap-1.5 font-mono">
+                  <span
+                    className={cn(
+                      "h-2 w-2 rounded-full",
+                      siteReachable === true
+                        ? "bg-success"
+                        : siteReachable === false
+                          ? "bg-danger"
+                          : "bg-warning",
+                    )}
+                  />
+                  zzz.wbzai.cn
+                </span>
+                <span className="tabular-nums">
+                  {siteStatusQuery.isLoading
+                    ? "检测网关中..."
+                    : siteReachable
+                      ? `在线${siteLatency ? ` · ${siteLatency}ms` : ""}`
+                      : "网关离线或受限"}
+                </span>
+              </div>
             </div>
           </div>
 

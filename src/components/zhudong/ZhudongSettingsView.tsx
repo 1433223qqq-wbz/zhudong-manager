@@ -16,6 +16,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  PlayCircle,
   RefreshCw,
   SlidersHorizontal,
   Sun,
@@ -77,6 +78,7 @@ import { ZhudongBrandLogo } from "./ZhudongBrandLogo";
 interface ZhudongSettingsViewProps {
   onOpenApps: () => void;
   onOpenLogin: () => void;
+  onOpenTutorial: () => void;
   onSwitchToExpert: () => void;
 }
 
@@ -88,6 +90,7 @@ let cachedZhudongVersion: string | null = null;
 export function ZhudongSettingsView({
   onOpenApps,
   onOpenLogin,
+  onOpenTutorial,
   onSwitchToExpert,
 }: ZhudongSettingsViewProps) {
   const { t } = useTranslation();
@@ -787,6 +790,15 @@ export function ZhudongSettingsView({
               )}
 
               <div className="flex flex-wrap items-center gap-2 px-5 py-3.5">
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  onClick={onOpenTutorial}
+                >
+                  <PlayCircle className="h-3.5 w-3.5 text-action-text" />3
+                  分钟客户上手视频教程
+                </Button>
                 <Button
                   type="button"
                   variant="neutral"

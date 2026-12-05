@@ -7,8 +7,29 @@ export const ZHUDONG_DOCS_URL = "https://zzz.wbzai.cn/docs";
 export const ZHUDONG_CONSOLE_URL = "https://zzz.wbzai.cn/console";
 export const ZHUDONG_TOPUP_URL = "https://zzz.wbzai.cn/console/topup";
 export const ZHUDONG_TOKEN_URL = "https://zzz.wbzai.cn/console/token";
+export const ZHUDONG_TUTORIAL_VIDEO_URL =
+  "https://zzz.wbzai.cn/client/tutorial.mp4";
+export const ZHUDONG_TUTORIAL_PAGE_URL =
+  "https://zzz.wbzai.cn/client/#tutorial";
 export const ZHUDONG_QQ_GROUP = "534440158";
 export const ZHUDONG_SHELL_STORAGE_KEY = "zhudong-shell-mode";
+
+export interface ZhudongTutorialChapter {
+  timeSec: number;
+  timeLabel: string;
+  title: string;
+}
+
+export const ZHUDONG_TUTORIAL_CHAPTERS: readonly ZhudongTutorialChapter[] = [
+  { timeSec: 0, timeLabel: "00:00", title: "下载与系统安装" },
+  { timeSec: 31, timeLabel: "00:31", title: "三种账号登录方式" },
+  { timeSec: 54, timeLabel: "00:54", title: "在线充值与密钥探测" },
+  { timeSec: 73, timeLabel: "01:13", title: "工具中心一键装 CLI" },
+  { timeSec: 96, timeLabel: "01:36", title: "新建密钥并接入测试" },
+  { timeSec: 141, timeLabel: "02:21", title: "一键全家桶与切回官方" },
+  { timeSec: 164, timeLabel: "02:44", title: "今日/七日账单与倍率" },
+  { timeSec: 191, timeLabel: "03:11", title: "双主题切换与自动更新" },
+];
 
 export type ZhudongShellMode = "zhudong" | "expert";
 

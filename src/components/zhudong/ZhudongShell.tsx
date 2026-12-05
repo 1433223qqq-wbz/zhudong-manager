@@ -50,6 +50,7 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 import { cn } from "@/lib/utils";
 import { ZhudongBrandLogo } from "./ZhudongBrandLogo";
 import { ZhudongLoginGate } from "./ZhudongLoginGate";
+import { ZhudongTutorialModal } from "./ZhudongTutorialModal";
 import { MyAiAppsView } from "./MyAiAppsView";
 import { WalletAndBillingView } from "./WalletAndBillingView";
 import { UsageCenterView } from "./UsageCenterView";
@@ -184,6 +185,7 @@ export function ZhudongShell({
     nonce: number;
   } | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
   const [firstCheckDone, setFirstCheckDone] = useState(false);
   const [navBlocked, setNavBlocked] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
@@ -757,6 +759,7 @@ export function ZhudongShell({
               focusRequest={focusRequest}
               onFocusHandled={handleFocusHandled}
               onOpenLogin={() => setLoginOpen(true)}
+              onOpenTutorial={() => setTutorialOpen(true)}
               onNavigateWallet={() => handleNavigate("wallet")}
               onNavigateTools={() => handleNavigate("tools")}
             />
@@ -798,6 +801,7 @@ export function ZhudongShell({
             <ZhudongSettingsView
               onOpenApps={() => handleNavigate("tools")}
               onOpenLogin={() => setLoginOpen(true)}
+              onOpenTutorial={() => setTutorialOpen(true)}
               onSwitchToExpert={() => handleSwitchToExpert()}
             />
           )}
@@ -825,6 +829,7 @@ export function ZhudongShell({
         open={loginOpen}
         onOpenChange={setLoginOpen}
         isAuthenticated={Boolean(session?.authenticated)}
+        onOpenTutorial={() => setTutorialOpen(true)}
         onAuthenticated={() => {
           try {
             localStorage.setItem(LOGIN_GATE_DISMISSED_KEY, "1");
@@ -839,6 +844,11 @@ export function ZhudongShell({
             // ignore
           }
         }}
+      />
+
+      <ZhudongTutorialModal
+        open={tutorialOpen}
+        onOpenChange={setTutorialOpen}
       />
     </div>
   );
