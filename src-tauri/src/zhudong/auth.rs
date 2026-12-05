@@ -40,14 +40,10 @@ const LEGACY_SESSION_COOKIE_NAME: &str = "session";
 /// - 其余仅允许 `https://` 且目标主机在受信任登录/人机校验域内
 pub(crate) fn is_allowed_login_nav_url(url: &url::Url, allowed_host: &str) -> bool {
     match url.scheme() {
-        "about" => {
-            return matches!(url.path(), "blank" | "srcdoc");
-        }
-        "blob" => {
-            return url::Url::parse(url.path()).is_ok_and(|inner| {
-                inner.scheme() == "https" && is_allowed_login_https_url(&inner, allowed_host)
-            });
-        }
+        "about" => matches!(url.path(), "blank" | "srcdoc"),
+        "blob" => url::Url::parse(url.path()).is_ok_and(|inner| {
+            inner.scheme() == "https" && is_allowed_login_https_url(&inner, allowed_host)
+        }),
         "https" => is_allowed_login_https_url(url, allowed_host),
         _ => false,
     }
