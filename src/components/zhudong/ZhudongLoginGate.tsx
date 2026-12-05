@@ -104,7 +104,6 @@ export function ZhudongLoginGate({
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
   const localSubmitRef = useRef(false);
-  const webLoginPendingRef = useRef(false);
 
   // Clean up transient form state & hints whenever the modal closes
   useEffect(() => {
@@ -114,7 +113,6 @@ export function ZhudongLoginGate({
       setUserIdInput("");
       setApiKey("");
       localSubmitRef.current = false;
-      webLoginPendingRef.current = false;
     }
   }, [open]);
 
@@ -128,12 +126,7 @@ export function ZhudongLoginGate({
     const setup = async () => {
       try {
         const off = await zhudongApi.onWebLoginCompleted((payload) => {
-          if (
-            !active ||
-            handled ||
-            localSubmitRef.current ||
-            !webLoginPendingRef.current
-          ) {
+          if (!active || handled || localSubmitRef.current) {
             return;
           }
           const snapshot = payload as
@@ -149,7 +142,6 @@ export function ZhudongLoginGate({
             return;
           }
           handled = true;
-          webLoginPendingRef.current = false;
           onAuthenticatedRef.current?.();
           toast.success("已完成网页安全登录");
           onOpenChangeRef.current(false);
@@ -176,21 +168,21 @@ export function ZhudongLoginGate({
 
   const handleOpenWebLogin = async (path: "/sign-in" | "/sign-up") => {
     if (isAuthSubmitting) return;
-    webLoginPendingRef.current = true;
     try {
       const result = await openLoginMutation.mutateAsync(path);
       if (result.opened) {
         setWebHint(
           path === "/sign-up"
-            ? "已打开注册窗口，完成注册并登录后窗口会自动关闭并同步账户。"
-            : "已打开官方安全登录窗口，完成 Cloudflare 人机验证并登录后将自动返回。",
+            ? "已打开官网注册窗口：完成邮箱验证与注册后，页面会自动跳转至登录页，请使用新账号完成登录，登录成功后管家会自动同步账户并关闭窗口。"
+            : "已打开官方安全登录窗口：完成人机验证并登录后，管家会自动同步账户并关闭该窗口。",
         );
-        toast.info("请在弹出的官方窗口中完成安全登录");
-      } else {
-        webLoginPendingRef.current = false;
+        toast.info(
+          path === "/sign-up"
+            ? "请在弹出窗口中完成注册并登录"
+            : "请在弹出的官方窗口中完成安全登录",
+        );
       }
     } catch (error) {
-      webLoginPendingRef.current = false;
       toast.error("打开安全登录窗口失败", {
         description: extractErrorMessage(error) || undefined,
       });
@@ -220,7 +212,6 @@ export function ZhudongLoginGate({
       parsedUserId = parsed;
     }
 
-    webLoginPendingRef.current = false;
     localSubmitRef.current = true;
     try {
       await accessTokenMutation.mutateAsync({
@@ -250,7 +241,6 @@ export function ZhudongLoginGate({
       toast.error("请先粘贴 sk- 开头的 API Key");
       return;
     }
-    webLoginPendingRef.current = false;
     localSubmitRef.current = true;
     try {
       await apiKeyMutation.mutateAsync({

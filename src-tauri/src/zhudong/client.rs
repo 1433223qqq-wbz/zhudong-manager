@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use regex::Regex;
 use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
-    COOKIE, SET_COOKIE,
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL,
+    CONTENT_ENCODING, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, SET_COOKIE,
 };
 use serde_json::{json, Value};
 
@@ -27,6 +27,7 @@ use super::types::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const NEW_API_USER_HEADER: &str = "New-Api-User";
+const AUTH_SESSION_HEADER: &str = "X-Auth-Session";
 /// 单次 HTTP 响应体最大原始字节数（16 MiB）
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// 单次 HTTP 响应解压后的最大字节数（32 MiB，防压缩炸弹 OOM）
@@ -39,6 +40,8 @@ pub const MAX_STORED_COOKIE_BYTES: usize = 2400;
 pub enum ZhudongAuth {
     WebSession {
         cookie: String,
+        /// 新版 new-api 经 `POST /api/user/auth/refresh` 签发的短期 Bearer JWT
+        access_token: Option<String>,
         user_id: Option<i64>,
     },
     AccessToken {
@@ -47,12 +50,61 @@ pub enum ZhudongAuth {
     },
 }
 
+/// `POST /api/user/auth/refresh` 成功换取的会话包
+#[derive(Clone)]
+pub struct WebAuthRefreshBundle {
+    pub access_token: Option<String>,
+    pub access_expires_at: Option<i64>,
+    pub session_sid: Option<String>,
+    pub refreshed_cookie: Option<String>,
+    pub user: Option<ZhudongUserProfile>,
+}
+
+impl std::fmt::Debug for WebAuthRefreshBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebAuthRefreshBundle")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("access_expires_at", &self.access_expires_at)
+            .field("has_session_sid", &self.session_sid.is_some())
+            .field(
+                "refreshed_cookie",
+                &self.refreshed_cookie.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user_id", &self.user.as_ref().map(|u| u.id))
+            .finish()
+    }
+}
+
+/// `POST /api/user/auth/refresh` 响应语义分类
+#[derive(Debug)]
+pub enum WebAuthRefreshResult {
+    Refreshed(WebAuthRefreshBundle),
+    /// 409 `AUTH_REFRESH_RACE`：并发刷新竞争，应短退避重试
+    Race,
+    /// 409 `AUTH_SESSION_MISMATCH`：会话 SID 不匹配，去掉 `X-Auth-Session` 重试一次
+    SessionMismatch,
+    /// 401 或拒绝：Refresh Cookie 无效或已过期
+    Unauthorized,
+    /// 404/405：旧版纯 Cookie 服务端无此接口，应回退纯 Cookie 调用 `/api/user/self`
+    Unsupported,
+    /// 网络/5xx/429 瞬时故障
+    TransientError(String),
+}
+
 impl std::fmt::Debug for ZhudongAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ZhudongAuth::WebSession { user_id, .. } => f
+            ZhudongAuth::WebSession {
+                access_token,
+                user_id,
+                ..
+            } => f
                 .debug_struct("WebSession")
                 .field("cookie", &"[REDACTED]")
+                .field("access_token", &access_token.as_ref().map(|_| "[REDACTED]"))
                 .field("user_id", user_id)
                 .finish(),
             ZhudongAuth::AccessToken { user_id, .. } => f
@@ -65,6 +117,20 @@ impl std::fmt::Debug for ZhudongAuth {
 }
 
 impl ZhudongAuth {
+    pub fn is_web_session(&self) -> bool {
+        matches!(self, ZhudongAuth::WebSession { .. })
+    }
+
+    pub fn web_access_token(&self) -> Option<&str> {
+        match self {
+            ZhudongAuth::WebSession { access_token, .. } => access_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            ZhudongAuth::AccessToken { .. } => None,
+        }
+    }
+
     fn apply_headers(
         &self,
         builder: reqwest::RequestBuilder,
@@ -73,11 +139,28 @@ impl ZhudongAuth {
             .header(ACCEPT, "application/json")
             .header(ACCEPT_ENCODING, "identity");
         match self {
-            ZhudongAuth::WebSession { cookie, user_id } => {
-                let val = HeaderValue::from_str(cookie.trim())
-                    .map_err(|_| "会话 Cookie 包含非法请求头字符".to_string())?;
-                req = req.header(COOKIE, val);
-                if let Some(uid) = user_id.filter(|&id| id > 0) {
+            ZhudongAuth::WebSession {
+                cookie,
+                access_token,
+                user_id,
+            } => {
+                let trimmed_cookie = cookie.trim();
+                if !trimmed_cookie.is_empty() {
+                    let val = HeaderValue::from_str(trimmed_cookie)
+                        .map_err(|_| "会话 Cookie 包含非法请求头字符".to_string())?;
+                    req = req.header(COOKIE, val);
+                }
+                if let Some(token) = access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let bearer = format!("Bearer {token}");
+                    let val = HeaderValue::from_str(&bearer)
+                        .map_err(|_| "网页会话 Access Token 包含非法请求头字符".to_string())?;
+                    req = req.header(AUTHORIZATION, val);
+                } else if let Some(uid) = user_id.filter(|&id| id > 0) {
+                    // 旧版纯 Cookie 服务端沿用 New-Api-User；新版 Bearer JWT 与官网前端保持一致不附带额外头
                     req = req.header(NEW_API_USER_HEADER, uid.to_string());
                 }
             }
@@ -103,7 +186,11 @@ impl ZhudongAuth {
 
     fn active_secrets(&self) -> Vec<&str> {
         match self {
-            ZhudongAuth::WebSession { cookie, .. } => {
+            ZhudongAuth::WebSession {
+                cookie,
+                access_token,
+                ..
+            } => {
                 let mut secrets = Vec::new();
                 let trimmed = cookie.trim();
                 if !trimmed.is_empty() {
@@ -117,6 +204,13 @@ impl ZhudongAuth {
                         }
                     }
                 }
+                if let Some(token) = access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    secrets.push(token);
+                }
                 secrets
             }
             ZhudongAuth::AccessToken { token, .. } => {
@@ -129,6 +223,16 @@ impl ZhudongAuth {
             }
         }
     }
+}
+
+/// 判断站内接口错误是否属于 401 鉴权失效（可用于触发网页会话单飞刷新与自动重试一次）
+pub fn is_unauthorized_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("auth_unauthorized")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid access token")
+        || err.contains("登录凭据无效或已过期")
 }
 
 fn is_valid_cookie_pair(key: &str, val: &str) -> bool {
@@ -230,6 +334,7 @@ pub fn compact_cookie_header(cookies: &[(String, String)], max_bytes: usize) -> 
     for (k, v) in &map {
         let lower = k.to_ascii_lowercase();
         if lower.contains("session")
+            || lower.contains("refresh")
             || lower.contains("token")
             || lower.contains("auth")
             || lower.contains("user")
@@ -356,7 +461,7 @@ pub(crate) fn sanitize_upstream_text(raw: &str, active_secrets: &[&str]) -> Stri
             .expect("valid Bearer redaction regex")
     });
     static RE_SESSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)(?-u:\b)session\s*=\s*[^\s"',;()\[\]{}<>]+"#)
+        Regex::new(r#"(?i)(?-u:\b)(?:session|new_api_refresh)\s*=\s*[^\s"',;()\[\]{}<>]+"#)
             .expect("valid session redaction regex")
     });
 
@@ -783,34 +888,153 @@ impl ZhudongClient {
         })
     }
 
-    /// 尝试刷新网页会话 Cookie（`POST /api/user/auth/refresh`，仅 2xx 成功时吸收新 Cookie）
-    pub async fn refresh_web_auth(base_url: &str, cookie: &str) -> Option<String> {
-        let url = format!("{}/api/user/auth/refresh", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url).ok()?;
-        let Ok(cookie_val) = HeaderValue::from_str(cookie.trim()) else {
-            return None;
+    /// 解析 `POST /api/user/auth/refresh` 响应：同时提取短期 Bearer JWT、`access_expires_at`、
+    /// `session.sid`、轮换后的 `Set-Cookie`（如 `new_api_refresh`）与用户信息。
+    pub(crate) fn parse_web_refresh_response(
+        status: u16,
+        headers: &HeaderMap,
+        body: &str,
+        existing_cookie: &str,
+        quota_per_unit: i64,
+    ) -> WebAuthRefreshResult {
+        if status == 401 {
+            return WebAuthRefreshResult::Unauthorized;
+        }
+        if status == 404 || status == 405 {
+            return WebAuthRefreshResult::Unsupported;
+        }
+        if status == 409 {
+            if let Ok(json) = serde_json::from_str::<Value>(body) {
+                match json.get("code").and_then(Value::as_str) {
+                    Some("AUTH_REFRESH_RACE") => return WebAuthRefreshResult::Race,
+                    Some("AUTH_SESSION_MISMATCH") => return WebAuthRefreshResult::SessionMismatch,
+                    _ => {}
+                }
+            }
+            return WebAuthRefreshResult::Unauthorized;
+        }
+        if status == 429 || status >= 500 {
+            return WebAuthRefreshResult::TransientError(format!("HTTP {status}"));
+        }
+        if !(200..300).contains(&status) {
+            return WebAuthRefreshResult::Unauthorized;
+        }
+
+        let refreshed_cookie = merge_set_cookies(existing_cookie, headers);
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return match refreshed_cookie {
+                Some(_) => WebAuthRefreshResult::Refreshed(WebAuthRefreshBundle {
+                    access_token: None,
+                    access_expires_at: None,
+                    session_sid: None,
+                    refreshed_cookie,
+                    user: None,
+                }),
+                None => WebAuthRefreshResult::Unauthorized,
+            };
+        }
+
+        let Ok(json) = serde_json::from_str::<Value>(trimmed) else {
+            return WebAuthRefreshResult::TransientError(format!(
+                "刷新会话接口返回非 JSON 响应 (HTTP {status})"
+            ));
         };
-        let resp = client
+
+        if json.get("success") == Some(&Value::Bool(false)) {
+            return match json.get("code").and_then(Value::as_str) {
+                Some("AUTH_REFRESH_RACE") => WebAuthRefreshResult::Race,
+                Some("AUTH_SESSION_MISMATCH") => WebAuthRefreshResult::SessionMismatch,
+                _ => WebAuthRefreshResult::Unauthorized,
+            };
+        }
+
+        let data = json.get("data").unwrap_or(&Value::Null);
+        let access_token = data
+            .get("access_token")
+            .or_else(|| data.get("accessToken"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let access_expires_at = data
+            .get("access_expires_at")
+            .or_else(|| data.get("accessExpiresAt"))
+            .and_then(coerce_i64)
+            .filter(|&ts| ts > 0);
+        let session_sid = data
+            .pointer("/session/sid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let user = data
+            .get("user")
+            .and_then(|u| parse_user_profile(u, quota_per_unit).ok());
+
+        if access_token.is_none() && refreshed_cookie.is_none() && user.is_none() {
+            return WebAuthRefreshResult::Unauthorized;
+        }
+
+        WebAuthRefreshResult::Refreshed(WebAuthRefreshBundle {
+            access_token,
+            access_expires_at,
+            session_sid,
+            refreshed_cookie,
+            user,
+        })
+    }
+
+    /// 刷新网页会话（`POST /api/user/auth/refresh`）：使用 `HttpOnly` 刷新 Cookie 换取新版 new-api
+    /// 所需的短期 Bearer JWT 与轮换后的新 `Set-Cookie`，仅 2xx 成功时吸收新 Cookie。
+    pub async fn refresh_web_session(
+        base_url: &str,
+        cookie: &str,
+        expected_sid: Option<&str>,
+        quota_per_unit: i64,
+    ) -> WebAuthRefreshResult {
+        let url = format!("{}/api/user/auth/refresh", base_url.trim_end_matches('/'));
+        let client = match crate::proxy::http_client::no_redirect_for_url(&url) {
+            Ok(c) => c,
+            Err(err) => return WebAuthRefreshResult::TransientError(err),
+        };
+        let Ok(cookie_val) = HeaderValue::from_str(cookie.trim()) else {
+            return WebAuthRefreshResult::Unauthorized;
+        };
+        let mut req = client
             .post(&url)
             .header(ACCEPT, "application/json")
             .header(ACCEPT_ENCODING, "identity")
+            .header(CACHE_CONTROL, "no-cache, no-store")
             .header(COOKIE, cookie_val)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .ok()?;
-        let (status, headers, body) = read_response_text(resp).await.ok()?;
-        if !(200..300).contains(&status) {
-            return None;
-        }
-        if !body.trim().is_empty() {
-            if let Ok(json) = serde_json::from_str::<Value>(&body) {
-                if json.get("success") == Some(&Value::Bool(false)) {
-                    return None;
+            .timeout(Duration::from_secs(12));
+        if let Ok(parsed) = url::Url::parse(base_url.trim()) {
+            let origin = parsed.origin().ascii_serialization();
+            if origin != "null" {
+                if let Ok(origin_val) = HeaderValue::from_str(&origin) {
+                    req = req.header(ORIGIN, origin_val);
+                }
+                if let Ok(referer_val) = HeaderValue::from_str(&format!("{origin}/")) {
+                    req = req.header(REFERER, referer_val);
                 }
             }
         }
-        merge_set_cookies(cookie, &headers)
+        if let Some(sid) = expected_sid.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(sid_val) = HeaderValue::from_str(sid) {
+                req = req.header(AUTH_SESSION_HEADER, sid_val);
+            }
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                return WebAuthRefreshResult::TransientError(format!("刷新网页会话请求失败: {err}"))
+            }
+        };
+        let (status, headers, body) = match read_response_text(resp).await {
+            Ok(triple) => triple,
+            Err(err) => return WebAuthRefreshResult::TransientError(err),
+        };
+        Self::parse_web_refresh_response(status, &headers, &body, cookie, quota_per_unit)
     }
 
     /// 获取当前登录用户详情（`GET /api/user/self`）
@@ -974,12 +1198,18 @@ impl ZhudongClient {
 
         // new-api 标准实现 POST /api/token/ 成功时常返回 data: null，立即回查首屏列表取回最新创建项
         let next_auth = match (auth, refreshed_cookie.as_ref()) {
-            (ZhudongAuth::WebSession { user_id, .. }, Some(new_cookie)) => {
+            (
                 ZhudongAuth::WebSession {
-                    cookie: new_cookie.clone(),
-                    user_id: *user_id,
-                }
-            }
+                    access_token,
+                    user_id,
+                    ..
+                },
+                Some(new_cookie),
+            ) => ZhudongAuth::WebSession {
+                cookie: new_cookie.clone(),
+                access_token: access_token.clone(),
+                user_id: *user_id,
+            },
             _ => auth.clone(),
         };
         let (list, cookie2) =
@@ -2646,13 +2876,18 @@ mod tests {
     #[test]
     fn zhudong_auth_debug_redacts_secrets() {
         let web = ZhudongAuth::WebSession {
-            cookie: "session=super-secret-cookie-123".into(),
+            cookie: "new_api_refresh=super-secret-cookie-123".into(),
+            access_token: Some("jwt-super-secret-bearer-789".into()),
             user_id: Some(7),
         };
         let web_dbg = format!("{web:?}");
         assert!(!web_dbg.contains("super-secret-cookie-123"));
+        assert!(!web_dbg.contains("jwt-super-secret-bearer-789"));
         assert!(web_dbg.contains("[REDACTED]"));
         assert!(web_dbg.contains("7"));
+        assert!(web
+            .active_secrets()
+            .contains(&"jwt-super-secret-bearer-789"));
 
         let at = ZhudongAuth::AccessToken {
             token: "at-super-secret-token-456".into(),
@@ -2662,6 +2897,144 @@ mod tests {
         assert!(!at_dbg.contains("at-super-secret-token-456"));
         assert!(at_dbg.contains("[REDACTED]"));
         assert!(at_dbg.contains("9"));
+    }
+
+    #[test]
+    fn parse_web_refresh_response_extracts_bearer_bundle_and_handles_rotation_errors() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static(
+                "new_api_refresh=rot_refresh_v2_abcdef; Path=/api/user/auth; HttpOnly; SameSite=Strict",
+            ),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("new_api_has_session=1; Path=/; SameSite=Strict"),
+        );
+
+        let body = r#"{
+            "success": true,
+            "data": {
+                "access_token": "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+                "token_type": "Bearer",
+                "access_expires_at": 1800000000,
+                "user": { "id": 42, "username": "alice", "role": 1, "quota": 500000 },
+                "session": { "sid": "sid_abc_123", "current": true }
+            }
+        }"#;
+        let res = ZhudongClient::parse_web_refresh_response(
+            200,
+            &headers,
+            body,
+            "new_api_refresh=rot_refresh_v1_old; new_api_has_session=1",
+            500_000,
+        );
+        match res {
+            WebAuthRefreshResult::Refreshed(bundle) => {
+                assert_eq!(
+                    bundle.access_token.as_deref(),
+                    Some("eyJhbGciOiJIUzI1NiJ9.payload.sig")
+                );
+                assert_eq!(bundle.access_expires_at, Some(1_800_000_000));
+                assert_eq!(bundle.session_sid.as_deref(), Some("sid_abc_123"));
+                let rotated = bundle.refreshed_cookie.as_deref().unwrap_or("");
+                assert!(rotated.contains("new_api_refresh=rot_refresh_v2_abcdef"));
+                assert!(!rotated.contains("rot_refresh_v1_old"));
+                assert_eq!(bundle.user.as_ref().map(|u| u.id), Some(42));
+                let dbg = format!("{bundle:?}");
+                assert!(!dbg.contains("eyJhbGciOiJIUzI1NiJ9"));
+                assert!(!dbg.contains("rot_refresh_v2_abcdef"));
+            }
+            other => panic!("expected Refreshed, got {other:?}"),
+        }
+
+        // 401 with clearing Set-Cookie must return Unauthorized without leaking/rotating cookie
+        let mut clear_headers = HeaderMap::new();
+        clear_headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("new_api_refresh=; Path=/api/user/auth; Max-Age=0"),
+        );
+        assert!(matches!(
+            ZhudongClient::parse_web_refresh_response(
+                401,
+                &clear_headers,
+                r#"{"code":"AUTH_UNAUTHORIZED","message":"Unauthorized","success":false}"#,
+                "new_api_refresh=rot_refresh_v1_old",
+                500_000,
+            ),
+            WebAuthRefreshResult::Unauthorized
+        ));
+
+        // 409 race and session mismatch
+        assert!(matches!(
+            ZhudongClient::parse_web_refresh_response(
+                409,
+                &HeaderMap::new(),
+                r#"{"code":"AUTH_REFRESH_RACE","success":false}"#,
+                "new_api_refresh=v1",
+                500_000,
+            ),
+            WebAuthRefreshResult::Race
+        ));
+        assert!(matches!(
+            ZhudongClient::parse_web_refresh_response(
+                409,
+                &HeaderMap::new(),
+                r#"{"code":"AUTH_SESSION_MISMATCH","success":false}"#,
+                "new_api_refresh=v1",
+                500_000,
+            ),
+            WebAuthRefreshResult::SessionMismatch
+        ));
+
+        // 404 legacy cookie-only server -> Unsupported
+        assert!(matches!(
+            ZhudongClient::parse_web_refresh_response(
+                404,
+                &HeaderMap::new(),
+                "404 page not found",
+                "session=legacy_cookie",
+                500_000,
+            ),
+            WebAuthRefreshResult::Unsupported
+        ));
+
+        // 502 transient -> TransientError
+        assert!(matches!(
+            ZhudongClient::parse_web_refresh_response(
+                502,
+                &HeaderMap::new(),
+                "Bad Gateway",
+                "new_api_refresh=v1",
+                500_000,
+            ),
+            WebAuthRefreshResult::TransientError(_)
+        ));
+    }
+
+    #[test]
+    fn sanitize_and_compact_handle_new_api_refresh_cookie() {
+        let raw = "Upstream echoed new_api_refresh=super_secret_refresh_999 in error";
+        let sanitized = sanitize_upstream_text(raw, &[]);
+        assert!(
+            !sanitized.contains("super_secret_refresh_999"),
+            "{sanitized}"
+        );
+
+        let mut cookies = vec![("new_api_refresh".to_string(), "tok_keep_me".to_string())];
+        for idx in 0..80 {
+            cookies.push((format!("noise_{idx}"), "x".repeat(40)));
+        }
+        let compacted = compact_cookie_header(&cookies, 200);
+        assert!(
+            compacted.contains("new_api_refresh=tok_keep_me"),
+            "{compacted}"
+        );
+        assert!(is_unauthorized_error(
+            "Unauthorized, invalid access token (HTTP 401)"
+        ));
+        assert!(!is_unauthorized_error("连接诛冬站点失败: timed out"));
     }
 
     #[test]
@@ -2751,6 +3124,7 @@ mod tests {
     fn parse_redeem_response_only_refreshes_cookie_on_2xx_success_and_redacts_key() {
         let auth = ZhudongAuth::WebSession {
             cookie: "session=orig_sess_123456".into(),
+            access_token: None,
             user_id: Some(1),
         };
         let mut headers = HeaderMap::new();

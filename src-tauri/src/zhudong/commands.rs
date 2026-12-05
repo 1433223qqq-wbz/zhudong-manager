@@ -5,8 +5,8 @@ use tauri::{AppHandle, State};
 use crate::store::AppState;
 
 use super::auth::{
-    login_with_access_token, login_with_api_key, logout, open_login_window,
-    persist_refreshed_cookie, refresh_profile, resolve_account_auth, resolve_account_auth_blocking,
+    login_with_access_token, login_with_api_key, logout, open_login_window, refresh_profile,
+    resolve_account_auth, with_account_auth,
 };
 use super::bridge::{deactivate_provider, get_apps_sync_status, inject_provider, switch_official};
 use super::client::{normalize_page_number, ZhudongClient};
@@ -173,12 +173,13 @@ pub async fn zhudong_list_tokens(
         });
     }
 
-    let (base_url, quota_per_unit, auth, session_gen) =
-        resolve_account_auth(zhudong.inner()).await?;
-    let (resp, refreshed) =
-        ZhudongClient::list_tokens(&base_url, &auth, req_page, req_size, quota_per_unit).await?;
-    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
-    Ok(resp)
+    with_account_auth(
+        zhudong.inner(),
+        move |base_url, quota_per_unit, auth| async move {
+            ZhudongClient::list_tokens(&base_url, &auth, req_page, req_size, quota_per_unit).await
+        },
+    )
+    .await
 }
 
 /// 9. 创建新的站内令牌
@@ -187,12 +188,11 @@ pub async fn zhudong_create_token(
     zhudong: State<'_, ZhudongState>,
     input: ZhudongCreateTokenInput,
 ) -> Result<ZhudongToken, String> {
-    let (base_url, quota_per_unit, auth, session_gen) =
-        resolve_account_auth(zhudong.inner()).await?;
-    let (token, refreshed) =
-        ZhudongClient::create_token(&base_url, &auth, &input, quota_per_unit).await?;
-    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
-    Ok(token)
+    with_account_auth(zhudong.inner(), move |base_url, quota_per_unit, auth| {
+        let input = input.clone();
+        async move { ZhudongClient::create_token(&base_url, &auth, &input, quota_per_unit).await }
+    })
+    .await
 }
 
 /// 10. 删除站内令牌
@@ -201,10 +201,10 @@ pub async fn zhudong_delete_token(
     zhudong: State<'_, ZhudongState>,
     id: i64,
 ) -> Result<bool, String> {
-    let (base_url, _, auth, session_gen) = resolve_account_auth(zhudong.inner()).await?;
-    let (deleted, refreshed) = ZhudongClient::delete_token(&base_url, &auth, id).await?;
-    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
-    Ok(deleted)
+    with_account_auth(zhudong.inner(), move |base_url, _, auth| async move {
+        ZhudongClient::delete_token(&base_url, &auth, id).await
+    })
+    .await
 }
 
 /// 11. 拉取站内账单日志（`/api/log/self`）
@@ -213,13 +213,12 @@ pub async fn zhudong_fetch_logs(
     zhudong: State<'_, ZhudongState>,
     input: Option<ZhudongLogsQuery>,
 ) -> Result<ZhudongLogsPage, String> {
-    let (base_url, quota_per_unit, auth, session_gen) =
-        resolve_account_auth(zhudong.inner()).await?;
     let query = input.unwrap_or_default();
-    let (page, refreshed) =
-        ZhudongClient::fetch_logs(&base_url, &auth, &query, quota_per_unit).await?;
-    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
-    Ok(page)
+    with_account_auth(zhudong.inner(), move |base_url, quota_per_unit, auth| {
+        let query = query.clone();
+        async move { ZhudongClient::fetch_logs(&base_url, &auth, &query, quota_per_unit).await }
+    })
+    .await
 }
 
 /// 12. 获取在线定价与分组目录（自动与 13 商业分组 / 35 模型兜底合并，永不因 401 报错）
@@ -227,16 +226,17 @@ pub async fn zhudong_fetch_logs(
 pub async fn zhudong_fetch_pricing(
     zhudong: State<'_, ZhudongState>,
 ) -> Result<ZhudongPricingSnapshot, String> {
-    let store = zhudong.store.clone();
-    let (base_url, auth) = tauri::async_runtime::spawn_blocking(move || {
-        let (base_url, _) = store.base_url_and_unit();
-        let auth = resolve_account_auth_blocking(&store)
-            .ok()
-            .map(|(_, _, auth)| auth);
-        (base_url, auth)
-    })
-    .await
-    .map_err(|e| format!("读取本地站点与认证信息失败: {e}"))?;
+    let (base_url, auth) = match resolve_account_auth(zhudong.inner()).await {
+        Ok((base_url, _, auth, _)) => (base_url, Some(auth)),
+        Err(_) => {
+            let store = zhudong.store.clone();
+            let (base_url, _) =
+                tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
+                    .await
+                    .map_err(|e| format!("读取本地站点配置失败: {e}"))?;
+            (base_url, None)
+        }
+    };
     Ok(ZhudongClient::fetch_pricing(&base_url, auth.as_ref()).await)
 }
 
@@ -247,11 +247,11 @@ pub async fn zhudong_redeem_code(
     zhudong: State<'_, ZhudongState>,
     key: String,
 ) -> Result<ZhudongTopupResult, String> {
-    let (base_url, quota_per_unit, auth, session_gen) =
-        resolve_account_auth(zhudong.inner()).await?;
-    let (result, refreshed) =
-        ZhudongClient::redeem_code(&base_url, &auth, &key, quota_per_unit).await?;
-    persist_refreshed_cookie(zhudong.inner(), session_gen, refreshed).await;
+    let result = with_account_auth(zhudong.inner(), move |base_url, quota_per_unit, auth| {
+        let key = key.clone();
+        async move { ZhudongClient::redeem_code(&base_url, &auth, &key, quota_per_unit).await }
+    })
+    .await?;
     if result.success {
         let _ = refresh_profile(&app, zhudong.inner()).await;
     }
