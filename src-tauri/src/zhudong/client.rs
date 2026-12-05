@@ -81,7 +81,7 @@ impl std::fmt::Debug for WebAuthRefreshBundle {
 /// `POST /api/user/auth/refresh` 响应语义分类
 #[derive(Debug)]
 pub enum WebAuthRefreshResult {
-    Refreshed(WebAuthRefreshBundle),
+    Refreshed(Box<WebAuthRefreshBundle>),
     /// 409 `AUTH_REFRESH_RACE`：并发刷新竞争，应短退避重试
     Race,
     /// 409 `AUTH_SESSION_MISMATCH`：会话 SID 不匹配，去掉 `X-Auth-Session` 重试一次
@@ -924,13 +924,13 @@ impl ZhudongClient {
         let trimmed = body.trim();
         if trimmed.is_empty() {
             return match refreshed_cookie {
-                Some(_) => WebAuthRefreshResult::Refreshed(WebAuthRefreshBundle {
+                Some(_) => WebAuthRefreshResult::Refreshed(Box::new(WebAuthRefreshBundle {
                     access_token: None,
                     access_expires_at: None,
                     session_sid: None,
                     refreshed_cookie,
                     user: None,
-                }),
+                })),
                 None => WebAuthRefreshResult::Unauthorized,
             };
         }
@@ -976,13 +976,13 @@ impl ZhudongClient {
             return WebAuthRefreshResult::Unauthorized;
         }
 
-        WebAuthRefreshResult::Refreshed(WebAuthRefreshBundle {
+        WebAuthRefreshResult::Refreshed(Box::new(WebAuthRefreshBundle {
             access_token,
             access_expires_at,
             session_sid,
             refreshed_cookie,
             user,
-        })
+        }))
     }
 
     /// 刷新网页会话（`POST /api/user/auth/refresh`）：使用 `HttpOnly` 刷新 Cookie 换取新版 new-api

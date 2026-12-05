@@ -376,6 +376,7 @@ async fn ensure_web_session_auth(
     .await
     {
         WebAuthRefreshResult::Refreshed(bundle) => {
+            let bundle = *bundle;
             let effective_cookie = bundle.refreshed_cookie.clone().unwrap_or(latest_cookie);
             persist_refreshed_cookie(state, expected_generation, bundle.refreshed_cookie).await;
             state.set_web_token_cache(
@@ -403,9 +404,12 @@ async fn ensure_web_session_auth(
             state.clear_web_token_cache();
             Err("网页登录会话已失效，请重新登录诛冬API".to_string())
         }
-        WebAuthRefreshResult::Race
+        other @ (WebAuthRefreshResult::Race
         | WebAuthRefreshResult::SessionMismatch
-        | WebAuthRefreshResult::TransientError(_) => {
+        | WebAuthRefreshResult::TransientError(_)) => {
+            if let WebAuthRefreshResult::TransientError(err) = other {
+                log::debug!("[ZhudongAuth] 刷新网页会话瞬时失败: {err}");
+            }
             if !force_refresh {
                 if let Some(cache) = cached_before {
                     let now = chrono::Utc::now().timestamp();
@@ -692,6 +696,7 @@ async fn poll_login_window(app: AppHandle, base_url: String, generation: u64) {
                     .await
                 {
                     WebAuthRefreshResult::Refreshed(bundle) => {
+                        let bundle = *bundle;
                         let rotated_cookie = bundle
                             .refreshed_cookie
                             .clone()
@@ -757,10 +762,12 @@ async fn poll_login_window(app: AppHandle, base_url: String, generation: u64) {
                     WebAuthRefreshResult::Unsupported => {
                         refresh_endpoint_unsupported = true;
                     }
-                    WebAuthRefreshResult::Race
-                    | WebAuthRefreshResult::SessionMismatch
-                    | WebAuthRefreshResult::TransientError(_) => {
-                        log::debug!("[ZhudongAuth] 网页会话刷新暂未就绪，稍后重试");
+                    WebAuthRefreshResult::TransientError(err) => {
+                        log::debug!("[ZhudongAuth] 网页会话刷新暂未就绪: {err}");
+                        continue;
+                    }
+                    WebAuthRefreshResult::Race | WebAuthRefreshResult::SessionMismatch => {
+                        log::debug!("[ZhudongAuth] 网页会话刷新存在短暂竞态，稍后重试");
                         continue;
                     }
                 }
