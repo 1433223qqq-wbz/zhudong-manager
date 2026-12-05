@@ -2157,13 +2157,36 @@ export function MyAiAppsView({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  void copyText(token.key)
-                                    .then(() =>
-                                      toast.success(
-                                        `已复制密钥「${token.name}」`,
-                                      ),
-                                    )
-                                    .catch(() => toast.error("复制密钥失败"));
+                                  void (async () => {
+                                    let rawKey = token.key;
+                                    if (
+                                      (rawKey.includes("*") ||
+                                        rawKey.includes("•")) &&
+                                      token.id > 0
+                                    ) {
+                                      rawKey = await zhudongApi.revealTokenKey(
+                                        token.id,
+                                      );
+                                    }
+                                    if (
+                                      !rawKey ||
+                                      rawKey.includes("*") ||
+                                      rawKey.includes("•")
+                                    ) {
+                                      throw new Error(
+                                        "未能获取完整明文密钥，请刷新后重试",
+                                      );
+                                    }
+                                    await copyText(rawKey);
+                                    toast.success(
+                                      `已复制密钥「${token.name}」`,
+                                    );
+                                  })().catch((error) =>
+                                    toast.error("复制密钥失败", {
+                                      description:
+                                        extractErrorMessage(error) || undefined,
+                                    }),
+                                  );
                                 }}
                                 className="inline-flex items-center gap-1 font-mono text-fg-3 hover:text-action-text"
                                 title="点击复制完整 sk- 密钥"

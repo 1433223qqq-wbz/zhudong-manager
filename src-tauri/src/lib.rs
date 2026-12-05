@@ -2038,6 +2038,7 @@ pub fn run() {
             zhudong::commands::zhudong_restart_and_open_app,
             zhudong::commands::zhudong_download_and_launch_installer,
             zhudong::commands::zhudong_detect_desktop_clients,
+            zhudong::commands::zhudong_reveal_token_key,
         ]);
 
     let app = builder

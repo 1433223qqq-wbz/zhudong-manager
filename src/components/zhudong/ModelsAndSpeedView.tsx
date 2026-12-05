@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import type { AppId } from "@/lib/api/types";
+import { zhudongApi } from "@/lib/api/zhudong";
 import {
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
@@ -381,8 +382,20 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       const shouldProbeKey =
         session?.authMode === "api_key" ||
         (Boolean(session?.authenticated) && Boolean(firstEnabledToken?.key));
-      const probeKeyArg =
+      let probeKeyArg =
         session?.authMode === "api_key" ? undefined : firstEnabledToken?.key;
+      if (
+        probeKeyArg &&
+        (probeKeyArg.includes("*") || probeKeyArg.includes("•")) &&
+        firstEnabledToken &&
+        firstEnabledToken.id > 0
+      ) {
+        try {
+          probeKeyArg = await zhudongApi.revealTokenKey(firstEnabledToken.id);
+        } catch {
+          // 保留原值交由 probeApiKey 返回明确错误提示
+        }
+      }
 
       const [statusRes, probeRes] = await Promise.allSettled([
         siteStatusQuery.refetch(),

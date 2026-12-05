@@ -18,11 +18,11 @@ use reqwest::header::{
 use serde_json::{json, Value};
 
 use super::types::{
-    fallback_groups, fallback_models, fallback_pricing_snapshot, infer_vendor, mask_secret,
-    normalize_api_key, quota_to_cny, ZhudongCreateTokenInput, ZhudongGroupInfo, ZhudongKeyBilling,
-    ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary, ZhudongModelInfo,
-    ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse,
-    ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QUOTA_PER_UNIT,
+    fallback_groups, fallback_models, fallback_pricing_snapshot, infer_vendor, is_masked_api_key,
+    mask_secret, normalize_api_key, quota_to_cny, ZhudongCreateTokenInput, ZhudongGroupInfo,
+    ZhudongKeyBilling, ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary,
+    ZhudongModelInfo, ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken,
+    ZhudongTokenListResponse, ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QUOTA_PER_UNIT,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1124,10 +1124,40 @@ impl ZhudongClient {
             (Vec::new(), 0, safe_page, safe_size)
         };
 
-        let items = raw_items
+        let mut items: Vec<ZhudongToken> = raw_items
             .iter()
             .map(|item| parse_token_item(item, quota_per_unit))
             .collect();
+
+        // 新版 new-api 的 GET /api/token/ 默认返回打码密钥（如 abcd**********gjTb）；
+        // 检测到脱敏占位串时，单次批量调用 POST /api/token/batch/keys 还原真实明文密钥。
+        let masked_ids: Vec<i64> = items
+            .iter()
+            .filter(|t| t.id > 0 && is_masked_api_key(&t.key))
+            .map(|t| t.id)
+            .collect();
+        let mut final_cookie = refreshed_cookie;
+        if !masked_ids.is_empty() {
+            let next_auth = with_updated_cookie(auth, final_cookie.as_deref());
+            match Self::get_token_keys_batch(base_url, &next_auth, &masked_ids).await {
+                Ok((key_map, cookie2)) => {
+                    if cookie2.is_some() {
+                        final_cookie = cookie2;
+                    }
+                    for item in &mut items {
+                        if let Some(full_key) = key_map.get(&item.id) {
+                            item.masked_key = mask_secret(full_key);
+                            item.key = full_key.clone();
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "[ZhudongClient] 批量获取明文密钥失败，将在配置写入或复制时按单条接口补拉: {err}"
+                    );
+                }
+            }
+        }
 
         Ok((
             ZhudongTokenListResponse {
@@ -1136,8 +1166,85 @@ impl ZhudongClient {
                 page: resp_page,
                 size: resp_size,
             },
-            refreshed_cookie,
+            final_cookie,
         ))
+    }
+
+    /// 获取单条令牌的完整明文 API Key（新版 new-api：`POST /api/token/{id}/key`）
+    pub async fn get_token_key(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        token_id: i64,
+    ) -> Result<(String, Option<String>), String> {
+        if token_id <= 0 {
+            return Err("无效的令牌 ID".to_string());
+        }
+        let url = format!(
+            "{}/api/token/{token_id}/key",
+            base_url.trim_end_matches('/')
+        );
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let req = auth.apply_headers(client.post(&url).timeout(REQUEST_TIMEOUT))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("获取令牌明文密钥失败: {e}"))?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let refreshed_cookie = auth
+            .current_cookie()
+            .and_then(|c| merge_set_cookies(c, &headers));
+        let active_secrets = auth.active_secrets();
+        let full_key = parse_token_key_response(status, &body, &active_secrets)?;
+        Ok((full_key, refreshed_cookie))
+    }
+
+    /// 批量获取多条令牌的完整明文 API Key（新版 new-api：`POST /api/token/batch/keys`，每批最多 100 条）
+    pub async fn get_token_keys_batch(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        ids: &[i64],
+    ) -> Result<(HashMap<i64, String>, Option<String>), String> {
+        let mut unique_ids: Vec<i64> = Vec::new();
+        for &id in ids {
+            if id > 0 && !unique_ids.contains(&id) {
+                unique_ids.push(id);
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok((HashMap::new(), None));
+        }
+
+        let url = format!("{}/api/token/batch/keys", base_url.trim_end_matches('/'));
+        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
+        let mut merged: HashMap<i64, String> = HashMap::new();
+        let mut refreshed_cookie: Option<String> = None;
+
+        for chunk in unique_ids.chunks(100) {
+            let step_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
+            let req = step_auth.apply_headers(
+                client
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(&json!({ "ids": chunk }))
+                    .timeout(REQUEST_TIMEOUT),
+            )?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("批量获取令牌明文密钥失败: {e}"))?;
+            let (status, headers, body) = read_response_text(resp).await?;
+            if let Some(next_cookie) = step_auth
+                .current_cookie()
+                .and_then(|c| merge_set_cookies(c, &headers))
+            {
+                refreshed_cookie = Some(next_cookie);
+            }
+            let active_secrets = step_auth.active_secrets();
+            let chunk_map = parse_token_keys_batch_response(status, &body, &active_secrets)?;
+            merged.extend(chunk_map);
+        }
+
+        Ok((merged, refreshed_cookie))
     }
 
     /// 新建站内 API 令牌（`POST /api/token/`），若接口未直接返回令牌对象则回查列表补全
@@ -1191,38 +1298,33 @@ impl ZhudongClient {
 
         if let Some(data) = json.get("data").filter(|d| d.is_object()) {
             let token = parse_token_item(data, quota_per_unit);
-            if !token.key.is_empty() {
+            if !token.key.is_empty() && !is_masked_api_key(&token.key) {
                 return Ok((token, refreshed_cookie));
             }
         }
 
         // new-api 标准实现 POST /api/token/ 成功时常返回 data: null，立即回查首屏列表取回最新创建项
-        let next_auth = match (auth, refreshed_cookie.as_ref()) {
-            (
-                ZhudongAuth::WebSession {
-                    access_token,
-                    user_id,
-                    ..
-                },
-                Some(new_cookie),
-            ) => ZhudongAuth::WebSession {
-                cookie: new_cookie.clone(),
-                access_token: access_token.clone(),
-                user_id: *user_id,
-            },
-            _ => auth.clone(),
-        };
+        let next_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
         let (list, cookie2) =
             Self::list_tokens(base_url, &next_auth, 1, 50, quota_per_unit).await?;
         if cookie2.is_some() {
             refreshed_cookie = cookie2;
         }
-        let matched = list
+        let mut matched = list
             .items
             .into_iter()
             .filter(|t| t.name == name)
             .max_by_key(|t| (t.created_time, t.id))
             .ok_or_else(|| "令牌已创建，但回查令牌列表未找到新建条目，请刷新重试".to_string())?;
+        if matched.id > 0 && is_masked_api_key(&matched.key) {
+            let key_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
+            let (full_key, cookie3) = Self::get_token_key(base_url, &key_auth, matched.id).await?;
+            if cookie3.is_some() {
+                refreshed_cookie = cookie3;
+            }
+            matched.masked_key = mask_secret(&full_key);
+            matched.key = full_key;
+        }
         Ok((matched, refreshed_cookie))
     }
 
@@ -1376,6 +1478,9 @@ impl ZhudongClient {
         if key.is_empty() {
             return Err("请输入有效的 API Key（sk- 开头）".to_string());
         }
+        if is_masked_api_key(&key) {
+            return Err("检测到脱敏密钥（含 * 号），请粘贴完整的 sk- API Key".to_string());
+        }
         let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| "API Key 包含非法请求头字符".to_string())?;
         let base = base_url.trim_end_matches('/');
@@ -1503,6 +1608,72 @@ impl ZhudongClient {
 
         merge_pricing_snapshot(live_pricing.as_ref(), usable_groups.as_ref(), &user_models)
     }
+}
+
+fn with_updated_cookie(auth: &ZhudongAuth, refreshed_cookie: Option<&str>) -> ZhudongAuth {
+    match (auth, refreshed_cookie) {
+        (
+            ZhudongAuth::WebSession {
+                access_token,
+                user_id,
+                ..
+            },
+            Some(new_cookie),
+        ) => ZhudongAuth::WebSession {
+            cookie: new_cookie.to_string(),
+            access_token: access_token.clone(),
+            user_id: *user_id,
+        },
+        _ => auth.clone(),
+    }
+}
+
+fn parse_token_key_response(
+    status: u16,
+    body: &str,
+    active_secrets: &[&str],
+) -> Result<String, String> {
+    let json = parse_json_body(status, body, "POST /api/token/{id}/key", active_secrets)?;
+    check_new_api_envelope(status, &json, "POST /api/token/{id}/key", active_secrets)?;
+    let raw_key = json
+        .pointer("/data/key")
+        .or_else(|| json.get("data"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let full_key = normalize_api_key(raw_key);
+    if full_key.is_empty() || is_masked_api_key(&full_key) {
+        return Err("站点未返回有效的明文 API 密钥，请刷新后重试".to_string());
+    }
+    Ok(full_key)
+}
+
+fn parse_token_keys_batch_response(
+    status: u16,
+    body: &str,
+    active_secrets: &[&str],
+) -> Result<HashMap<i64, String>, String> {
+    let json = parse_json_body(status, body, "POST /api/token/batch/keys", active_secrets)?;
+    check_new_api_envelope(status, &json, "POST /api/token/batch/keys", active_secrets)?;
+    let keys_obj = json
+        .pointer("/data/keys")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "批量明文密钥响应缺少 data.keys 字段".to_string())?;
+    let mut map = HashMap::with_capacity(keys_obj.len());
+    for (id_str, val) in keys_obj {
+        let Ok(id) = id_str.trim().parse::<i64>() else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        if let Some(raw_key) = val.as_str() {
+            let full_key = normalize_api_key(raw_key);
+            if !full_key.is_empty() && !is_masked_api_key(&full_key) {
+                map.insert(id, full_key);
+            }
+        }
+    }
+    Ok(map)
 }
 
 fn build_logs_url(
@@ -3346,5 +3517,28 @@ mod tests {
         assert_eq!(multi_none.period_tokens, None);
         assert!(!multi_none.is_period_aggregate);
         assert!((multi_none.total_cny - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn token_key_unmask_parsers_normalize_and_reject_masked_values() {
+        let single_body = r#"{"success":true,"message":"","data":{"key":"RealPlainKey123456"}}"#;
+        assert_eq!(
+            parse_token_key_response(200, single_body, &[]).unwrap(),
+            "sk-RealPlainKey123456"
+        );
+        let single_prefixed =
+            r#"{"success":true,"message":"","data":{"key":"sk-AlreadyPrefixed999"}}"#;
+        assert_eq!(
+            parse_token_key_response(200, single_prefixed, &[]).unwrap(),
+            "sk-AlreadyPrefixed999"
+        );
+        let single_masked = r#"{"success":true,"message":"","data":{"key":"abcd**********gjTb"}}"#;
+        assert!(parse_token_key_response(200, single_masked, &[]).is_err());
+
+        let batch_body = r#"{"success":true,"data":{"keys":{"18448":"RealKeyA111","18449":"sk-RealKeyB222","18450":"bad**********mask"}}}"#;
+        let map = parse_token_keys_batch_response(200, batch_body, &[]).unwrap();
+        assert_eq!(map.get(&18448).map(String::as_str), Some("sk-RealKeyA111"));
+        assert_eq!(map.get(&18449).map(String::as_str), Some("sk-RealKeyB222"));
+        assert!(!map.contains_key(&18450));
     }
 }

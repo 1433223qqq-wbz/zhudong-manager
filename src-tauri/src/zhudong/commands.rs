@@ -1,4 +1,4 @@
-//! 诛冬AI管家 22 个 Tauri IPC 命令入口。
+//! 诛冬AI管家 23 个 Tauri IPC 命令入口。
 
 use tauri::{AppHandle, State};
 
@@ -11,8 +11,8 @@ use super::auth::{
 use super::bridge::{deactivate_provider, get_apps_sync_status, inject_provider, switch_official};
 use super::client::{normalize_page_number, ZhudongClient};
 use super::types::{
-    mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput, ApiKeyLoginInput,
-    ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput,
+    is_masked_api_key, mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput,
+    ApiKeyLoginInput, ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput,
     ZhudongDesktopClientsStatus, ZhudongInjectRequest, ZhudongInjectResult, ZhudongInstallerResult,
     ZhudongKeyBilling, ZhudongLoginWindowResult, ZhudongLogsPage, ZhudongLogsQuery,
     ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken,
@@ -300,14 +300,26 @@ pub async fn zhudong_get_apps_sync_status(
     .map_err(|e| format!("读取应用同步状态失败: {e}"))?
 }
 
-/// 16. 向单个 AI 应用一键注入/原地更新诛冬供应商
+/// 16. 向单个 AI 应用一键注入/原地更新诛冬供应商（若前端传入脱敏密钥则自动按令牌 ID 拉取明文密钥）
 #[tauri::command]
 pub async fn zhudong_inject_provider(
     app: AppHandle,
     state: State<'_, AppState>,
     zhudong: State<'_, ZhudongState>,
-    request: ZhudongInjectRequest,
+    mut request: ZhudongInjectRequest,
 ) -> Result<ZhudongInjectResult, String> {
+    let masked_token_id = if is_masked_api_key(&request.api_key) {
+        request.token_id.filter(|&id| id > 0)
+    } else {
+        None
+    };
+    if let Some(token_id) = masked_token_id {
+        let full_key = with_account_auth(zhudong.inner(), move |base_url, _, auth| async move {
+            ZhudongClient::get_token_key(&base_url, &auth, token_id).await
+        })
+        .await?;
+        request.api_key = full_key;
+    }
     let store = zhudong.store.clone();
     let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
         .await
@@ -323,17 +335,67 @@ pub async fn zhudong_inject_provider(
     .await
 }
 
-/// 17. 批量向多个 AI 应用一键注入/更新诛冬供应商（即使后续某项失败，已成功激活项仍刷新托盘）
+/// 17. 批量向多个 AI 应用一键注入/更新诛冬供应商（自动批量还原脱敏密钥；即使后续某项失败，已成功激活项仍刷新托盘）
 #[tauri::command]
 pub async fn zhudong_batch_inject_providers(
     app: AppHandle,
     state: State<'_, AppState>,
     zhudong: State<'_, ZhudongState>,
-    requests: Vec<ZhudongInjectRequest>,
+    mut requests: Vec<ZhudongInjectRequest>,
 ) -> Result<Vec<ZhudongInjectResult>, String> {
     if requests.len() > 64 {
         return Err("单次批量注入最多支持 64 个应用".to_string());
     }
+
+    let mut masked_ids: Vec<i64> = Vec::new();
+    for req in &requests {
+        if !is_masked_api_key(&req.api_key) {
+            continue;
+        }
+        if let Some(id) = req
+            .token_id
+            .filter(|&id| id > 0 && !masked_ids.contains(&id))
+        {
+            masked_ids.push(id);
+        }
+    }
+    if !masked_ids.is_empty() {
+        let ids_for_batch = masked_ids.clone();
+        let resolved_map = match with_account_auth(zhudong.inner(), move |base_url, _, auth| {
+            let ids = ids_for_batch.clone();
+            async move { ZhudongClient::get_token_keys_batch(&base_url, &auth, &ids).await }
+        })
+        .await
+        {
+            Ok(map) => map,
+            Err(_) => {
+                let mut fallback_map = std::collections::HashMap::new();
+                for token_id in &masked_ids {
+                    let tid = *token_id;
+                    let key =
+                        with_account_auth(zhudong.inner(), move |base_url, _, auth| async move {
+                            ZhudongClient::get_token_key(&base_url, &auth, tid).await
+                        })
+                        .await?;
+                    fallback_map.insert(tid, key);
+                }
+                fallback_map
+            }
+        };
+        for req in &mut requests {
+            if !is_masked_api_key(&req.api_key) {
+                continue;
+            }
+            if let Some(full_key) = req
+                .token_id
+                .filter(|&id| id > 0)
+                .and_then(|id| resolved_map.get(&id))
+            {
+                req.api_key = full_key.clone();
+            }
+        }
+    }
+
     let store = zhudong.store.clone();
     let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
         .await
@@ -434,4 +496,16 @@ pub async fn zhudong_detect_desktop_clients() -> Result<ZhudongDesktopClientsSta
     tauri::async_runtime::spawn_blocking(super::app_launcher::detect_desktop_clients)
         .await
         .map_err(|e| format!("检测桌面客户端安装状态失败: {e}"))
+}
+
+/// 23. 按令牌 ID 获取单条站内令牌的完整明文 API Key（用于复制与写入前还原）
+#[tauri::command]
+pub async fn zhudong_reveal_token_key(
+    zhudong: State<'_, ZhudongState>,
+    id: i64,
+) -> Result<String, String> {
+    with_account_auth(zhudong.inner(), move |base_url, _, auth| async move {
+        ZhudongClient::get_token_key(&base_url, &auth, id).await
+    })
+    .await
 }

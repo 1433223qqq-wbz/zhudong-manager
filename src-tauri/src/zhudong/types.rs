@@ -620,6 +620,14 @@ pub fn normalize_api_key(raw: &str) -> String {
     }
 }
 
+/// 判断密钥是否仍处于服务端脱敏打码状态（如新版 new-api `GET /api/token/` 返回的 `sk-abcd**********gjTb`）。
+///
+/// 真实 API 密钥绝不会包含 `*` 或 `•`，因此一旦检测到掩码字符即禁止直接写入客户端配置或剪贴板。
+pub fn is_masked_api_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    !trimmed.is_empty() && (trimmed.contains('*') || trimmed.contains('•'))
+}
+
 /// 脱敏展示密钥（用于 UI 展示与安全日志，绝不泄漏完整凭据）。
 pub fn mask_secret(secret: &str) -> String {
     let trimmed = secret.trim();
@@ -1479,5 +1487,15 @@ mod tests {
         assert_eq!(serialized["periodCny"], serde_json::json!(12.5));
         assert_eq!(serialized["periodTokens"], serde_json::json!(45_000));
         assert_eq!(serialized["isPeriodAggregate"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn masked_api_key_detector_flags_asterisks_and_allows_real_keys() {
+        assert!(is_masked_api_key("sk-abcd**********gjTb"));
+        assert!(is_masked_api_key("abcd**********gjTb"));
+        assert!(is_masked_api_key("sk-abcd••••gjTb"));
+        assert!(!is_masked_api_key(""));
+        assert!(!is_masked_api_key("   "));
+        assert!(!is_masked_api_key("sk-test-plain-key-1234"));
     }
 }

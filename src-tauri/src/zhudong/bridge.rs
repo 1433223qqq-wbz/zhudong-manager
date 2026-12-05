@@ -30,8 +30,8 @@ use crate::store::AppState;
 
 use super::store::{PreZhudongRestoreTarget, ZhudongStore};
 use super::types::{
-    deterministic_provider_id, normalize_api_key, ZhudongAppSyncStatus, ZhudongBridgedProvider,
-    ZhudongInjectRequest, ZhudongInjectResult,
+    deterministic_provider_id, is_masked_api_key, normalize_api_key, ZhudongAppSyncStatus,
+    ZhudongBridgedProvider, ZhudongInjectRequest, ZhudongInjectResult,
 };
 
 const CLAUDE_OFFICIAL_SEED_ID: &str = "claude-official";
@@ -301,6 +301,12 @@ pub fn build_bridged_provider(
     let api_key = normalize_api_key(&request.api_key);
     if api_key.is_empty() {
         return Err("API Key 不能为空".to_string());
+    }
+    if is_masked_api_key(&api_key) {
+        return Err(
+            "检测到脱敏密钥（含 * 号），已阻止写入客户端配置；请刷新密钥列表或重新登录后重试"
+                .to_string(),
+        );
     }
 
     let group = request.group.trim();
@@ -3621,5 +3627,27 @@ mod tests {
         let saved_grok_toml = saved_grok.settings_config["config"].as_str().unwrap();
         assert!(!saved_grok_toml.contains("mcp_servers"));
         crate::grok_config::validate_config_toml(saved_grok_toml).unwrap();
+    }
+
+    #[test]
+    fn build_bridged_provider_rejects_masked_api_key() {
+        let req = ZhudongInjectRequest {
+            app: "dsh".into(),
+            token_id: Some(18448),
+            api_key: "sk-abcd**********gjTb".into(),
+            token_name: "默认密钥".into(),
+            group: "deepseek".into(),
+            model: Some("deepseek-chat".into()),
+            haiku_model: None,
+            sonnet_model: None,
+            opus_model: None,
+            api_format: None,
+            activate: true,
+            enable_proxy_route: None,
+            extra_models: None,
+        };
+        let err = build_bridged_provider(&AppType::Dsh, DEFAULT_BASE_URL, &req)
+            .expect_err("masked key must be rejected before writing any client config");
+        assert!(err.contains("脱敏密钥"));
     }
 }

@@ -379,6 +379,10 @@ export const zhudongApi = {
     return await invoke<boolean>("zhudong_delete_token", { id });
   },
 
+  async revealTokenKey(id: number): Promise<string> {
+    return await invoke<string>("zhudong_reveal_token_key", { id });
+  },
+
   async fetchLogs(input?: ZhudongLogsQuery): Promise<ZhudongLogsPage> {
     return await invoke<ZhudongLogsPage>("zhudong_fetch_logs", {
       ...(input ? { input } : {}),
