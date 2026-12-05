@@ -135,10 +135,10 @@ const STREAM_CHECK_UNSUPPORTED_APPS = new Set<AppId>([
 
 function isRecommendedGroup(
   group: string | null | undefined,
-  app: ZhudongAppSpec,
+  recommendedGroups: readonly string[],
 ): boolean {
   if (!group) return false;
-  return app.recommendedGroups.includes(group);
+  return recommendedGroups.includes(group);
 }
 
 function deriveApiFormat(appId: AppId, model: string): string {
@@ -418,26 +418,120 @@ export function MyAiAppsView({
 
   const currentAppSync = syncByApp.get(selectedAppId);
 
+  const hasLivePricing = pricingQuery.data?.source === "live";
+  const hasLiveGroupFilter =
+    hasLivePricing ||
+    Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
+
   const availableGroups = useMemo(() => {
-    const names = new Set<string>();
-    const list: { name: string; ratioText: string }[] = [];
-    for (const g of ZHUDONG_FALLBACK_GROUPS) {
-      names.add(g.name);
-      list.push({ name: g.name, ratioText: g.ratioText });
-    }
-    for (const g of pricingQuery.data?.groups ?? []) {
-      if (g.name && !names.has(g.name)) {
+    if (hasLiveGroupFilter && pricingQuery.data) {
+      const names = new Set<string>();
+      const list: { name: string; ratioText: string }[] = [];
+      for (const g of pricingQuery.data.groups) {
+        if (!g.name || g.usable === false || names.has(g.name)) continue;
         names.add(g.name);
         list.push({
           name: g.name,
           ratioText:
-            g.ratioLabel ||
-            (typeof g.ratio === "number" ? `${g.ratio}x` : "标准倍率"),
+            g.ratioLabel?.trim() ||
+            (typeof g.ratio === "number" && g.ratio > 0
+              ? `${g.ratio.toFixed(2)}x`
+              : "标准倍率"),
         });
       }
+      if (list.length === 0) {
+        return [{ name: "default", ratioText: "标准倍率" }];
+      }
+      return list;
     }
-    return list;
+
+    const map = new Map<string, { name: string; ratioText: string }>();
+    for (const g of ZHUDONG_FALLBACK_GROUPS) {
+      map.set(g.name, { name: g.name, ratioText: g.ratioText });
+    }
+    for (const g of pricingQuery.data?.groups ?? []) {
+      if (!g.name) continue;
+      const existing = map.get(g.name);
+      const liveRatio =
+        g.ratioLabel?.trim() ||
+        (typeof g.ratio === "number" && g.ratio > 0
+          ? `${g.ratio.toFixed(2)}x`
+          : undefined);
+      map.set(g.name, {
+        name: g.name,
+        ratioText: liveRatio || existing?.ratioText || "标准倍率",
+      });
+    }
+    return Array.from(map.values());
+  }, [hasLiveGroupFilter, pricingQuery.data]);
+
+  const usableGroupNameSet = useMemo(
+    () => new Set(availableGroups.map((g) => g.name)),
+    [availableGroups],
+  );
+
+  const liveGroupRatioByName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of pricingQuery.data?.groups ?? []) {
+      if (!g.name) continue;
+      map.set(
+        g.name,
+        g.ratioLabel?.trim() ||
+          (typeof g.ratio === "number" && g.ratio > 0
+            ? `${g.ratio.toFixed(2)}x`
+            : "标准倍率"),
+      );
+    }
+    return map;
   }, [pricingQuery.data?.groups]);
+
+  const getLiveGroupRatioBadge = (
+    groupName: string | null | undefined,
+  ): string => {
+    if (!groupName) return getGroupRatioBadge(groupName);
+    return liveGroupRatioByName.get(groupName) ?? getGroupRatioBadge(groupName);
+  };
+
+  const liveModelIdSet = useMemo(() => {
+    if (!hasLivePricing || !pricingQuery.data) return null;
+    return new Set(
+      pricingQuery.data.models.map((m) => m.id).filter((id) => Boolean(id)),
+    );
+  }, [hasLivePricing, pricingQuery.data]);
+
+  const effectiveRecommendedGroups = useMemo(() => {
+    if (hasLiveGroupFilter && availableGroups.length > 0) {
+      return selectedApp.recommendedGroups.filter((g) =>
+        usableGroupNameSet.has(g),
+      );
+    }
+    return selectedApp.recommendedGroups;
+  }, [
+    availableGroups.length,
+    hasLiveGroupFilter,
+    selectedApp.recommendedGroups,
+    usableGroupNameSet,
+  ]);
+
+  const primaryRecommendedGroup =
+    hasLiveGroupFilter && availableGroups.length > 0
+      ? (effectiveRecommendedGroups[0] ?? availableGroups[0].name)
+      : (selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name);
+
+  useEffect(() => {
+    if (
+      createOpen &&
+      availableGroups.length > 0 &&
+      !availableGroups.some((g) => g.name === newTokenGroup)
+    ) {
+      const nextGroup = availableGroups.some(
+        (g) => g.name === primaryRecommendedGroup,
+      )
+        ? primaryRecommendedGroup
+        : availableGroups[0].name;
+      setNewTokenGroup(nextGroup);
+    }
+  }, [createOpen, availableGroups, newTokenGroup, primaryRecommendedGroup]);
 
   const getModelOptionsFor = (app: ZhudongAppSpec, group?: string | null) => {
     const ordered: string[] = [];
@@ -448,6 +542,54 @@ export function MyAiAppsView({
         ordered.push(id);
       }
     };
+
+    if (hasLivePricing && pricingQuery.data) {
+      const liveIds = liveModelIdSet ?? new Set<string>();
+      // Exact group match FIRST from live pricing models only
+      if (group) {
+        for (const m of pricingQuery.data.models) {
+          if (m.groups.includes(group)) {
+            pushUnique(m.id);
+          }
+        }
+      }
+      const groupMatchedCount = ordered.length;
+      if (groupMatchedCount > 0) {
+        const defaultIdx = ordered.indexOf(app.defaultModel);
+        if (defaultIdx > 0) {
+          ordered.splice(defaultIdx, 1);
+          ordered.unshift(app.defaultModel);
+        }
+        for (const id of app.suggestedModels) {
+          if (liveIds.has(id)) {
+            pushUnique(id);
+          }
+        }
+      } else {
+        for (const id of app.suggestedModels) {
+          if (liveIds.has(id)) {
+            pushUnique(id);
+          }
+        }
+        if (ordered.length === 0) {
+          for (const m of pricingQuery.data.models.slice(0, 20)) {
+            pushUnique(m.id);
+          }
+        }
+        if (ordered.length === 0) {
+          for (const id of app.suggestedModels) {
+            pushUnique(id);
+          }
+        }
+        const defaultIdx = ordered.indexOf(app.defaultModel);
+        if (defaultIdx > 0) {
+          ordered.splice(defaultIdx, 1);
+          ordered.unshift(app.defaultModel);
+        }
+      }
+      return ordered;
+    }
+
     // Exact group match FIRST so the selected group's models take priority over app defaults
     if (group) {
       for (const m of pricingQuery.data?.models ?? []) {
@@ -511,15 +653,19 @@ export function MyAiAppsView({
   const sortedTokens = useMemo(() => {
     const raw = tokensQuery.data?.items ?? [];
     return [...raw].sort((a, b) => {
-      const aRec = isRecommendedGroup(a.group, selectedApp) ? 1 : 0;
-      const bRec = isRecommendedGroup(b.group, selectedApp) ? 1 : 0;
+      const aRec = isRecommendedGroup(a.group, effectiveRecommendedGroups)
+        ? 1
+        : 0;
+      const bRec = isRecommendedGroup(b.group, effectiveRecommendedGroups)
+        ? 1
+        : 0;
       if (aRec !== bRec) return bRec - aRec;
       const aEnabled = a.status === 1 ? 1 : 0;
       const bEnabled = b.status === 1 ? 1 : 0;
       if (aEnabled !== bEnabled) return bEnabled - aEnabled;
       return b.id - a.id;
     });
-  }, [tokensQuery.data?.items, selectedApp]);
+  }, [tokensQuery.data?.items, effectiveRecommendedGroups]);
 
   const enabledTokens = useMemo(
     () => sortedTokens.filter((tok) => tok.status === 1),
@@ -580,14 +726,15 @@ export function MyAiAppsView({
     switchOfficialMutation.isPending ||
     batchInjectMutation.isPending;
 
-  const primaryRecommendedGroup =
-    selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name;
-
   const hasRecommendedGroupToken = useMemo(() => {
+    const targetGroups =
+      effectiveRecommendedGroups.length > 0
+        ? effectiveRecommendedGroups
+        : [primaryRecommendedGroup];
     return enabledTokens.some((tok) =>
-      isRecommendedGroup(tok.group, selectedApp),
+      isRecommendedGroup(tok.group, targetGroups),
     );
-  }, [enabledTokens, selectedApp]);
+  }, [enabledTokens, effectiveRecommendedGroups, primaryRecommendedGroup]);
 
   const selectedToolInfo = selectedApp.toolName
     ? toolVersionByName.get(selectedApp.toolName)
@@ -698,7 +845,12 @@ export function MyAiAppsView({
       return;
     }
     setNewTokenName(`${selectedApp.shortName}-诛冬专属`);
-    setNewTokenGroup(primaryRecommendedGroup);
+    const initialGroup =
+      availableGroups.length > 0 &&
+      !availableGroups.some((g) => g.name === primaryRecommendedGroup)
+        ? availableGroups[0].name
+        : primaryRecommendedGroup;
+    setNewTokenGroup(initialGroup);
     setNewTokenUnlimited(true);
     setNewTokenBudgetCny("20");
     setInjectAfterCreate(true);
@@ -917,8 +1069,15 @@ export function MyAiAppsView({
       for (const app of ZHUDONG_APPS) {
         const existing = next[app.id];
         if (existing === undefined || !enabledIds.has(existing)) {
+          const recGroups =
+            hasLiveGroupFilter && availableGroups.length > 0
+              ? app.recommendedGroups.filter((g) => usableGroupNameSet.has(g))
+              : app.recommendedGroups;
           const match =
-            enabledTokens.find((t) => isRecommendedGroup(t.group, app)) ??
+            enabledTokens.find((t) => isRecommendedGroup(t.group, recGroups)) ??
+            (hasLiveGroupFilter && availableGroups.length > 0
+              ? enabledTokens.find((t) => usableGroupNameSet.has(t.group))
+              : undefined) ??
             enabledTokens[0];
           if (match) {
             next[app.id] = match.id;
@@ -928,7 +1087,13 @@ export function MyAiAppsView({
       }
       return changed ? next : prev;
     });
-  }, [batchOpen, enabledTokens]);
+  }, [
+    availableGroups.length,
+    batchOpen,
+    enabledTokens,
+    hasLiveGroupFilter,
+    usableGroupNameSet,
+  ]);
 
   const handleOpenBatchModal = () => {
     if (!isAuthenticated) {
@@ -938,8 +1103,15 @@ export function MyAiAppsView({
     }
     const defaults: Partial<Record<AppId, number>> = {};
     for (const app of ZHUDONG_APPS) {
+      const recGroups =
+        hasLiveGroupFilter && availableGroups.length > 0
+          ? app.recommendedGroups.filter((g) => usableGroupNameSet.has(g))
+          : app.recommendedGroups;
       const match =
-        enabledTokens.find((t) => isRecommendedGroup(t.group, app)) ??
+        enabledTokens.find((t) => isRecommendedGroup(t.group, recGroups)) ??
+        (hasLiveGroupFilter && availableGroups.length > 0
+          ? enabledTokens.find((t) => usableGroupNameSet.has(t.group))
+          : undefined) ??
         enabledTokens[0];
       if (match) {
         defaults[app.id] = match.id;
@@ -1568,13 +1740,19 @@ export function MyAiAppsView({
                   type="button"
                   variant="quiet"
                   size="compact"
-                  disabled={tokensQuery.isFetching}
-                  onClick={() => void tokensQuery.refetch()}
+                  disabled={tokensQuery.isFetching || pricingQuery.isFetching}
+                  onClick={() =>
+                    void Promise.allSettled([
+                      tokensQuery.refetch(),
+                      pricingQuery.refetch(),
+                    ])
+                  }
                 >
                   <RefreshCw
                     className={cn(
                       "h-3.5 w-3.5",
-                      tokensQuery.isFetching && "animate-spin",
+                      (tokensQuery.isFetching || pricingQuery.isFetching) &&
+                        "animate-spin",
                     )}
                   />
                   刷新密钥
@@ -1627,7 +1805,10 @@ export function MyAiAppsView({
                           点击右侧按钮将自动为您在诛冬后台创建该分组无限额密钥，并一键写入{" "}
                           {selectedApp.name}（默认模型{" "}
                           <span className="font-mono">
-                            {selectedApp.defaultModel}
+                            {getModelOptionsFor(
+                              selectedApp,
+                              primaryRecommendedGroup,
+                            )[0] ?? selectedApp.defaultModel}
                           </span>
                           ）。
                         </p>
@@ -1708,7 +1889,14 @@ export function MyAiAppsView({
                     {sortedTokens.map((token) => {
                       const recommended = isRecommendedGroup(
                         token.group,
-                        selectedApp,
+                        effectiveRecommendedGroups,
+                      );
+                      const isGroupUnavailable = Boolean(
+                        isAccountLoggedIn &&
+                          hasLiveGroupFilter &&
+                          availableGroups.length > 0 &&
+                          token.group &&
+                          !usableGroupNameSet.has(token.group),
                       );
                       const isActive = isTokenActiveInCurrentApp(token);
                       const cardKey = `${selectedApp.id}:tok-${token.id}`;
@@ -1770,9 +1958,17 @@ export function MyAiAppsView({
                               <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 font-medium text-fg-1">
                                 {token.group || "default"}
                                 <span className="text-action-text">
-                                  · {getGroupRatioBadge(token.group)}
+                                  · {getLiveGroupRatioBadge(token.group)}
                                 </span>
                               </span>
+                              {isGroupUnavailable && (
+                                <span
+                                  className="rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-medium text-warning-text"
+                                  title="该分组已在站点下架或当前账号不可用，建议新建可用分组密钥"
+                                >
+                                  分组已下架或不可用
+                                </span>
+                              )}
                               <span className="tabular-nums">{quotaLabel}</span>
                               <button
                                 type="button"

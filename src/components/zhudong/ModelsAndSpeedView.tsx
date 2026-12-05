@@ -46,6 +46,13 @@ const BASE_VENDORS = [
 
 const EXTRA_VENDOR_ORDER = ["Google", "xAI", "通义千问", "MiniMax"] as const;
 
+const fallbackGroupMeta = new Map(
+  ZHUDONG_FALLBACK_GROUPS.map((g) => [g.name, g]),
+);
+const fallbackModelMeta = new Map(
+  ZHUDONG_FALLBACK_MODELS.map((m) => [m.id, m]),
+);
+
 function inferVendorFromModelId(id: string, liveVendor?: string): string {
   if (liveVendor && liveVendor.trim()) return liveVendor.trim();
   const lower = id.toLowerCase();
@@ -130,7 +137,12 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, true);
   const probeMutation = useZhudongProbeApiKey();
 
-  // Merge 13 commercial groups with live pricing snapshot
+  const hasLivePricing = pricingQuery.data?.source === "live";
+  const hasLiveGroupFilter =
+    hasLivePricing ||
+    Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
+
+  // Strictly use live usable groups when synced; fall back to reference catalog offline
   const groups = useMemo(() => {
     const map = new Map<
       string,
@@ -141,6 +153,29 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         highlight: boolean;
       }
     >();
+
+    if (hasLiveGroupFilter && pricingQuery.data) {
+      for (const live of pricingQuery.data.groups) {
+        if (!live.name || live.usable === false) continue;
+        const fallback = fallbackGroupMeta.get(live.name);
+        const liveDesc = live.description?.trim() ?? "";
+        const ratioText =
+          live.ratioLabel?.trim() ||
+          (typeof live.ratio === "number" && live.ratio > 0
+            ? `${live.ratio.toFixed(2)}x`
+            : fallback?.ratioText || "标准倍率");
+        map.set(live.name, {
+          name: live.name,
+          ratioText,
+          note: liveDesc || fallback?.note || "商业可用线路分组",
+          highlight: Boolean(
+            live.highlight || (!liveDesc && fallback?.highlight),
+          ),
+        });
+      }
+      return Array.from(map.values());
+    }
+
     for (const g of ZHUDONG_FALLBACK_GROUPS) {
       map.set(g.name, {
         name: g.name,
@@ -150,22 +185,24 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       });
     }
     for (const live of pricingQuery.data?.groups ?? []) {
+      if (!live.name) continue;
       const existing = map.get(live.name);
+      const liveDesc = live.description?.trim() ?? "";
       map.set(live.name, {
         name: live.name,
         ratioText:
-          live.ratioLabel ||
-          (typeof live.ratio === "number"
-            ? `${live.ratio}x`
+          live.ratioLabel?.trim() ||
+          (typeof live.ratio === "number" && live.ratio > 0
+            ? `${live.ratio.toFixed(2)}x`
             : existing?.ratioText || "标准倍率"),
-        note: live.description || existing?.note || "商业可用线路分组",
+        note: liveDesc || existing?.note || "商业可用线路分组",
         highlight: Boolean(live.highlight || existing?.highlight),
       });
     }
     return Array.from(map.values());
-  }, [pricingQuery.data?.groups]);
+  }, [hasLiveGroupFilter, pricingQuery.data]);
 
-  // Merge 35+ fallback models with live pricing models (preserving exact groups[])
+  // Strictly use live models when synced; fall back to reference catalog offline
   const models = useMemo(() => {
     const map = new Map<
       string,
@@ -180,6 +217,29 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         tag: string;
       }
     >();
+
+    if (hasLivePricing && pricingQuery.data) {
+      for (const live of pricingQuery.data.models) {
+        if (!live.id) continue;
+        const fallback = fallbackModelMeta.get(live.id);
+        map.set(live.id, {
+          id: live.id,
+          vendor: inferVendorFromModelId(
+            live.id,
+            live.vendor?.trim() || fallback?.vendor,
+          ),
+          protocol:
+            live.protocol?.trim() || fallback?.protocol || "OpenAI Compatible",
+          groups: [...live.groups],
+          billing: live.billingType || "token",
+          inPrice: live.inputPriceCny ?? 0,
+          outPrice: live.outputPriceCny ?? 0,
+          tag: live.tag?.trim() || fallback?.tag || "",
+        });
+      }
+      return Array.from(map.values());
+    }
+
     for (const m of ZHUDONG_FALLBACK_MODELS) {
       map.set(m.id, {
         id: m.id,
@@ -193,6 +253,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       });
     }
     for (const live of pricingQuery.data?.models ?? []) {
+      if (!live.id) continue;
       const existing = map.get(live.id);
       if (existing) {
         map.set(live.id, {
@@ -219,7 +280,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       }
     }
     return Array.from(map.values());
-  }, [pricingQuery.data?.models]);
+  }, [hasLivePricing, pricingQuery.data]);
 
   // Dynamically include any live vendors from Rust (Google, xAI, 通义千问, MiniMax, 其他...)
   const vendorOptions = useMemo(() => {
@@ -246,6 +307,18 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     }
     return [...BASE_VENDORS, ...orderedExtras];
   }, [models]);
+
+  useEffect(() => {
+    if (groupFilter !== "全部" && !groups.some((g) => g.name === groupFilter)) {
+      setGroupFilter("全部");
+    }
+  }, [groupFilter, groups]);
+
+  useEffect(() => {
+    if (vendorFilter !== "全部" && !vendorOptions.includes(vendorFilter)) {
+      setVendorFilter("全部");
+    }
+  }, [vendorFilter, vendorOptions]);
 
   const filteredModels = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -275,11 +348,13 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       }
       if (res.data?.source === "live") {
         const modelCount = res.data.models.length;
-        const groupCount = res.data.groups.length;
+        const groupCount = res.data.groups.filter(
+          (g) => g.usable !== false,
+        ).length;
         toast.success("已同步站点实时定价目录", {
           description:
-            modelCount > 0
-              ? `已获取 ${groupCount} 个分组与 ${modelCount} 个模型最新倍率`
+            modelCount > 0 || groupCount > 0
+              ? `已获取 ${groupCount} 个可用分组与 ${modelCount} 个模型最新倍率`
               : undefined,
         });
       } else {
@@ -409,7 +484,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       <AppPageHeader
         icon={<Gauge className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
         title="模型与线路"
-        subtitle={`${groups.length} 商业分组 · ${models.length} 主力模型`}
+        subtitle={`${groups.length} 可用分组 · ${models.length} 模型 · ${hasLivePricing ? "已与站点实时同步" : "内置参考目录"}`}
         actions={
           <div className="flex items-center gap-2">
             <Button

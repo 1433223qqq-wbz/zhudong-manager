@@ -567,22 +567,22 @@ fn i64_field(obj: &Value, keys: &[&str]) -> i64 {
     0
 }
 
+fn coerce_f64(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+        return Some(n);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n as f64);
+    }
+    v.as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+}
+
 fn f64_field(obj: &Value, keys: &[&str]) -> f64 {
     for key in keys {
-        if let Some(v) = obj.get(key) {
-            if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
-                return n;
-            }
-            if let Some(n) = v.as_i64() {
-                return n as f64;
-            }
-            if let Some(s) = v
-                .as_str()
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .filter(|n| n.is_finite())
-            {
-                return s;
-            }
+        if let Some(n) = obj.get(key).and_then(coerce_f64) {
+            return n;
         }
     }
     0.0
@@ -1251,7 +1251,7 @@ impl ZhudongClient {
         })
     }
 
-    /// 获取定价与商业分组目录：优先拉取在线 `/api/pricing` + `/api/user/self/groups` + `/api/user/models`
+    /// 获取定价与商业分组目录：并发拉取在线 `/api/pricing` + `/api/user/self/groups` + `/api/user/models`
     /// 并与内置 13 分组 / 35 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
     pub async fn fetch_pricing(
         base_url: &str,
@@ -1262,83 +1262,14 @@ impl ZhudongClient {
         let Ok(client) = crate::proxy::http_client::no_redirect_for_url(&pricing_url) else {
             return fallback_pricing_snapshot();
         };
+        let groups_url = format!("{base}/api/user/self/groups");
+        let models_url = format!("{base}/api/user/models");
 
-        let pricing_req = client
-            .get(&pricing_url)
-            .header(ACCEPT, "application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .timeout(Duration::from_secs(12));
-        let pricing_req = match auth {
-            Some(a) => a.apply_headers(pricing_req).unwrap_or_else(|_| {
-                client
-                    .get(&pricing_url)
-                    .header(ACCEPT, "application/json")
-                    .header(ACCEPT_ENCODING, "identity")
-                    .timeout(Duration::from_secs(12))
-            }),
-            None => pricing_req,
-        };
-
-        let live_pricing = match pricing_req.send().await {
-            Ok(resp) => match read_response_text(resp).await {
-                Ok((status, _, body)) if (200..300).contains(&status) => {
-                    serde_json::from_str::<Value>(&body).ok()
-                }
-                _ => None,
-            },
-            Err(_) => None,
-        };
-
-        // 若已登录，额外探测用户可用分组与可用模型列表
-        let mut usable_groups: Option<HashMap<String, (f64, String)>> = None;
-        let mut user_models: Vec<String> = Vec::new();
-        if let Some(a) = auth {
-            let groups_url = format!("{base}/api/user/self/groups");
-            if let Ok(req) =
-                a.apply_headers(client.get(&groups_url).timeout(Duration::from_secs(8)))
-            {
-                if let Ok(resp) = req.send().await {
-                    if let Ok((status, _, body)) = read_response_text(resp).await {
-                        if (200..300).contains(&status) {
-                            if let Ok(json) = serde_json::from_str::<Value>(&body) {
-                                if let Some(obj) = json.get("data").and_then(Value::as_object) {
-                                    let mut map = HashMap::new();
-                                    for (name, info) in obj {
-                                        let ratio = f64_field(info, &["ratio"]);
-                                        let desc = str_field(info, &["desc", "description"]);
-                                        map.insert(name.clone(), (ratio, desc));
-                                    }
-                                    if !map.is_empty() {
-                                        usable_groups = Some(map);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let models_url = format!("{base}/api/user/models");
-            if let Ok(req) =
-                a.apply_headers(client.get(&models_url).timeout(Duration::from_secs(8)))
-            {
-                if let Ok(resp) = req.send().await {
-                    if let Ok((status, _, body)) = read_response_text(resp).await {
-                        if (200..300).contains(&status) {
-                            if let Ok(json) = serde_json::from_str::<Value>(&body) {
-                                if let Some(arr) = json.get("data").and_then(Value::as_array) {
-                                    user_models = arr
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_string)
-                                        .collect();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let (live_pricing, usable_groups, user_models) = tokio::join!(
+            fetch_pricing_payload(&client, &pricing_url, auth),
+            fetch_usable_groups(&client, &groups_url, auth),
+            fetch_user_models(&client, &models_url, auth),
+        );
 
         merge_pricing_snapshot(live_pricing.as_ref(), usable_groups.as_ref(), &user_models)
     }
@@ -1719,6 +1650,139 @@ pub(crate) fn parse_probe_subscription_response(status: u16, body: &str) -> Opti
     ))
 }
 
+async fn fetch_pricing_payload(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&ZhudongAuth>,
+) -> Option<Value> {
+    let req = auth
+        .and_then(|a| {
+            a.apply_headers(client.get(url).timeout(Duration::from_secs(12)))
+                .ok()
+        })
+        .unwrap_or_else(|| {
+            client
+                .get(url)
+                .header(ACCEPT, "application/json")
+                .header(ACCEPT_ENCODING, "identity")
+                .timeout(Duration::from_secs(12))
+        });
+    let resp = req.send().await.ok()?;
+    let (status, _, body) = read_response_text(resp).await.ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    serde_json::from_str::<Value>(&body).ok()
+}
+
+async fn fetch_usable_groups(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&ZhudongAuth>,
+) -> Option<HashMap<String, (f64, String)>> {
+    let a = auth?;
+    let req = a
+        .apply_headers(client.get(url).timeout(Duration::from_secs(8)))
+        .ok()?;
+    let resp = req.send().await.ok()?;
+    let (status, _, body) = read_response_text(resp).await.ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let json = serde_json::from_str::<Value>(&body).ok()?;
+    if json.get("success") == Some(&Value::Bool(false)) {
+        return None;
+    }
+    json.get("data")
+        .and_then(Value::as_object)
+        .and_then(parse_usable_groups_map)
+}
+
+async fn fetch_user_models(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&ZhudongAuth>,
+) -> Vec<String> {
+    let Some(a) = auth else {
+        return Vec::new();
+    };
+    let Ok(req) = a.apply_headers(client.get(url).timeout(Duration::from_secs(8))) else {
+        return Vec::new();
+    };
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    let Ok((status, _, body)) = read_response_text(resp).await else {
+        return Vec::new();
+    };
+    if !(200..300).contains(&status) {
+        return Vec::new();
+    }
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    if json.get("success") == Some(&Value::Bool(false)) {
+        return Vec::new();
+    }
+    json.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_usable_groups_map(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<HashMap<String, (f64, String)>> {
+    let mut map = HashMap::new();
+    for (name, val) in obj {
+        if name.trim().is_empty() {
+            continue;
+        }
+        let entry = if let Some(desc) = val.as_str() {
+            (0.0, desc.trim().to_string())
+        } else if val.is_object() {
+            let ratio = f64_field(val, &["ratio"]);
+            let desc = str_field(val, &["desc", "description"]).trim().to_string();
+            (ratio, desc)
+        } else if let Some(ratio) = coerce_f64(val) {
+            (ratio, String::new())
+        } else if val.as_bool() == Some(false) {
+            continue;
+        } else {
+            (0.0, String::new())
+        };
+        map.insert(name.clone(), entry);
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
+    }
+}
+
+fn resolve_live_ratio_label(
+    raw_ratio: f64,
+    effective_ratio: f64,
+    fb: Option<&ZhudongGroupInfo>,
+) -> String {
+    if raw_ratio.is_finite() && raw_ratio > 0.0 {
+        fb.filter(|g| {
+            g.ratio > 0.0 && (g.ratio - raw_ratio).abs() < 1e-6 && !g.ratio_label.is_empty()
+        })
+        .map(|g| g.ratio_label.clone())
+        .unwrap_or_else(|| format!("{raw_ratio:.2}x"))
+    } else {
+        fb.map(|g| g.ratio_label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{effective_ratio:.2}x"))
+    }
+}
+
 fn fallback_with_usable_groups(
     usable_groups: Option<&HashMap<String, (f64, String)>>,
 ) -> ZhudongPricingSnapshot {
@@ -1728,9 +1792,11 @@ fn fallback_with_usable_groups(
         for g in &mut snap.groups {
             seen.insert(g.name.clone());
             if let Some((ratio, desc)) = ug.get(&g.name) {
-                if *ratio > 0.0 {
-                    g.ratio = *ratio;
-                }
+                let raw_ratio = if ratio.is_finite() { *ratio } else { 0.0 };
+                let effective_ratio = if raw_ratio > 0.0 { raw_ratio } else { g.ratio };
+                let ratio_label = resolve_live_ratio_label(raw_ratio, effective_ratio, Some(g));
+                g.ratio = effective_ratio;
+                g.ratio_label = ratio_label;
                 if !desc.is_empty() && g.description.is_empty() {
                     g.description = desc.clone();
                 }
@@ -1739,16 +1805,19 @@ fn fallback_with_usable_groups(
                 g.usable = false;
             }
         }
-        let mut extra_names: Vec<&String> =
-            ug.keys().filter(|name| !seen.contains(*name)).collect();
+        let mut extra_names: Vec<&String> = ug
+            .keys()
+            .filter(|name| !name.trim().is_empty() && !seen.contains(*name))
+            .collect();
         extra_names.sort();
         for name in extra_names {
             let (ratio, desc) = &ug[name];
-            let effective_ratio = if *ratio > 0.0 { *ratio } else { 1.0 };
+            let raw_ratio = if ratio.is_finite() { *ratio } else { 0.0 };
+            let effective_ratio = if raw_ratio > 0.0 { raw_ratio } else { 1.0 };
             snap.groups.push(ZhudongGroupInfo {
                 name: name.clone(),
                 ratio: effective_ratio,
-                ratio_label: format!("{effective_ratio:.2}x"),
+                ratio_label: resolve_live_ratio_label(raw_ratio, effective_ratio, None),
                 description: desc.clone(),
                 highlight: false,
                 usable: true,
@@ -1787,6 +1856,14 @@ pub fn merge_pricing_snapshot(
         .map(|m| (m.id.clone(), m))
         .collect();
 
+    // 提取 /api/pricing 返回的 usable_group（当 /api/user/self/groups 存在时以用户专属分组优先）
+    let pricing_usable_groups = pricing_json
+        .get("usable_group")
+        .or_else(|| pricing_json.pointer("/data/usable_group"))
+        .and_then(Value::as_object)
+        .and_then(parse_usable_groups_map);
+    let effective_usable = usable_groups.or(pricing_usable_groups.as_ref());
+
     // 解析 group_ratio
     let mut groups: Vec<ZhudongGroupInfo> = Vec::new();
     let mut seen_groups = std::collections::HashSet::new();
@@ -1797,29 +1874,38 @@ pub fn merge_pricing_snapshot(
         .and_then(Value::as_object)
     {
         for (name, val) in group_ratio_obj {
-            let raw_ratio = val.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+            if name.trim().is_empty() {
+                continue;
+            }
+            let raw_group_ratio = coerce_f64(val).unwrap_or(0.0);
             let fb = fallback_group_map.get(name);
-            let effective_ratio = if raw_ratio > 0.0 {
-                raw_ratio
+            let ug_entry = effective_usable.and_then(|ug| ug.get(name));
+            let live_ratio = if raw_group_ratio > 0.0 {
+                raw_group_ratio
+            } else {
+                ug_entry
+                    .map(|(r, _)| *r)
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .unwrap_or(0.0)
+            };
+            let effective_ratio = if live_ratio > 0.0 {
+                live_ratio
             } else {
                 fb.map(|g| g.ratio).unwrap_or(1.0)
             };
-            let ug_entry = usable_groups.and_then(|ug| ug.get(name));
             let description = ug_entry
                 .map(|(_, d)| d.clone())
                 .filter(|d| !d.is_empty())
                 .or_else(|| fb.map(|g| g.description.clone()))
                 .unwrap_or_default();
-            let ratio_label = fb
-                .map(|g| g.ratio_label.clone())
-                .unwrap_or_else(|| format!("{effective_ratio:.2}x"));
+            let ratio_label = resolve_live_ratio_label(live_ratio, effective_ratio, fb);
             groups.push(ZhudongGroupInfo {
                 name: name.clone(),
                 ratio: effective_ratio,
                 ratio_label,
                 description,
                 highlight: fb.map(|g| g.highlight).unwrap_or(false),
-                usable: usable_groups
+                usable: effective_usable
                     .map(|ug| ug.contains_key(name))
                     .unwrap_or(true),
             });
@@ -1827,25 +1913,27 @@ pub fn merge_pricing_snapshot(
         }
     }
 
-    // 补充 usable_groups 中存在但 group_ratio 未列出的分组
-    if let Some(ug) = usable_groups {
+    // 补充 effective_usable 中存在但 group_ratio 未列出的分组
+    if let Some(ug) = effective_usable {
         let mut extra_names: Vec<&String> = ug.keys().collect();
         extra_names.sort();
         for name in extra_names {
+            if name.trim().is_empty() {
+                continue;
+            }
             let (ratio, desc) = &ug[name];
             if seen_groups.insert(name.clone()) {
                 let fb = fallback_group_map.get(name);
-                let effective_ratio = if *ratio > 0.0 {
-                    *ratio
+                let raw_ratio = if ratio.is_finite() { *ratio } else { 0.0 };
+                let effective_ratio = if raw_ratio > 0.0 {
+                    raw_ratio
                 } else {
                     fb.map(|g| g.ratio).unwrap_or(1.0)
                 };
                 groups.push(ZhudongGroupInfo {
                     name: name.clone(),
                     ratio: effective_ratio,
-                    ratio_label: fb
-                        .map(|g| g.ratio_label.clone())
-                        .unwrap_or_else(|| format!("{effective_ratio:.2}x")),
+                    ratio_label: resolve_live_ratio_label(raw_ratio, effective_ratio, fb),
                     description: if !desc.is_empty() {
                         desc.clone()
                     } else {
@@ -1874,6 +1962,31 @@ pub fn merge_pricing_snapshot(
                 continue;
             }
             let fb = fallback_model_map.get(&id);
+            let enable_groups: Vec<String> = match item
+                .get("enable_groups")
+                .or_else(|| item.get("enableGroups"))
+                .and_then(Value::as_array)
+            {
+                Some(g_arr) => {
+                    let mut live_groups: Vec<String> = g_arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if let Some(ug) = effective_usable {
+                        live_groups.retain(|g| ug.contains_key(g));
+                    }
+                    if live_groups.is_empty() {
+                        continue;
+                    }
+                    live_groups
+                }
+                None => fb
+                    .map(|m| m.groups.clone())
+                    .unwrap_or_else(|| vec!["default".to_string()]),
+            };
+
             let quota_type = i64_field(item, &["quota_type", "quotaType"]);
             let model_ratio = f64_field(item, &["model_ratio", "modelRatio"]);
             let model_price = f64_field(item, &["model_price", "modelPrice"]);
@@ -1885,20 +1998,6 @@ pub fn merge_pricing_snapshot(
                     fb.map(|m| m.completion_ratio).unwrap_or(1.0)
                 }
             };
-            let enable_groups: Vec<String> = item
-                .get("enable_groups")
-                .or_else(|| item.get("enableGroups"))
-                .and_then(Value::as_array)
-                .map(|g_arr| {
-                    g_arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .filter(|g: &Vec<String>| !g.is_empty())
-                .or_else(|| fb.map(|m| m.groups.clone()))
-                .unwrap_or_else(|| vec!["default".to_string()]);
 
             let (billing_type, input_price_cny, output_price_cny) = if quota_type == 1 {
                 (
@@ -1982,7 +2081,7 @@ pub fn merge_pricing_snapshot(
     }
 
     if models.is_empty() {
-        return fallback_with_usable_groups(usable_groups);
+        return fallback_with_usable_groups(effective_usable);
     }
 
     ZhudongPricingSnapshot {
@@ -2247,6 +2346,253 @@ mod tests {
             .unwrap();
         assert!((live_vip.ratio - 1.0).abs() < 1e-6);
         assert_eq!(live_vip.ratio_label, "1.00x");
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_updates_ratio_label_on_live_change_and_keeps_matching_custom_label() {
+        let live = json!({
+            "success": true,
+            "group_ratio": {
+                "deepseek": 0.25,
+                "deepseek官key": 0.35
+            },
+            "usable_group": {
+                "deepseek": "DeepSeek 调价分组",
+                "deepseek官key": "官方 Key",
+                "GLM": { "ratio": 0.30, "desc": "智谱调价" }
+            },
+            "data": [
+                {
+                    "model_name": "deepseek-v4-pro",
+                    "quota_type": 0,
+                    "model_ratio": 0.54,
+                    "completion_ratio": 3.0,
+                    "enable_groups": ["deepseek", "deepseek官key"]
+                }
+            ]
+        });
+
+        let snap = merge_pricing_snapshot(Some(&live), None, &[]);
+        assert_eq!(snap.source, "live");
+
+        let ds = snap.groups.iter().find(|g| g.name == "deepseek").unwrap();
+        assert!((ds.ratio - 0.25).abs() < 1e-6);
+        assert_eq!(ds.ratio_label, "0.25x");
+
+        let ds_official = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek官key")
+            .unwrap();
+        assert!((ds_official.ratio - 0.35).abs() < 1e-6);
+        assert_eq!(ds_official.ratio_label, "0.35x 低谷 / 0.7x 高峰");
+
+        let glm = snap.groups.iter().find(|g| g.name == "GLM").unwrap();
+        assert!((glm.ratio - 0.30).abs() < 1e-6);
+        assert_eq!(glm.ratio_label, "0.30x");
+        assert_eq!(glm.description, "智谱调价");
+
+        // Fallback branch via /api/user/self/groups also refreshes ratio_label on ratio change
+        let mut usable = HashMap::new();
+        usable.insert("deepseek".to_string(), (0.25, String::new()));
+        usable.insert("deepseek官key".to_string(), (0.35, String::new()));
+        let fb_snap = merge_pricing_snapshot(None, Some(&usable), &[]);
+        assert_eq!(fb_snap.source, "fallback");
+
+        let fb_ds = fb_snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek")
+            .unwrap();
+        assert!(fb_ds.usable);
+        assert!((fb_ds.ratio - 0.25).abs() < 1e-6);
+        assert_eq!(fb_ds.ratio_label, "0.25x");
+
+        let fb_ds_official = fb_snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek官key")
+            .unwrap();
+        assert!(fb_ds_official.usable);
+        assert!((fb_ds_official.ratio - 0.35).abs() < 1e-6);
+        assert_eq!(fb_ds_official.ratio_label, "0.35x 低谷 / 0.7x 高峰");
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_filters_delisted_groups_from_pricing_and_user_usable_groups() {
+        let live = json!({
+            "success": true,
+            "group_ratio": {
+                "deepseek": 0.12,
+                "GLM": 0.12,
+                "Claude Code官方纯血max-可外接": 1.38
+            },
+            "usable_group": {
+                "": "自动选择",
+                "deepseek": "DeepSeek 专线",
+                "extra-str-group": "字符串新分组",
+                "extra-obj-group": { "ratio": 0.45, "desc": "对象新分组" }
+            },
+            "data": [
+                {
+                    "model_name": "glm-5.3",
+                    "quota_type": 0,
+                    "model_ratio": 0.30,
+                    "completion_ratio": 2.0,
+                    "enable_groups": ["GLM"]
+                },
+                {
+                    "model_name": "deepseek-v4-pro",
+                    "quota_type": 0,
+                    "model_ratio": 0.54,
+                    "completion_ratio": 3.0,
+                    "enable_groups": ["deepseek", "GLM"]
+                },
+                {
+                    "model_name": "claude-sonnet-5-5",
+                    "quota_type": 0,
+                    "model_ratio": 0.32,
+                    "completion_ratio": 5.0,
+                    "enable_groups": ["Claude Code官方纯血max-可外接"]
+                }
+            ]
+        });
+
+        // 1. Delisting via pricing_json.usable_group when /api/user/self/groups is absent
+        let snap = merge_pricing_snapshot(Some(&live), None, &[]);
+        assert_eq!(snap.source, "live");
+        assert!(snap.groups.iter().all(|g| !g.name.is_empty()));
+
+        let ds = snap.groups.iter().find(|g| g.name == "deepseek").unwrap();
+        assert!(ds.usable);
+        assert_eq!(ds.description, "DeepSeek 专线");
+
+        let glm = snap.groups.iter().find(|g| g.name == "GLM").unwrap();
+        assert!(!glm.usable);
+
+        let claude_grp = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "Claude Code官方纯血max-可外接")
+            .unwrap();
+        assert!(!claude_grp.usable);
+
+        let extra_str = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "extra-str-group")
+            .unwrap();
+        assert!(extra_str.usable);
+        assert!((extra_str.ratio - 1.0).abs() < 1e-6);
+        assert_eq!(extra_str.ratio_label, "1.00x");
+        assert_eq!(extra_str.description, "字符串新分组");
+
+        let extra_obj = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "extra-obj-group")
+            .unwrap();
+        assert!(extra_obj.usable);
+        assert!((extra_obj.ratio - 0.45).abs() < 1e-6);
+        assert_eq!(extra_obj.ratio_label, "0.45x");
+        assert_eq!(extra_obj.description, "对象新分组");
+
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.models[0].id, "deepseek-v4-pro");
+        assert_eq!(snap.models[0].groups, ["deepseek"]);
+
+        // 2. Per-user /api/user/self/groups takes priority over pricing_json.usable_group
+        let mut user_usable = HashMap::new();
+        user_usable.insert("GLM".to_string(), (0.15, "用户独享智谱".to_string()));
+        let user_snap = merge_pricing_snapshot(Some(&live), Some(&user_usable), &[]);
+        assert_eq!(user_snap.source, "live");
+
+        let user_ds = user_snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek")
+            .unwrap();
+        assert!(!user_ds.usable);
+
+        let user_glm = user_snap.groups.iter().find(|g| g.name == "GLM").unwrap();
+        assert!(user_glm.usable);
+        assert_eq!(user_glm.description, "用户独享智谱");
+
+        let model_ids: Vec<&str> = user_snap.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(model_ids, ["glm-5.3", "deepseek-v4-pro"]);
+        assert_eq!(user_snap.models[0].groups, ["GLM"]);
+        assert_eq!(user_snap.models[1].groups, ["GLM"]);
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_skips_empty_enable_groups_without_resurrecting_fallback() {
+        let live = json!({
+            "success": true,
+            "group_ratio": {
+                "deepseek": 0.12,
+                "Claude Code官方纯血max-可外接": 1.38
+            },
+            "data": [
+                {
+                    "model_name": "deepseek-v4-pro",
+                    "quota_type": 0,
+                    "model_ratio": 0.54,
+                    "completion_ratio": 3.0,
+                    "enable_groups": ["deepseek"]
+                },
+                {
+                    "model_name": "claude-sonnet-5-5",
+                    "quota_type": 0,
+                    "model_ratio": 0.32,
+                    "completion_ratio": 5.0,
+                    "enable_groups": []
+                },
+                {
+                    "model_name": "claude-opus-5-5",
+                    "quota_type": 0,
+                    "model_ratio": 0.64,
+                    "completion_ratio": 5.0
+                },
+                {
+                    "model_name": "custom-null-groups-model",
+                    "quota_type": 0,
+                    "model_ratio": 0.20,
+                    "completion_ratio": 2.0,
+                    "enable_groups": null
+                }
+            ]
+        });
+
+        let snap = merge_pricing_snapshot(Some(&live), None, &[]);
+        assert_eq!(snap.source, "live");
+        assert!(
+            !snap.models.iter().any(|m| m.id == "claude-sonnet-5-5"),
+            "explicit empty enable_groups must skip disabled model rather than resurrect fallback groups"
+        );
+
+        let ds = snap
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4-pro")
+            .unwrap();
+        assert_eq!(ds.groups, ["deepseek"]);
+
+        let opus = snap
+            .models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-5")
+            .unwrap();
+        assert_eq!(
+            opus.groups,
+            ["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"]
+        );
+
+        let custom = snap
+            .models
+            .iter()
+            .find(|m| m.id == "custom-null-groups-model")
+            .unwrap();
+        assert_eq!(custom.groups, ["default"]);
     }
 
     #[test]

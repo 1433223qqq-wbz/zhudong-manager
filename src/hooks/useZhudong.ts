@@ -241,7 +241,7 @@ export function useZhudongPricing(enabled = true) {
     queryKey: zhudongKeys.pricing,
     queryFn: () => zhudongApi.fetchPricing(),
     enabled,
-    staleTime: 5 * 60_000,
+    staleTime: 60_000,
     retry: 1,
   });
 }
