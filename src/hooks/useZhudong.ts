@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import {
   keepPreviousData,
   useMutation,
@@ -6,12 +6,15 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
+import { toast } from "@/lib/toast";
 import {
   zhudongApi,
   type AccessTokenLoginInput,
   type ApiKeyLoginInput,
   type ZhudongCreateTokenInput,
+  type ZhudongDesktopInstallerAppId,
   type ZhudongInjectRequest,
+  type ZhudongInstallerProgressPayload,
   type ZhudongLogsQuery,
   type ZhudongSessionSnapshot,
   type ZhudongSiteProbeResult,
@@ -19,6 +22,8 @@ import {
 import type { AppId } from "@/lib/api/types";
 import { providersApi } from "@/lib/api/providers";
 import { proxyKeys } from "@/lib/query/proxy";
+import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
+import { extractErrorMessage } from "@/utils/errorUtils";
 
 export const zhudongKeys = {
   all: ["zhudong"] as const,
@@ -441,5 +446,189 @@ export function useZhudongDeactivateProvider() {
       });
       await providersApi.updateTrayMenu().catch(() => undefined);
     },
+  });
+}
+
+interface DesktopInstallerState {
+  busyApps: ReadonlySet<string>;
+  progressByApp: ReadonlyMap<string, ZhudongInstallerProgressPayload>;
+}
+
+let desktopInstallerState: DesktopInstallerState = {
+  busyApps: new Set(),
+  progressByApp: new Map(),
+};
+
+const desktopInstallerListeners = new Set<() => void>();
+const desktopInstallerResetTimers = new Map<string, number>();
+
+const getDesktopInstallerState = () => desktopInstallerState;
+
+function subscribeDesktopInstaller(listener: () => void) {
+  desktopInstallerListeners.add(listener);
+  return () => {
+    desktopInstallerListeners.delete(listener);
+  };
+}
+
+function updateDesktopInstallerState(update: Partial<DesktopInstallerState>) {
+  desktopInstallerState = { ...desktopInstallerState, ...update };
+  desktopInstallerListeners.forEach((listener) => listener());
+}
+
+function normalizeInstallerPercent(percent?: number): number | undefined {
+  if (typeof percent !== "number" || !Number.isFinite(percent)) {
+    return undefined;
+  }
+  return Math.max(0, Math.min(100, Math.round(percent)));
+}
+
+function applyDesktopInstallerProgress(
+  payload: ZhudongInstallerProgressPayload,
+) {
+  if (!payload?.app) return;
+  if (!desktopInstallerState.busyApps.has(payload.app)) return;
+  const nextProgress = new Map(desktopInstallerState.progressByApp);
+  const prev = nextProgress.get(payload.app);
+  const normalizedPercent = normalizeInstallerPercent(payload.percent);
+  nextProgress.set(payload.app, {
+    ...payload,
+    percent: normalizedPercent ?? prev?.percent,
+  });
+  updateDesktopInstallerState({ progressByApp: nextProgress });
+}
+
+let desktopInstallerListenerPromise: Promise<void> | null = null;
+function ensureDesktopInstallerListener(): Promise<void> {
+  desktopInstallerListenerPromise ??= zhudongApi
+    .onInstallerProgress((payload) => {
+      applyDesktopInstallerProgress(payload);
+    })
+    .then(() => undefined)
+    .catch((error) => {
+      desktopInstallerListenerPromise = null;
+      console.debug(
+        "[useZhudongDesktopInstaller] Failed to listen for installer progress",
+        error,
+      );
+    });
+  return desktopInstallerListenerPromise;
+}
+
+function clearDesktopInstallerApp(app: string) {
+  const existingTimer = desktopInstallerResetTimers.get(app);
+  if (existingTimer !== undefined) {
+    window.clearTimeout(existingTimer);
+    desktopInstallerResetTimers.delete(app);
+  }
+  const nextBusy = new Set(desktopInstallerState.busyApps);
+  const nextProgress = new Map(desktopInstallerState.progressByApp);
+  const busyChanged = nextBusy.delete(app);
+  const progressChanged = nextProgress.delete(app);
+  if (busyChanged || progressChanged) {
+    updateDesktopInstallerState({
+      busyApps: nextBusy,
+      progressByApp: nextProgress,
+    });
+  }
+}
+
+export function useZhudongDesktopInstaller(enabled = true) {
+  const queryClient = useQueryClient();
+  const { busyApps, progressByApp } = useSyncExternalStore(
+    subscribeDesktopInstaller,
+    getDesktopInstallerState,
+  );
+
+  useEffect(() => {
+    if (!enabled) return;
+    void ensureDesktopInstallerListener();
+  }, [enabled]);
+
+  const downloadAndLaunch = useCallback(
+    async (
+      app: ZhudongDesktopInstallerAppId,
+      displayName?: string,
+    ): Promise<boolean> => {
+      if (desktopInstallerState.busyApps.has(app)) {
+        return false;
+      }
+
+      const existingTimer = desktopInstallerResetTimers.get(app);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+        desktopInstallerResetTimers.delete(app);
+      }
+
+      const nextBusy = new Set(desktopInstallerState.busyApps);
+      nextBusy.add(app);
+      const nextProgress = new Map(desktopInstallerState.progressByApp);
+      nextProgress.set(app, {
+        app,
+        stage: "resolving",
+        line: displayName
+          ? `正在获取 ${displayName} 官方最新安装包地址...`
+          : "正在获取官方最新安装包地址...",
+        percent: 5,
+      });
+      updateDesktopInstallerState({
+        busyApps: nextBusy,
+        progressByApp: nextProgress,
+      });
+
+      await ensureDesktopInstallerListener();
+
+      try {
+        const res = await zhudongApi.downloadAndLaunchInstaller(app);
+        const doneProgress = new Map(desktopInstallerState.progressByApp);
+        doneProgress.set(app, {
+          app,
+          stage: "done",
+          line: res.message || "已启动官方安装向导，请在弹出窗口中选择安装位置",
+          percent: 100,
+        });
+        updateDesktopInstallerState({ progressByApp: doneProgress });
+
+        toast.success(
+          res.message || "已启动官方安装向导，请在弹出窗口中选择安装位置",
+        );
+
+        void queryClient.invalidateQueries({
+          queryKey: CLAUDE_DESKTOP_STATUS_QUERY_KEY,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["config-status", "workbuddy"],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["tools"],
+        });
+
+        const timer = window.setTimeout(() => {
+          desktopInstallerResetTimers.delete(app);
+          clearDesktopInstallerApp(app);
+        }, 500);
+        desktopInstallerResetTimers.set(app, timer);
+        return true;
+      } catch (err) {
+        clearDesktopInstallerApp(app);
+        toast.error("下载或启动安装包失败", {
+          description: extractErrorMessage(err) || undefined,
+        });
+        return false;
+      }
+    },
+    [queryClient],
+  );
+
+  return {
+    busyApps,
+    progressByApp,
+    downloadAndLaunch,
+  };
+}
+
+export function useZhudongRestartAndOpenApp() {
+  return useMutation({
+    mutationFn: (app: AppId) => zhudongApi.restartAndOpenApp(app),
   });
 }

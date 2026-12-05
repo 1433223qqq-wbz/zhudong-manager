@@ -20,6 +20,7 @@ import {
   PowerOff,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Shield,
   Sparkles,
   Terminal,
@@ -35,6 +36,7 @@ import {
   DEFAULT_QUOTA_PER_UNIT,
   formatCny,
   zhudongApi,
+  type ZhudongDesktopInstallerAppId,
   type ZhudongInjectRequest,
   type ZhudongToken,
 } from "@/lib/api/zhudong";
@@ -54,8 +56,10 @@ import {
   useZhudongCreateToken,
   useZhudongDeactivateProvider,
   useZhudongDeleteToken,
+  useZhudongDesktopInstaller,
   useZhudongInjectProvider,
   useZhudongPricing,
+  useZhudongRestartAndOpenApp,
   useZhudongSession,
   useZhudongSwitchOfficial,
   useZhudongTokens,
@@ -127,6 +131,19 @@ const DOMESTIC_POPULAR_ORDER: readonly AppId[] = [
 function getDomesticPriorityRank(appId: AppId): number {
   const idx = DOMESTIC_POPULAR_ORDER.indexOf(appId);
   return idx === -1 ? DOMESTIC_POPULAR_ORDER.length : idx;
+}
+
+function getDesktopInstallerId(
+  appId: AppId,
+): ZhudongDesktopInstallerAppId | null {
+  if (
+    appId === "workbuddy" ||
+    appId === "claude-desktop" ||
+    appId === "opencode"
+  ) {
+    return appId;
+  }
+  return null;
 }
 
 const STREAM_CHECK_UNSUPPORTED_APPS = new Set<AppId>([
@@ -259,6 +276,8 @@ export function MyAiAppsView({
   const batchInjectMutation = useZhudongBatchInjectProviders();
   const switchOfficialMutation = useZhudongSwitchOfficial();
   const deactivateMutation = useZhudongDeactivateProvider();
+  const restartAndOpenMutation = useZhudongRestartAndOpenApp();
+  const desktopInstaller = useZhudongDesktopInstaller(true);
 
   const {
     toolVersionByName,
@@ -311,6 +330,7 @@ export function MyAiAppsView({
   );
   const [quickCreating, setQuickCreating] = useState(false);
   const [launchingTerminal, setLaunchingTerminal] = useState(false);
+  const [restartingAppId, setRestartingAppId] = useState<AppId | null>(null);
   const [probingGateway, setProbingGateway] = useState(false);
 
   const userTouchedProxyAppsRef = useRef<Set<AppId>>(new Set());
@@ -784,6 +804,26 @@ export function MyAiAppsView({
       : undefined;
   const showSelectedToolProgress = Boolean(selectedToolBusyAction);
 
+  const selectedDesktopInstallerId = getDesktopInstallerId(selectedApp.id);
+  const selectedDesktopInstalled = Boolean(
+    desktopInstalledByApp[selectedApp.id],
+  );
+  const selectedInstallerBusy = selectedDesktopInstallerId
+    ? desktopInstaller.busyApps.has(selectedDesktopInstallerId)
+    : false;
+  const selectedInstallerProgress = selectedDesktopInstallerId
+    ? desktopInstaller.progressByApp.get(selectedDesktopInstallerId)
+    : undefined;
+  const showSelectedInstallerProgress = Boolean(
+    selectedDesktopInstallerId &&
+      (selectedInstallerBusy ||
+        (selectedInstallerProgress &&
+          selectedInstallerProgress.stage !== "done" &&
+          selectedInstallerProgress.stage !== "error")),
+  );
+  const isRestartingCurrentApp =
+    restartingAppId === selectedApp.id && restartAndOpenMutation.isPending;
+
   const supportsLocalProxy =
     currentAppSync?.supportsLocalProxy ?? selectedApp.supportsLocalProxy;
   const appModeQuery = useAppMode(selectedAppId, supportsLocalProxy);
@@ -1201,6 +1241,22 @@ export function MyAiAppsView({
     }
   };
 
+  const handleRestartAndOpenApp = async () => {
+    const targetApp = selectedApp;
+    if (restartingAppId === targetApp.id) return;
+    setRestartingAppId(targetApp.id);
+    try {
+      const result = await restartAndOpenMutation.mutateAsync(targetApp.id);
+      toast.success(result.message || `已打开 ${targetApp.name}`);
+    } catch (error) {
+      toast.error(`打开 ${targetApp.name} 失败`, {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      setRestartingAppId((prev) => (prev === targetApp.id ? null : prev));
+    }
+  };
+
   const handleSpeedCheck = async () => {
     if (
       currentAppSync?.activeProviderId &&
@@ -1568,6 +1624,42 @@ export function MyAiAppsView({
                   </Button>
                 )}
 
+                {selectedDesktopInstallerId && (
+                  <Button
+                    type="button"
+                    variant="neutral"
+                    size="compact"
+                    disabled={selectedInstallerBusy}
+                    aria-busy={selectedInstallerBusy}
+                    title={
+                      selectedDesktopInstallerId === "opencode"
+                        ? "下载并启动 OpenCode Desktop 官方图形安装向导（可自选安装目录并创建桌面快捷方式）"
+                        : `下载并启动 ${selectedApp.name} 官方图形安装向导（可自选安装目录并创建桌面快捷方式）`
+                    }
+                    onClick={() =>
+                      void desktopInstaller.downloadAndLaunch(
+                        selectedDesktopInstallerId,
+                        selectedDesktopInstallerId === "opencode"
+                          ? "OpenCode Desktop"
+                          : selectedApp.name,
+                      )
+                    }
+                  >
+                    {selectedInstallerBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    {selectedInstallerBusy
+                      ? "正在下载..."
+                      : selectedDesktopInstallerId === "opencode"
+                        ? "桌面端安装包"
+                        : selectedDesktopInstalled
+                          ? "重新下载安装包"
+                          : "下载安装包"}
+                  </Button>
+                )}
+
                 {selectedApp.supportsTerminalLaunch && (
                   <Button
                     type="button"
@@ -1642,6 +1734,23 @@ export function MyAiAppsView({
                   <Plus className="h-3.5 w-3.5" />
                   新建分组密钥
                 </Button>
+
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  disabled={isRestartingCurrentApp}
+                  aria-busy={isRestartingCurrentApp}
+                  title={`重启并打开 ${selectedApp.name}（使最新诛冬配置立即生效）`}
+                  onClick={() => void handleRestartAndOpenApp()}
+                >
+                  {isRestartingCurrentApp ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCw className="h-3.5 w-3.5 text-action-text" />
+                  )}
+                  {isRestartingCurrentApp ? "正在启动..." : "重启并打开客户端"}
+                </Button>
               </div>
             </div>
 
@@ -1673,6 +1782,38 @@ export function MyAiAppsView({
                     <div
                       className="h-full rounded-full bg-action transition-[width] duration-200"
                       style={{ width: `${selectedToolProgressPercent}%` }}
+                    />
+                  ) : (
+                    <div className="tool-progress-indeterminate h-full rounded-full bg-action opacity-85" />
+                  )}
+                </div>
+              </div>
+            )}
+
+            {showSelectedInstallerProgress && (
+              <div className="mt-3 space-y-2 rounded-control border border-border bg-subtle px-3 py-2.5 text-caption text-fg-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-action-text" />
+                    <span
+                      className="min-w-0 flex-1 truncate font-mono text-[12px]"
+                      title={selectedInstallerProgress?.line}
+                    >
+                      {selectedInstallerProgress?.line ||
+                        `正在获取 ${selectedApp.name} 官方最新安装包...`}
+                    </span>
+                  </div>
+                  {typeof selectedInstallerProgress?.percent === "number" && (
+                    <span className="shrink-0 font-semibold tabular-nums text-action-text">
+                      {selectedInstallerProgress.percent}%
+                    </span>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+                  {typeof selectedInstallerProgress?.percent === "number" ? (
+                    <div
+                      className="h-full rounded-full bg-action transition-[width] duration-200"
+                      style={{ width: `${selectedInstallerProgress.percent}%` }}
                     />
                   ) : (
                     <div className="tool-progress-indeterminate h-full rounded-full bg-action opacity-85" />

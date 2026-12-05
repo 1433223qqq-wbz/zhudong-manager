@@ -2035,6 +2035,8 @@ pub fn run() {
             zhudong::commands::zhudong_batch_inject_providers,
             zhudong::commands::zhudong_switch_official,
             zhudong::commands::zhudong_deactivate_provider,
+            zhudong::commands::zhudong_restart_and_open_app,
+            zhudong::commands::zhudong_download_and_launch_installer,
         ]);
 
     let app = builder

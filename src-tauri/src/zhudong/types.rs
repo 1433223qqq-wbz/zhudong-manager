@@ -12,6 +12,8 @@ pub const LOGIN_WINDOW_LABEL: &str = "zhudong-login";
 pub const AUTH_CHANGED_EVENT: &str = "zhudong-auth-changed";
 /// 独立网页安全登录弹窗登录完成事件名（仅由 `poll_login_window` 在真实登录成功后广播）
 pub const WEB_LOGIN_COMPLETED_EVENT: &str = "zhudong-web-login-completed";
+/// 桌面端官方安装包下载与启动进度事件名
+pub const INSTALLER_PROGRESS_EVENT: &str = "zhudong-installer-progress";
 
 /// 登录认证模式
 pub const AUTH_MODE_WEB_SESSION: &str = "web_session";
@@ -413,6 +415,39 @@ pub struct ZhudongInjectResult {
     pub activated: bool,
     pub proxy_routed: bool,
     pub config_summary: String,
+}
+
+/// 重启并打开指定 AI 客户端的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongAppLaunchResult {
+    pub app: String,
+    pub mode: String, // "desktop" | "terminal"
+    pub restarted: bool,
+    pub target_path: Option<String>,
+    pub message: String,
+}
+
+/// 下载并启动官方交互式安装包向导的结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongInstallerResult {
+    pub app: String,
+    pub version: Option<String>,
+    pub installer_path: String,
+    pub launched: bool,
+    pub message: String,
+}
+
+/// 安装包下载与启动向导的实时进度事件负载
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongInstallerProgressPayload {
+    pub app: String,
+    pub stage: String, // "resolving" | "downloading" | "verifying" | "launching" | "done" | "error"
+    pub line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
 }
 
 // ============================================================================

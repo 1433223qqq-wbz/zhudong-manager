@@ -239,6 +239,41 @@ export interface ZhudongInjectResult {
   configSummary: string;
 }
 
+export type ZhudongDesktopInstallerAppId =
+  | "workbuddy"
+  | "claude-desktop"
+  | "opencode";
+
+export interface ZhudongAppLaunchResult {
+  app: string;
+  mode: "desktop" | "terminal" | string;
+  restarted: boolean;
+  targetPath: string | null;
+  message: string;
+}
+
+export interface ZhudongInstallerResult {
+  app: string;
+  version: string | null;
+  installerPath: string;
+  launched: boolean;
+  message: string;
+}
+
+export interface ZhudongInstallerProgressPayload {
+  app: string;
+  stage:
+    | "resolving"
+    | "downloading"
+    | "verifying"
+    | "launching"
+    | "done"
+    | "error"
+    | string;
+  line: string;
+  percent?: number;
+}
+
 export const DEFAULT_QUOTA_PER_UNIT = 500_000;
 
 export function quotaToCurrency(
@@ -398,6 +433,22 @@ export const zhudongApi = {
     });
   },
 
+  async restartAndOpenApp(app: AppId): Promise<ZhudongAppLaunchResult> {
+    return await invoke<ZhudongAppLaunchResult>(
+      "zhudong_restart_and_open_app",
+      { app },
+    );
+  },
+
+  async downloadAndLaunchInstaller(
+    app: ZhudongDesktopInstallerAppId,
+  ): Promise<ZhudongInstallerResult> {
+    return await invoke<ZhudongInstallerResult>(
+      "zhudong_download_and_launch_installer",
+      { app },
+    );
+  },
+
   async onAuthChanged(
     handler: (payload: unknown) => void,
   ): Promise<UnlistenFn> {
@@ -418,5 +469,16 @@ export const zhudongApi = {
     return await listen("zhudong-synced", (event) => {
       handler(event.payload);
     });
+  },
+
+  async onInstallerProgress(
+    handler: (payload: ZhudongInstallerProgressPayload) => void,
+  ): Promise<UnlistenFn> {
+    return await listen<ZhudongInstallerProgressPayload>(
+      "zhudong-installer-progress",
+      (event) => {
+        handler(event.payload);
+      },
+    );
   },
 };

@@ -34,6 +34,7 @@ import { ZHUDONG_APP_MAP } from "@/config/zhudongCatalog";
 import { useUpdate } from "@/contexts/UpdateContext";
 import { getCurrentVersion } from "@/lib/updater";
 import {
+  useZhudongDesktopInstaller,
   useZhudongEvents,
   useZhudongRefreshProfile,
   useZhudongSession,
@@ -119,6 +120,40 @@ function PageFallback() {
       <Loader2 className="h-4 w-4 animate-spin text-action-text" />
       <span>正在加载工作台模块...</span>
     </div>
+  );
+}
+
+const DESKTOP_INSTALLER_LABELS = {
+  preparing: "准备中...",
+  downloading: "下载中...",
+  downloadInstaller: "下载安装包",
+  redownloadInstaller: "重下安装包",
+  desktopInstaller: "桌面端安装包",
+  downloadingOfficialPrefix: "正在下载官方安装包...",
+  opencodeHint:
+    "支持下载 OpenCode Desktop 官方图形安装包（可自选安装目录并创建桌面快捷方式）",
+  opencodeTooltip: "下载并启动 OpenCode Desktop 官方图形安装向导",
+  workbuddyTooltip:
+    "下载并启动 WorkBuddy 官方图形安装向导（可自选安装位置并创建桌面快捷方式）",
+  claudeDesktopTooltip:
+    "下载并启动 Claude Desktop 官方图形安装向导（可自选安装位置并创建桌面快捷方式）",
+} as const;
+
+function ZhudongAppsPageWithInstallers({
+  onCheckClientUpdate,
+}: {
+  onCheckClientUpdate?: () => Promise<boolean>;
+}) {
+  const desktopInstaller = useZhudongDesktopInstaller(true);
+  return (
+    <AppsPage
+      onCheckClientUpdate={onCheckClientUpdate}
+      enableDesktopInstallers
+      desktopInstaller={{
+        ...desktopInstaller,
+        labels: DESKTOP_INSTALLER_LABELS,
+      }}
+    />
   );
 }
 
@@ -766,7 +801,9 @@ export function ZhudongShell({
           )}
           {page === "tools" && (
             <Suspense fallback={<PageFallback />}>
-              <AppsPage onCheckClientUpdate={checkUpdate} />
+              <ZhudongAppsPageWithInstallers
+                onCheckClientUpdate={checkUpdate}
+              />
             </Suspense>
           )}
           {page === "wallet" && (

@@ -713,6 +713,7 @@ pub async fn run_tool_lifecycle_action(
                             .as_ref()
                             .and_then(|prefs| prefs.get(*tool));
                         tool_uninstall::uninstall(tool, pref, &plan, &progress)?;
+                        crate::zhudong::app_launcher::remove_cli_desktop_shortcut(tool);
                     }
                     Ok(())
                 },
@@ -770,7 +771,20 @@ pub async fn run_tool_lifecycle_action(
             move |tools, runtime_env| {
                 let command_line =
                     build_tool_lifecycle_command(tools, action, wsl_shell_by_tool.as_ref())?;
-                run_tool_lifecycle_silently_with_env(&command_line, label, &progress, &runtime_env)
+                run_tool_lifecycle_silently_with_env(
+                    &command_line,
+                    label,
+                    &progress,
+                    &runtime_env,
+                )?;
+                if matches!(action, ToolLifecycleAction::Install) {
+                    for tool in tools {
+                        if !tool_runs_in_wsl(tool) {
+                            crate::zhudong::app_launcher::create_cli_desktop_shortcut(tool);
+                        }
+                    }
+                }
+                Ok(())
             },
         )
         .await
@@ -1356,6 +1370,50 @@ pub(crate) fn tool_runs_in_wsl(tool: &str) -> bool {
     {
         let _ = tool;
         false
+    }
+}
+
+/// 供诛冬应用启动器复用 CLI 定位逻辑（原生搜索路径优先，登录 shell / `where` 兜底）。
+#[doc(hidden)]
+pub fn locate_cli_binary_for_zhudong(tool: &str) -> Option<PathBuf> {
+    if let Some(path) = tool_discovery::locate_cli_for_terminal(tool) {
+        return Some(path);
+    }
+    let deadline =
+        tool_process::CommandDeadline::from_timeout(Some(std::time::Duration::from_secs(5)));
+    tool_discovery::locate_default_tool(tool, deadline).ok()
+}
+
+/// 供诛冬应用启动器在用户首选终端里运行一条可信启动命令。
+#[doc(hidden)]
+pub fn launch_terminal_command_for_zhudong(command_line: &str, label: &str) -> Result<(), String> {
+    super::terminal_launch::launch_terminal_running(command_line, label)
+}
+
+/// 供诛冬应用启动器检查工具是否配置在 WSL 中，若在 WSL 则返回 `(distro, 启动命令行)`。
+#[doc(hidden)]
+pub fn wsl_cli_launch_command_for_zhudong(
+    tool: &str,
+    cli_cmd: &str,
+) -> Result<Option<(String, String)>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(distro) = wsl_distro_for_tool(tool) {
+            if !is_valid_wsl_distro_name(&distro) {
+                return Err(format!("无效的 WSL 发行版名称: {distro}"));
+            }
+            let command_line = format!(
+                "wsl.exe -d {distro} -- sh -c {}",
+                windows_cmd_double_quote_arg(&wsl_auto_shell_command(cli_cmd, Some("-lic")))
+            );
+            return Ok(Some((distro, command_line)));
+        }
+        Ok(None)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (tool, cli_cmd);
+        Ok(None)
     }
 }
 

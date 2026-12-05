@@ -1,0 +1,2289 @@
+//! 诛冬AI管家应用重启启动器、官方桌面端安装包自动下载向导与 Windows CLI 桌面快捷方式。
+//!
+//! 职责划分：
+//! 1. `restart_and_open_app`：一键重启并打开全部 12 款受支持 AI 客户端（桌面端平滑关闭后重启，
+//!    CLI 工具在用户首选终端中启动并自动前置内置 Node.js / npm-global PATH）。
+//! 2. `download_and_launch_installer`：流式下载官方桌面安装包（WorkBuddy / Claude Desktop /
+//!    OpenCode Desktop），通过 `zhudong-installer-progress` 实时推送进度并启动交互式安装向导。
+//! 3. `create_cli_desktop_shortcut` / `remove_cli_desktop_shortcut`：Windows 工具安装成功后自动创建
+//!    干净的桌面 `.lnk` 快捷方式（指向 `%USERPROFILE%\.cc-switch\launchers\<tool>.cmd`），卸载时按标记安全清理。
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+
+use super::types::{
+    ZhudongAppLaunchResult, ZhudongInstallerProgressPayload, ZhudongInstallerResult,
+    INSTALLER_PROGRESS_EVENT,
+};
+
+const WORKBUDDY_UPDATE_ENDPOINTS: [&str; 2] = [
+    "https://www.workbuddy.cn/v2/update",
+    "https://www.codebuddy.cn/v2/update",
+];
+
+const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
+const MIN_INSTALLER_BYTES: u64 = 1_000_000;
+const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const HELPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const MAX_HELPER_OUTPUT_BYTES: u64 = 256 * 1024;
+
+/// 进程级并发下载保护集合，防止同一应用被双击触发重复下载与覆盖写盘。
+static ACTIVE_INSTALLERS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct InstallerFlightGuard {
+    key: String,
+}
+
+impl Drop for InstallerFlightGuard {
+    fn drop(&mut self) {
+        let mut set = ACTIVE_INSTALLERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.key);
+    }
+}
+
+fn acquire_installer_flight(app_id: &str) -> Result<InstallerFlightGuard, String> {
+    let mut set = ACTIVE_INSTALLERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !set.insert(app_id.to_string()) {
+        return Err("该应用安装包正在下载中，请稍候...".to_string());
+    }
+    Ok(InstallerFlightGuard {
+        key: app_id.to_string(),
+    })
+}
+
+// ============================================================================
+// 一、重启并打开 AI 客户端（桌面端 + 10 款 CLI）
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CliLaunchSpec {
+    tool_id: &'static str,
+    cli_cmd: &'static str,
+    display_name: &'static str,
+}
+
+fn cli_launch_spec(app_id: &str) -> Option<CliLaunchSpec> {
+    match app_id {
+        "claude" => Some(CliLaunchSpec {
+            tool_id: "claude",
+            cli_cmd: "claude",
+            display_name: "Claude Code",
+        }),
+        "codex" => Some(CliLaunchSpec {
+            tool_id: "codex",
+            cli_cmd: "codex",
+            display_name: "Codex CLI",
+        }),
+        "dsh" => Some(CliLaunchSpec {
+            tool_id: "dsh",
+            cli_cmd: "dsh",
+            display_name: "DeepSeek (dsh)",
+        }),
+        "opencode" => Some(CliLaunchSpec {
+            tool_id: "opencode",
+            cli_cmd: "opencode",
+            display_name: "OpenCode",
+        }),
+        "openclaw" => Some(CliLaunchSpec {
+            tool_id: "openclaw",
+            cli_cmd: "openclaw",
+            display_name: "OpenClaw",
+        }),
+        "gemini" => Some(CliLaunchSpec {
+            tool_id: "gemini",
+            cli_cmd: "gemini",
+            display_name: "Gemini CLI",
+        }),
+        "kimi" => Some(CliLaunchSpec {
+            tool_id: "kimi",
+            cli_cmd: "kimi",
+            display_name: "Kimi Code",
+        }),
+        "hermes" => Some(CliLaunchSpec {
+            tool_id: "hermes",
+            cli_cmd: "hermes",
+            display_name: "Hermes",
+        }),
+        "pi" => Some(CliLaunchSpec {
+            tool_id: "pi",
+            cli_cmd: "pi",
+            display_name: "Pi",
+        }),
+        "omp" => Some(CliLaunchSpec {
+            tool_id: "omp",
+            cli_cmd: "omp",
+            display_name: "Oh My Pi",
+        }),
+        _ => None,
+    }
+}
+
+/// 重启并打开受支持的 12 款 AI 客户端。
+///
+/// - 桌面端应用（`workbuddy`、`claude-desktop`）：若正在运行则先平滑关闭再启动；未安装时返回明确提示。
+/// - `opencode`：优先检测并重启 OpenCode Desktop；若未安装桌面端则自动回退到 CLI 终端启动。
+/// - 其余 CLI 应用：检测是否已安装，若已安装则在用户首选终端中前置内置运行时 PATH 启动（绝不误杀 node.exe）。
+pub fn restart_and_open_app(app_id: &str) -> Result<ZhudongAppLaunchResult, String> {
+    let normalized = app_id.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "workbuddy" | "claude-desktop" => {
+            restart_and_open_desktop_app(&normalized)?.ok_or_else(|| {
+                let name = desktop_display_name(&normalized);
+                format!("未检测到本机安装的 {name}，请先点击「下载安装包」安装后再打开")
+            })
+        }
+        "opencode" => {
+            if let Some(desktop_result) = restart_and_open_desktop_app("opencode")? {
+                return Ok(desktop_result);
+            }
+            let spec = cli_launch_spec("opencode").expect("opencode CLI spec exists");
+            open_cli_in_terminal("opencode", spec)
+        }
+        _ => {
+            let Some(spec) = cli_launch_spec(&normalized) else {
+                return Err(format!("暂不支持启动该应用: {app_id}"));
+            };
+            open_cli_in_terminal(&normalized, spec)
+        }
+    }
+}
+
+fn desktop_display_name(app_id: &str) -> &'static str {
+    match app_id {
+        "workbuddy" => "WorkBuddy",
+        "claude-desktop" => "Claude Desktop",
+        "opencode" => "OpenCode Desktop",
+        _ => "桌面客户端",
+    }
+}
+
+fn open_cli_in_terminal(
+    app_id: &str,
+    spec: CliLaunchSpec,
+) -> Result<ZhudongAppLaunchResult, String> {
+    if let Some((distro, wsl_command)) =
+        crate::commands::wsl_cli_launch_command_for_zhudong(spec.tool_id, spec.cli_cmd)?
+    {
+        crate::commands::launch_terminal_command_for_zhudong(
+            &wsl_command,
+            &format!("zd_open_{}", spec.tool_id),
+        )?;
+        return Ok(ZhudongAppLaunchResult {
+            app: app_id.to_string(),
+            mode: "terminal".to_string(),
+            restarted: false,
+            target_path: Some(format!("wsl://{distro}/{}", spec.cli_cmd)),
+            message: format!("已在新终端打开 {}（已加载最新诛冬配置）", spec.display_name),
+        });
+    }
+
+    let bin_path = locate_cli_with_fallback(spec.tool_id).ok_or_else(|| {
+        format!(
+            "未检测到已安装的 {}，请先点击「安装 CLI」或前往工具安装中心安装",
+            spec.display_name
+        )
+    })?;
+
+    let prepend_dirs = collect_cli_launch_prepend_dirs(&bin_path);
+
+    #[cfg(target_os = "windows")]
+    let command_line = build_windows_cli_launch_command(spec.cli_cmd, &prepend_dirs);
+
+    #[cfg(not(target_os = "windows"))]
+    let command_line = build_unix_cli_launch_command(spec.cli_cmd, &prepend_dirs);
+
+    crate::commands::launch_terminal_command_for_zhudong(
+        &command_line,
+        &format!("zd_open_{}", spec.tool_id),
+    )?;
+
+    Ok(ZhudongAppLaunchResult {
+        app: app_id.to_string(),
+        mode: "terminal".to_string(),
+        restarted: false,
+        target_path: Some(bin_path.to_string_lossy().into_owned()),
+        message: format!("已在新终端打开 {}（已加载最新诛冬配置）", spec.display_name),
+    })
+}
+
+fn locate_cli_with_fallback(tool_id: &str) -> Option<PathBuf> {
+    if let Some(found) = crate::commands::locate_cli_binary_for_zhudong(tool_id) {
+        return Some(found);
+    }
+
+    let managed_bin = super::node_runtime::managed_npm_global_bin_dir();
+    if managed_bin.is_dir() {
+        #[cfg(target_os = "windows")]
+        let candidates = [
+            managed_bin.join(format!("{tool_id}.cmd")),
+            managed_bin.join(format!("{tool_id}.exe")),
+            managed_bin.join(tool_id),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let candidates = [managed_bin.join(tool_id)];
+
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn collect_cli_launch_prepend_dirs(bin_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_if_dir = |dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        let key = {
+            let raw = dir.to_string_lossy();
+            if raw.trim().is_empty() {
+                return;
+            }
+            if cfg!(target_os = "windows") {
+                raw.replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase()
+            } else {
+                raw.into_owned()
+            }
+        };
+        if seen.insert(key) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(parent) = bin_path.parent() {
+        push_if_dir(parent.to_path_buf());
+    }
+    for managed in super::node_runtime::existing_managed_bin_dirs() {
+        push_if_dir(managed);
+    }
+
+    dirs
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_cmd_percent(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_cli_launch_command(cli_cmd: &str, prepend_dirs: &[PathBuf]) -> String {
+    let joined: String = prepend_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().replace('"', ""))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| escape_cmd_percent(&s))
+        .collect::<Vec<_>>()
+        .join(";");
+
+    if joined.is_empty() {
+        format!("call {cli_cmd}")
+    } else {
+        // 先在纯 ASCII 行切换 UTF-8 代码页，再设置可能包含中文用户名的 PATH，
+        // 避免 Windows 中文环境下 .bat 按 GBK 解析导致路径乱码。
+        format!("chcp 65001>nul\r\nset \"PATH={joined};%PATH%\"\r\ncall {cli_cmd}")
+    }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn posix_shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn build_unix_cli_launch_command(cli_cmd: &str, prepend_dirs: &[PathBuf]) -> String {
+    let joined: String = prepend_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(":");
+
+    if joined.is_empty() {
+        cli_cmd.to_string()
+    } else {
+        format!(
+            "export PATH={}:\"$PATH\"; {cli_cmd}",
+            posix_shell_single_quote(&joined)
+        )
+    }
+}
+
+// ============================================================================
+// 桌面端重启与启动实现（按平台严格隔离，避免跨平台死代码与未使用导入）
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+struct WindowsDesktopAppSpec {
+    app_id: &'static str,
+    display_name: &'static str,
+    process_name: &'static str,
+    exe_name: &'static str,
+    allow_cli_fallback: bool,
+    check_start_apps_msix: bool,
+}
+
+#[cfg(target_os = "windows")]
+enum WindowsDesktopTarget {
+    Exe(PathBuf),
+    AppsFolder(String),
+}
+
+#[cfg(target_os = "windows")]
+fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
+    match app_id {
+        "workbuddy" => Some(WindowsDesktopAppSpec {
+            app_id: "workbuddy",
+            display_name: "WorkBuddy",
+            process_name: "WorkBuddy",
+            exe_name: "WorkBuddy.exe",
+            allow_cli_fallback: false,
+            check_start_apps_msix: false,
+        }),
+        "claude-desktop" => Some(WindowsDesktopAppSpec {
+            app_id: "claude-desktop",
+            display_name: "Claude Desktop",
+            process_name: "Claude",
+            exe_name: "Claude.exe",
+            allow_cli_fallback: false,
+            check_start_apps_msix: true,
+        }),
+        "opencode" => Some(WindowsDesktopAppSpec {
+            app_id: "opencode",
+            display_name: "OpenCode Desktop",
+            process_name: "OpenCode",
+            exe_name: "OpenCode.exe",
+            allow_cli_fallback: true,
+            check_start_apps_msix: false,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_root_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join(name)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_exe() -> PathBuf {
+    let candidate = super::node_runtime::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from("powershell.exe")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_powershell_encoded(script: &str, timeout: Duration) -> Option<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let encoded = encode_powershell_utf16le_base64(script);
+    let mut cmd = Command::new(windows_powershell_exe());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded,
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+    run_helper_command_with_timeout(cmd, timeout)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_running_process(process_name: &str) -> (bool, Option<PathBuf>) {
+    let escaped = escape_ps_single_quote(process_name);
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         $procs = @(Get-Process -Name '{escaped}' -ErrorAction SilentlyContinue)\n\
+         if ($procs.Count -gt 0) {{\n\
+           Write-Output '__RUNNING__'\n\
+           $p = $procs | Where-Object {{ $_.Path }} | Select-Object -First 1 -ExpandProperty Path\n\
+           if ($p) {{ Write-Output $p }}\n\
+         }}"
+    );
+    let Some(output) = run_powershell_encoded(&script, HELPER_COMMAND_TIMEOUT) else {
+        return (false, None);
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return (false, None);
+    };
+    if first != "__RUNNING__" {
+        return (false, None);
+    }
+    let path = lines.next().map(PathBuf::from).filter(|p| p.is_file());
+    (true, path)
+}
+
+#[cfg(target_os = "windows")]
+fn kill_windows_process_tree(process_name: &str) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let mut cmd = Command::new(super::node_runtime::system32_exe("taskkill.exe"));
+    cmd.args(["/IM", &format!("{process_name}.exe"), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let _ = run_helper_command_with_timeout(cmd, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(700));
+}
+
+#[cfg(target_os = "windows")]
+fn is_windowsapps_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .contains("\\windowsapps\\")
+}
+
+#[cfg(target_os = "windows")]
+fn find_newest_app_subdir_exe(base_dir: &Path, exe_name: &str) -> Option<PathBuf> {
+    if !base_dir.is_dir() {
+        return None;
+    }
+    let mut app_dirs: Vec<(String, PathBuf)> = std::fs::read_dir(base_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_ascii_lowercase().starts_with("app-") {
+                return None;
+            }
+            let candidate = path.join(exe_name);
+            candidate.is_file().then_some((name, candidate))
+        })
+        .collect();
+    app_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    app_dirs.into_iter().next().map(|(_, path)| path)
+}
+
+#[cfg(target_os = "windows")]
+fn find_standard_windows_desktop_exe(app_id: &str) -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let app_data = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let mut direct_candidates: Vec<PathBuf> = Vec::new();
+    let mut squirrel_bases: Vec<(PathBuf, &'static str)> = Vec::new();
+
+    match app_id {
+        "workbuddy" => {
+            if let Some(ref local) = local_app_data {
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("WorkBuddy")
+                        .join("WorkBuddy.exe"),
+                );
+                direct_candidates.push(local.join("WorkBuddy").join("WorkBuddy.exe"));
+                squirrel_bases.push((local.join("WorkBuddy"), "WorkBuddy.exe"));
+                squirrel_bases.push((local.join("Programs").join("WorkBuddy"), "WorkBuddy.exe"));
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("WorkBuddy").join("WorkBuddy.exe"));
+            }
+            if let Some(ref pf86) = program_files_x86 {
+                direct_candidates.push(pf86.join("WorkBuddy").join("WorkBuddy.exe"));
+            }
+            if let Some(ref roaming) = app_data {
+                direct_candidates.push(roaming.join("WorkBuddy").join("WorkBuddy.exe"));
+            }
+        }
+        "claude-desktop" => {
+            if let Some(ref local) = local_app_data {
+                direct_candidates.push(local.join("AnthropicClaude").join("claude.exe"));
+                squirrel_bases.push((local.join("AnthropicClaude"), "claude.exe"));
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("claude-desktop")
+                        .join("Claude.exe"),
+                );
+                direct_candidates.push(local.join("Programs").join("Claude").join("Claude.exe"));
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("Claude").join("Claude.exe"));
+            }
+        }
+        "opencode" => {
+            if let Some(ref local) = local_app_data {
+                direct_candidates
+                    .push(local.join("Programs").join("OpenCode").join("OpenCode.exe"));
+                direct_candidates.push(local.join("OpenCode").join("OpenCode.exe"));
+                squirrel_bases.push((local.join("OpenCode"), "OpenCode.exe"));
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("OpenCode").join("OpenCode.exe"));
+            }
+        }
+        _ => {}
+    }
+
+    for candidate in direct_candidates {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for (base, exe_name) in squirrel_bases {
+        if let Some(found) = find_newest_app_subdir_exe(&base, exe_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn is_valid_windows_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 256
+        && app_id.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '!' | '{' | '}' | '\\')
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn is_plausible_desktop_exe(path: &Path, expected_exe_name: &str) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    is_plausible_desktop_exe_name(file_name, expected_exe_name) && path.is_file()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_plausible_desktop_exe_name(file_name: &str, expected_exe_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".exe")
+        || lower == "cmd.exe"
+        || lower == "powershell.exe"
+        || lower.contains("uninstall")
+        || lower.contains("unins")
+        || lower.contains("update.exe")
+        || lower.contains("setup")
+        || lower.contains("installer")
+    {
+        return false;
+    }
+    let expected_lower = expected_exe_name.to_ascii_lowercase();
+    let expected_stem = expected_lower.trim_end_matches(".exe");
+    lower == expected_lower
+        || lower == format!("{expected_stem} desktop.exe")
+        || lower == format!("{expected_stem}-desktop.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn discover_windows_desktop_via_powershell(
+    spec: &WindowsDesktopAppSpec,
+) -> Option<WindowsDesktopTarget> {
+    let (display_filter, lnk_patterns, exe_name) = match spec.app_id {
+        "workbuddy" => (
+            "$dn -like '*WorkBuddy*'",
+            "@('WorkBuddy*.lnk')",
+            "WorkBuddy.exe",
+        ),
+        "claude-desktop" => (
+            "($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')",
+            "@('Claude.lnk', 'Claude Desktop*.lnk')",
+            "Claude.exe",
+        ),
+        "opencode" => (
+            "($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')",
+            "@('OpenCode.lnk', 'OpenCode Desktop*.lnk')",
+            "OpenCode.exe",
+        ),
+        _ => return None,
+    };
+
+    let msix_block = if spec.check_start_apps_msix {
+        "try {\n\
+           $appId = Get-StartApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
+           if ($appId) { Write-Output ('APPID:' + $appId) }\n\
+         } catch {}\n"
+    } else {
+        ""
+    };
+
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         $ErrorActionPreference = 'SilentlyContinue'\n\
+         $exeName = '{exe_name}'\n\
+         $regPaths = @(\n\
+           'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
+           'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
+           'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'\n\
+         )\n\
+         foreach ($rp in $regPaths) {{\n\
+           foreach ($item in (Get-ItemProperty $rp)) {{\n\
+             $dn = [string]$item.DisplayName\n\
+             if (-not $dn) {{ continue }}\n\
+             if ({display_filter}) {{\n\
+               $loc = ([string]$item.InstallLocation).Trim().Trim('\"')\n\
+               if ($loc) {{\n\
+                 $cand = Join-Path $loc $exeName\n\
+                 if (Test-Path -LiteralPath $cand -PathType Leaf) {{ Write-Output ('EXE:' + $cand) }}\n\
+                 $appDirs = Get-ChildItem -LiteralPath $loc -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending\n\
+                 foreach ($ad in $appDirs) {{\n\
+                   $subCand = Join-Path $ad.FullName $exeName\n\
+                   if (Test-Path -LiteralPath $subCand -PathType Leaf) {{ Write-Output ('EXE:' + $subCand); break }}\n\
+                 }}\n\
+               }}\n\
+               if ($item.DisplayIcon) {{\n\
+                 $icon = ([string]$item.DisplayIcon).Split(',')[0].Trim().Trim('\"')\n\
+                 if ($icon -and (Test-Path -LiteralPath $icon -PathType Leaf) -and $icon.ToLowerInvariant().EndsWith('.exe')) {{\n\
+                   Write-Output ('EXE:' + $icon)\n\
+                 }}\n\
+               }}\n\
+             }}\n\
+           }}\n\
+         }}\n\
+         $roots = @(\n\
+           [Environment]::GetFolderPath('Desktop'),\n\
+           [Environment]::GetFolderPath('CommonDesktopDirectory'),\n\
+           [Environment]::GetFolderPath('Programs'),\n\
+           [Environment]::GetFolderPath('CommonPrograms')\n\
+         ) | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }}\n\
+         $ws = New-Object -ComObject WScript.Shell\n\
+         foreach ($root in $roots) {{\n\
+           foreach ($pat in {lnk_patterns}) {{\n\
+             $files = Get-ChildItem -LiteralPath $root -Filter $pat -Recurse -ErrorAction SilentlyContinue\n\
+             foreach ($f in $files) {{\n\
+               try {{\n\
+                 $target = $ws.CreateShortcut($f.FullName).TargetPath\n\
+                 if ($target -and (Test-Path -LiteralPath $target -PathType Leaf) -and $target.ToLowerInvariant().EndsWith('.exe')) {{\n\
+                   Write-Output ('EXE:' + $target)\n\
+                 }}\n\
+               }} catch {{}}\n\
+             }}\n\
+           }}\n\
+         }}\n\
+         {msix_block}"
+    );
+
+    let output = run_powershell_encoded(&script, HELPER_COMMAND_TIMEOUT)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines().map(str::trim) {
+        if let Some(exe_str) = line.strip_prefix("EXE:") {
+            let path = PathBuf::from(exe_str.trim());
+            if is_plausible_desktop_exe(&path, spec.exe_name) && !is_windowsapps_path(&path) {
+                return Some(WindowsDesktopTarget::Exe(path));
+            }
+        } else if let Some(app_id) = line.strip_prefix("APPID:") {
+            let trimmed = app_id.trim();
+            if is_valid_windows_app_id(trimmed) {
+                return Some(WindowsDesktopTarget::AppsFolder(trimmed.to_string()));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_desktop_target(target: &WindowsDesktopTarget) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+
+    match target {
+        WindowsDesktopTarget::Exe(exe) => {
+            let mut direct = Command::new(exe);
+            if let Some(parent) = exe.parent() {
+                direct.current_dir(parent);
+            }
+            direct
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+
+            if direct.spawn().is_ok() {
+                return Ok(exe.to_string_lossy().into_owned());
+            }
+
+            Command::new(windows_root_exe("explorer.exe"))
+                .arg(exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动客户端失败: {e}"))?;
+            Ok(exe.to_string_lossy().into_owned())
+        }
+        WindowsDesktopTarget::AppsFolder(app_id) => {
+            let uri = format!("shell:AppsFolder\\{app_id}");
+            Command::new(windows_root_exe("explorer.exe"))
+                .arg(&uri)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动桌面应用失败: {e}"))?;
+            Ok(uri)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
+    let Some(spec) = windows_desktop_spec(app_id) else {
+        return Ok(None);
+    };
+
+    let (was_running, captured_path) = probe_windows_running_process(spec.process_name);
+    let restarted = if was_running {
+        kill_windows_process_tree(spec.process_name);
+        true
+    } else {
+        false
+    };
+
+    let target = captured_path
+        .as_ref()
+        .filter(|p| p.is_file() && !is_windowsapps_path(p))
+        .cloned()
+        .map(WindowsDesktopTarget::Exe)
+        .or_else(|| find_standard_windows_desktop_exe(spec.app_id).map(WindowsDesktopTarget::Exe))
+        .or_else(|| discover_windows_desktop_via_powershell(&spec))
+        .or_else(|| {
+            captured_path
+                .filter(|p| p.is_file())
+                .map(WindowsDesktopTarget::Exe)
+        });
+
+    let Some(target) = target else {
+        if spec.allow_cli_fallback {
+            return Ok(None);
+        }
+        return Err(format!(
+            "未检测到本机安装的 {}，请先点击「下载安装包」安装后再打开",
+            spec.display_name
+        ));
+    };
+
+    let target_label = launch_windows_desktop_target(&target)?;
+    let message = if restarted {
+        format!("已重启并打开 {}（最新诛冬配置已生效）", spec.display_name)
+    } else {
+        format!("已打开 {}（最新诛冬配置已生效）", spec.display_name)
+    };
+
+    Ok(Some(ZhudongAppLaunchResult {
+        app: app_id.to_string(),
+        mode: "desktop".to_string(),
+        restarted,
+        target_path: Some(target_label),
+        message,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+struct MacosDesktopAppSpec {
+    display_name: &'static str,
+    app_name: &'static str,
+    bundle_id: Option<&'static str>,
+    allow_cli_fallback: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_desktop_spec(app_id: &str) -> Option<MacosDesktopAppSpec> {
+    match app_id {
+        "workbuddy" => Some(MacosDesktopAppSpec {
+            display_name: "WorkBuddy",
+            app_name: "WorkBuddy",
+            bundle_id: Some("com.tencent.workbuddy.mac"),
+            allow_cli_fallback: false,
+        }),
+        "claude-desktop" => Some(MacosDesktopAppSpec {
+            display_name: "Claude Desktop",
+            app_name: "Claude",
+            bundle_id: Some("com.anthropic.claudefordesktop"),
+            allow_cli_fallback: false,
+        }),
+        "opencode" => Some(MacosDesktopAppSpec {
+            display_name: "OpenCode Desktop",
+            app_name: "OpenCode",
+            bundle_id: None,
+            allow_cli_fallback: true,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_is_app_running(app_name: &str) -> bool {
+    use std::process::Command;
+
+    let mut cmd = Command::new("/usr/bin/pgrep");
+    cmd.args(["-ix", app_name]);
+    run_helper_command_with_timeout(cmd, Duration::from_secs(3))
+        .is_some_and(|out| out.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
+    use std::process::Command;
+
+    let system_bundle = PathBuf::from(format!("/Applications/{}.app", spec.app_name));
+    if system_bundle.is_dir() {
+        return Some(system_bundle);
+    }
+
+    let home = crate::config::get_home_dir();
+    if !home.as_os_str().is_empty() {
+        let user_bundle = home
+            .join("Applications")
+            .join(format!("{}.app", spec.app_name));
+        if user_bundle.is_dir() {
+            return Some(user_bundle);
+        }
+    }
+
+    if let Some(bundle_id) = spec.bundle_id {
+        let mut cmd = Command::new("/usr/bin/mdfind");
+        cmd.arg(format!("kMDItemCFBundleIdentifier == '{bundle_id}'"));
+        if let Some(out) = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
+            .filter(|out| out.status.success())
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+                let path = PathBuf::from(line);
+                if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    let mut cmd = Command::new("/usr/bin/mdfind");
+    cmd.arg(format!(
+        "kMDItemKind == 'Application' && kMDItemFSName == '{}.app'",
+        spec.app_name
+    ));
+    if let Some(out) = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
+        .filter(|out| out.status.success())
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+            let path = PathBuf::from(line);
+            if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
+    use std::process::Command;
+
+    let Some(spec) = macos_desktop_spec(app_id) else {
+        return Ok(None);
+    };
+
+    let bundle_path = find_macos_app_bundle(&spec);
+    let was_running = macos_is_app_running(spec.app_name);
+
+    if bundle_path.is_none() && !was_running {
+        if spec.allow_cli_fallback {
+            return Ok(None);
+        }
+        return Err(format!(
+            "未检测到本机安装的 {}，请先点击「下载安装包」安装后再打开",
+            spec.display_name
+        ));
+    }
+
+    let restarted = if was_running {
+        let mut quit_cmd = Command::new("/usr/bin/osascript");
+        quit_cmd.args([
+            "-e",
+            &format!("tell application \"{}\" to quit", spec.app_name),
+        ]);
+        let _ = run_helper_command_with_timeout(quit_cmd, Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(800));
+
+        if macos_is_app_running(spec.app_name) {
+            let mut kill_cmd = Command::new("/usr/bin/pkill");
+            kill_cmd.args(["-x", spec.app_name]);
+            let _ = run_helper_command_with_timeout(kill_cmd, Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        true
+    } else {
+        false
+    };
+
+    let open_ok = |args: &[&std::ffi::OsStr]| -> bool {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.args(args);
+        run_helper_command_with_timeout(cmd, HELPER_COMMAND_TIMEOUT)
+            .is_some_and(|out| out.status.success())
+    };
+
+    let launched = if let Some(ref bundle) = bundle_path {
+        open_ok(&[bundle.as_os_str()])
+            || open_ok(&[
+                std::ffi::OsStr::new("-a"),
+                std::ffi::OsStr::new(spec.app_name),
+            ])
+    } else if let Some(bundle_id) = spec.bundle_id {
+        open_ok(&[std::ffi::OsStr::new("-b"), std::ffi::OsStr::new(bundle_id)])
+            || open_ok(&[
+                std::ffi::OsStr::new("-a"),
+                std::ffi::OsStr::new(spec.app_name),
+            ])
+    } else {
+        open_ok(&[
+            std::ffi::OsStr::new("-a"),
+            std::ffi::OsStr::new(spec.app_name),
+        ])
+    };
+
+    if !launched {
+        return Err(format!(
+            "启动 {} 失败，请确认应用已正确安装",
+            spec.display_name
+        ));
+    }
+
+    let target_label = bundle_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{}.app", spec.app_name));
+    let message = if restarted {
+        format!("已重启并打开 {}（最新诛冬配置已生效）", spec.display_name)
+    } else {
+        format!("已打开 {}（最新诛冬配置已生效）", spec.display_name)
+    };
+
+    Ok(Some(ZhudongAppLaunchResult {
+        app: app_id.to_string(),
+        mode: "desktop".to_string(),
+        restarted,
+        target_path: Some(target_label),
+        message,
+    }))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
+    match app_id {
+        "opencode" => Ok(None),
+        "workbuddy" | "claude-desktop" => Err(format!(
+            "Linux 暂不支持自动重启打开 {}，请手动启动桌面客户端",
+            desktop_display_name(app_id)
+        )),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn run_helper_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = stdout_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_HELPER_OUTPUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = stderr_pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_HELPER_OUTPUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let Some(remaining) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|r| !r.is_zero())
+                else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return None;
+                };
+                std::thread::sleep(remaining.min(Duration::from_millis(40)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stdout_handle);
+                drop(stderr_handle);
+                return None;
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+// ============================================================================
+// 二、官方桌面端安装包自动流式下载与交互式安装向导启动
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedInstallerSpec {
+    display_name: &'static str,
+    version: Option<String>,
+    url: String,
+    filename: String,
+    expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkBuddyUpdateMeta {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    sha256hash: Option<String>,
+}
+
+fn emit_installer_progress(
+    app: &AppHandle,
+    app_id: &str,
+    stage: &str,
+    line: impl Into<String>,
+    percent: Option<u8>,
+) {
+    let _ = app.emit(
+        INSTALLER_PROGRESS_EVENT,
+        ZhudongInstallerProgressPayload {
+            app: app_id.to_string(),
+            stage: stage.to_string(),
+            line: line.into(),
+            percent,
+        },
+    );
+}
+
+/// 自动下载指定桌面端应用的官方安装包，并在校验后启动交互式安装向导。
+pub async fn download_and_launch_installer(
+    app: AppHandle,
+    app_id: &str,
+) -> Result<ZhudongInstallerResult, String> {
+    let normalized = app_id.trim().to_ascii_lowercase();
+    let _flight_guard = acquire_installer_flight(&normalized)?;
+
+    match download_and_launch_installer_inner(&app, &normalized).await {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            emit_installer_progress(&app, &normalized, "error", err.clone(), None);
+            Err(err)
+        }
+    }
+}
+
+async fn download_and_launch_installer_inner(
+    app: &AppHandle,
+    app_id: &str,
+) -> Result<ZhudongInstallerResult, String> {
+    if !matches!(app_id, "workbuddy" | "claude-desktop" | "opencode") {
+        return Err(
+            "该工具为命令行工具，请在工具安装中心点击「安装」完成安装（Windows 会自动创建桌面快捷方式）"
+                .to_string(),
+        );
+    }
+
+    emit_installer_progress(
+        app,
+        app_id,
+        "resolving",
+        "正在获取官方最新安装包地址 (5%)...",
+        Some(5),
+    );
+
+    let spec = match app_id {
+        "workbuddy" => resolve_workbuddy_installer().await?,
+        _ => static_installer_spec(app_id, std::env::consts::OS, std::env::consts::ARCH)?,
+    };
+
+    let download_dir = tokio::task::spawn_blocking(resolve_installer_download_dir)
+        .await
+        .map_err(|e| format!("准备下载目录任务失败: {e}"))??;
+
+    let part_path = download_dir.join(format!("{}.part", spec.filename));
+    let actual_sha256 = match stream_download_installer(app, app_id, &spec, &part_path).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+    };
+
+    emit_installer_progress(
+        app,
+        app_id,
+        "verifying",
+        format!("正在校验 {} 安装包完整性...", spec.display_name),
+        Some(94),
+    );
+
+    if spec
+        .expected_sha256
+        .as_deref()
+        .is_some_and(|expected| !actual_sha256.eq_ignore_ascii_case(expected))
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "{} 安装包 SHA-256 校验失败，已自动清理受损文件，请重试",
+            spec.display_name
+        ));
+    }
+
+    let final_path = finalize_installer_file(download_dir, &spec.filename, part_path).await?;
+
+    emit_installer_progress(
+        app,
+        app_id,
+        "launching",
+        format!("正在启动 {} 安装向导...", spec.display_name),
+        Some(98),
+    );
+
+    let launch_path = final_path.clone();
+    tokio::task::spawn_blocking(move || launch_installer_file(&launch_path))
+        .await
+        .map_err(|e| format!("启动安装向导任务失败: {e}"))??;
+
+    let message = format!(
+        "已启动 {} 安装向导，请在弹出的窗口中自选安装位置完成安装",
+        spec.display_name
+    );
+    emit_installer_progress(app, app_id, "done", message.clone(), Some(100));
+
+    Ok(ZhudongInstallerResult {
+        app: app_id.to_string(),
+        version: spec.version,
+        installer_path: final_path.to_string_lossy().into_owned(),
+        launched: true,
+        message,
+    })
+}
+
+fn workbuddy_platform_param(os: &str, arch: &str) -> Result<&'static str, String> {
+    match (os, arch) {
+        ("windows", _) => Ok("workbuddy-win32-x64-user"),
+        ("macos", "aarch64") => Ok("workbuddy-darwin-arm64"),
+        ("macos", "x86_64") => Ok("workbuddy-darwin-x64"),
+        ("linux", _) => {
+            Err("Linux 暂不支持自动安装包，请前往 https://www.workbuddy.cn 下载".to_string())
+        }
+        _ => Err(format!(
+            "当前系统 ({os}/{arch}) 暂不支持 WorkBuddy 自动安装包，请前往 https://www.workbuddy.cn 下载"
+        )),
+    }
+}
+
+/// 严格校验 WorkBuddy 下载地址：仅允许 `https://` 且域名必须为
+/// `codebuddy.cn` / `*.codebuddy.cn`、`workbuddy.cn` / `*.workbuddy.cn` 或 `myqcloud.com` / `*.myqcloud.com`。
+fn validate_workbuddy_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("WorkBuddy 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("WorkBuddy 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("WorkBuddy 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("WorkBuddy 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "codebuddy.cn"
+        || host.ends_with(".codebuddy.cn")
+        || host == "workbuddy.cn"
+        || host.ends_with(".workbuddy.cn")
+        || host == "myqcloud.com"
+        || host.ends_with(".myqcloud.com");
+    if !allowed {
+        return Err(format!("拒绝从非官方域名下载 WorkBuddy 安装包: {host}"));
+    }
+    Ok(parsed)
+}
+
+fn sanitize_version_for_filename(version: Option<&str>) -> String {
+    let cleaned: String = version
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', '-', '_']);
+    if trimmed.is_empty() {
+        "latest".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn infer_installer_extension(url: &url::Url, os: &str) -> &'static str {
+    let last_segment = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if last_segment.ends_with(".exe") {
+        "exe"
+    } else if last_segment.ends_with(".msi") {
+        "msi"
+    } else if last_segment.ends_with(".dmg") {
+        "dmg"
+    } else if last_segment.ends_with(".zip") {
+        "zip"
+    } else if last_segment.ends_with(".pkg") {
+        "pkg"
+    } else if os == "windows" {
+        "exe"
+    } else {
+        "dmg"
+    }
+}
+
+fn normalize_optional_sha256(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("官方返回的安装包校验摘要格式异常".to_string());
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+async fn resolve_workbuddy_installer() -> Result<ResolvedInstallerSpec, String> {
+    let platform = workbuddy_platform_param(std::env::consts::OS, std::env::consts::ARCH)?;
+    let client = crate::proxy::http_client::get();
+    let mut last_error = String::new();
+
+    for endpoint in WORKBUDDY_UPDATE_ENDPOINTS {
+        let query_url = format!("{endpoint}?platform={platform}");
+        let resp = match client
+            .get(&query_url)
+            .timeout(METADATA_TIMEOUT)
+            .header(ACCEPT, "application/json")
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                log::warn!("[app_launcher] 请求 WorkBuddy 更新源 {endpoint} 失败: {err}");
+                last_error = format!("请求官方更新接口失败: {err}");
+                continue;
+            }
+        };
+
+        let resp = match resp.error_for_status() {
+            Ok(resp) => resp,
+            Err(err) => {
+                log::warn!("[app_launcher] WorkBuddy 更新源 {endpoint} 返回异常状态: {err}");
+                last_error = format!("官方更新接口状态异常: {err}");
+                continue;
+            }
+        };
+
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(err) => {
+                last_error = format!("读取官方更新响应失败: {err}");
+                continue;
+            }
+        };
+
+        let meta: WorkBuddyUpdateMeta = match serde_json::from_str(&body) {
+            Ok(meta) => meta,
+            Err(err) => {
+                last_error = format!("解析 WorkBuddy 更新信息失败: {err}");
+                continue;
+            }
+        };
+
+        let parsed_url = match validate_workbuddy_download_url(&meta.url) {
+            Ok(url) => url,
+            Err(err) => {
+                last_error = err;
+                continue;
+            }
+        };
+
+        let expected_sha256 = match normalize_optional_sha256(meta.sha256hash) {
+            Ok(hash) => hash,
+            Err(err) => {
+                last_error = err;
+                continue;
+            }
+        };
+        let version = meta
+            .version
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let safe_ver = sanitize_version_for_filename(version.as_deref());
+        let ext = infer_installer_extension(&parsed_url, std::env::consts::OS);
+        let filename = if std::env::consts::OS == "windows" {
+            format!("WorkBuddy-Setup-{safe_ver}.{ext}")
+        } else {
+            format!("WorkBuddy-{safe_ver}.{ext}")
+        };
+
+        return Ok(ResolvedInstallerSpec {
+            display_name: "WorkBuddy",
+            version,
+            url: parsed_url.to_string(),
+            filename,
+            expected_sha256,
+        });
+    }
+
+    Err(format!(
+        "获取 WorkBuddy 官方安装包地址失败: {}",
+        if last_error.is_empty() {
+            "请检查网络连接后重试".to_string()
+        } else {
+            last_error
+        }
+    ))
+}
+
+fn static_installer_spec(
+    app_id: &str,
+    os: &str,
+    arch: &str,
+) -> Result<ResolvedInstallerSpec, String> {
+    match app_id {
+        "claude-desktop" => match (os, arch) {
+            ("windows", "aarch64") => Ok(ResolvedInstallerSpec {
+                display_name: "Claude Desktop",
+                version: None,
+                url: "https://storage.googleapis.com/osprey-downloads-c02f6a0d-347c-492b-a752-3e0651722e97/nest-win-arm64/Claude-Setup-arm64.exe".to_string(),
+                filename: "Claude-Desktop-Setup-arm64.exe".to_string(),
+                expected_sha256: None,
+            }),
+            ("windows", _) => Ok(ResolvedInstallerSpec {
+                display_name: "Claude Desktop",
+                version: None,
+                url: "https://storage.googleapis.com/osprey-downloads-c02f6a0d-347c-492b-a752-3e0651722e97/nest-win-x64/Claude-Setup-x64.exe".to_string(),
+                filename: "Claude-Desktop-Setup-x64.exe".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", _) => Ok(ResolvedInstallerSpec {
+                display_name: "Claude Desktop",
+                version: None,
+                url: "https://storage.googleapis.com/osprey-downloads-c02f6a0d-347c-492b-a752-3e0651722e97/nest/Claude.dmg".to_string(),
+                filename: "Claude-Desktop.dmg".to_string(),
+                expected_sha256: None,
+            }),
+            _ => Err("Claude Desktop 暂未提供 Linux 官方桌面安装包".to_string()),
+        },
+        "opencode" => match (os, arch) {
+            ("windows", "aarch64") => Ok(ResolvedInstallerSpec {
+                display_name: "OpenCode Desktop",
+                version: None,
+                url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-win-arm64.exe".to_string(),
+                filename: "OpenCode-Desktop-Setup-arm64.exe".to_string(),
+                expected_sha256: None,
+            }),
+            ("windows", _) => Ok(ResolvedInstallerSpec {
+                display_name: "OpenCode Desktop",
+                version: None,
+                url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-win-x64.exe".to_string(),
+                filename: "OpenCode-Desktop-Setup-x64.exe".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", "aarch64") => Ok(ResolvedInstallerSpec {
+                display_name: "OpenCode Desktop",
+                version: None,
+                url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-mac-arm64.dmg".to_string(),
+                filename: "OpenCode-Desktop-arm64.dmg".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", _) => Ok(ResolvedInstallerSpec {
+                display_name: "OpenCode Desktop",
+                version: None,
+                url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-mac-x64.dmg".to_string(),
+                filename: "OpenCode-Desktop-x64.dmg".to_string(),
+                expected_sha256: None,
+            }),
+            _ => Err("Linux 请前往 https://opencode.ai/download 选择对应格式安装包".to_string()),
+        },
+        _ => Err(
+            "该工具为命令行工具，请在工具安装中心点击「安装」完成安装（Windows 会自动创建桌面快捷方式）"
+                .to_string(),
+        ),
+    }
+}
+
+fn resolve_installer_download_dir() -> Result<PathBuf, String> {
+    let preferred = dirs::download_dir()
+        .map(|d| d.join("ZhudongInstallers"))
+        .or_else(|| {
+            let home = crate::config::get_home_dir();
+            (!home.as_os_str().is_empty()).then(|| home.join("Downloads").join("ZhudongInstallers"))
+        });
+
+    if let Some(dir) = preferred.filter(|dir| std::fs::create_dir_all(dir).is_ok()) {
+        return Ok(dir);
+    }
+
+    let fallback = std::env::temp_dir().join("zhudong-installers");
+    std::fs::create_dir_all(&fallback).map_err(|e| format!("创建安装包下载目录失败: {e}"))?;
+    Ok(fallback)
+}
+
+fn build_installer_download_client(url: &str) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("安装包下载链接重定向次数过多");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("拒绝重定向到非 HTTPS 下载地址");
+        }
+        if !attempt.url().username().is_empty() || attempt.url().password().is_some() {
+            return attempt.error("拒绝包含凭据的重定向下载地址");
+        }
+        attempt.follow()
+    });
+
+    let builder = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(DOWNLOAD_TOTAL_TIMEOUT)
+        .redirect(redirect_policy)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd();
+
+    crate::proxy::http_client::build_for_url(builder, url)
+}
+
+async fn stream_download_installer(
+    app: &AppHandle,
+    app_id: &str,
+    spec: &ResolvedInstallerSpec,
+    part_path: &Path,
+) -> Result<String, String> {
+    if !spec.url.starts_with("https://") {
+        return Err("拒绝从非 HTTPS 链接下载安装包".to_string());
+    }
+
+    let client = build_installer_download_client(&spec.url)?;
+    let mut response = client
+        .get(&spec.url)
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|e| format!("连接 {} 下载服务器失败: {e}", spec.display_name))?
+        .error_for_status()
+        .map_err(|e| format!("下载 {} 安装包返回异常状态: {e}", spec.display_name))?;
+
+    if response.url().scheme() != "https" {
+        return Err("安装包下载链接被重定向到非 HTTPS 协议，已中止".to_string());
+    }
+
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+    {
+        return Err(format!(
+            "下载 {} 安装包时返回了网页内容，可能被网络代理或防火墙拦截",
+            spec.display_name
+        ));
+    }
+
+    let total_bytes = response.content_length();
+    if let Some(total) = total_bytes.filter(|&total| total > MAX_INSTALLER_BYTES) {
+        return Err(format!(
+            "{} 安装包体积异常（{total} 字节），已中止下载",
+            spec.display_name
+        ));
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(16);
+    let dest_owned = part_path.to_path_buf();
+    let writer_task = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let file =
+            std::fs::File::create(&dest_owned).map_err(|e| format!("创建临时安装包失败: {e}"))?;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = rx.blocking_recv() {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("写入安装包数据失败: {e}"))?;
+            hasher.update(&chunk);
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("刷新安装包文件缓冲区失败: {e}"))?;
+        drop(writer);
+
+        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            hex.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+            hex.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+        }
+        Ok(hex)
+    });
+
+    let mut downloaded: u64 = 0;
+    let mut last_pct: Option<u64> = None;
+    let started = Instant::now();
+    let mut last_emit = started;
+    let mut stream_err: Option<String> = None;
+
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_INSTALLER_BYTES {
+                    stream_err = Some(format!(
+                        "{} 安装包下载体积超过安全上限，已中止",
+                        spec.display_name
+                    ));
+                    break;
+                }
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+
+                let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                let speed = dl_mb / started.elapsed().as_secs_f64().max(0.1);
+                if let Some(total) = total_bytes.filter(|&total| total > 0) {
+                    let pct = downloaded
+                        .saturating_mul(100)
+                        .min(total.saturating_mul(100))
+                        / total;
+                    let pct_jumped = last_pct.is_none_or(|prev| pct >= prev.saturating_add(2));
+                    let interval_due = last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL;
+                    if pct_jumped || interval_due {
+                        let total_mb = total as f64 / (1024.0 * 1024.0);
+                        emit_installer_progress(
+                            app,
+                            app_id,
+                            "downloading",
+                            format!(
+                                "正在下载 {} 安装包: {dl_mb:.1} / {total_mb:.1} MB ({pct}%, {speed:.1} MB/s)",
+                                spec.display_name
+                            ),
+                            Some((pct as u8).clamp(8, 92)),
+                        );
+                        last_pct = Some(pct);
+                        last_emit = Instant::now();
+                    }
+                } else if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL || last_pct.is_none() {
+                    emit_installer_progress(
+                        app,
+                        app_id,
+                        "downloading",
+                        format!(
+                            "正在下载 {} 安装包: {dl_mb:.1} MB ({speed:.1} MB/s)",
+                            spec.display_name
+                        ),
+                        None,
+                    );
+                    last_pct = Some(0);
+                    last_emit = Instant::now();
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                stream_err = Some(format!("下载 {} 安装包中断: {err}", spec.display_name));
+                break;
+            }
+        }
+    }
+
+    // 务必先关闭通道并等待写盘线程退出，确保临时文件句柄已释放后再校验或清理。
+    drop(tx);
+    let write_res = writer_task
+        .await
+        .map_err(|e| format!("写入安装包任务异常: {e}"))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    let actual_sha256 = write_res?;
+
+    if downloaded < MIN_INSTALLER_BYTES {
+        return Err(format!(
+            "下载的 {} 安装包体积异常（仅 {downloaded} 字节），可能被网络拦截或官方链接暂时不可用",
+            spec.display_name
+        ));
+    }
+
+    Ok(actual_sha256)
+}
+
+async fn finalize_installer_file(
+    download_dir: PathBuf,
+    filename: &str,
+    part_path: PathBuf,
+) -> Result<PathBuf, String> {
+    let filename = filename.to_string();
+    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let final_path = download_dir.join(&filename);
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        match std::fs::rename(&part_path, &final_path) {
+            Ok(()) => Ok(final_path),
+            Err(first_err) => {
+                // Windows 上若同名旧安装向导仍在运行导致文件被占用，自动改用带时间戳的文件名落盘。
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let alt_name = match Path::new(&filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .zip(Path::new(&filename).extension().and_then(|e| e.to_str()))
+                {
+                    Some((stem, ext)) => format!("{stem}-{ts}.{ext}"),
+                    None => format!("{filename}-{ts}"),
+                };
+                let alt_path = download_dir.join(alt_name);
+                std::fs::rename(&part_path, &alt_path).map_err(|_| {
+                    let _ = std::fs::remove_file(&part_path);
+                    format!("保存安装包文件失败: {first_err}")
+                })?;
+                Ok(alt_path)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("保存安装包任务失败: {e}"))?
+}
+
+#[cfg(target_os = "windows")]
+fn launch_installer_file(installer_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    if Command::new(windows_root_exe("explorer.exe"))
+        .arg(installer_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+
+    Command::new(super::node_runtime::system32_exe("cmd.exe"))
+        .args(["/D", "/C", "start", ""])
+        .arg(installer_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动安装向导失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_installer_file(installer_path: &Path) -> Result<(), String> {
+    use std::process::Command;
+
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg(installer_path);
+    let output = run_helper_command_with_timeout(cmd, HELPER_COMMAND_TIMEOUT)
+        .ok_or_else(|| "启动安装包超时，请前往下载目录手动双击打开".to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("打开安装包失败: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn launch_installer_file(_installer_path: &Path) -> Result<(), String> {
+    Err("当前系统不支持自动启动安装包向导".to_string())
+}
+
+// ============================================================================
+// 三、Windows CLI 自动桌面快捷方式（安装后创建、卸载时按标记安全清理）
+// ============================================================================
+
+#[cfg(any(target_os = "windows", test))]
+fn cli_shortcut_spec(tool_id: &str) -> Option<(&'static str, &'static str)> {
+    match tool_id.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some(("Claude Code", "claude")),
+        "codex" => Some(("Codex CLI", "codex")),
+        "dsh" => Some(("DeepSeek (dsh)", "dsh")),
+        "opencode" => Some(("OpenCode CLI", "opencode")),
+        "openclaw" => Some(("OpenClaw", "openclaw")),
+        "gemini" => Some(("Gemini CLI", "gemini")),
+        "kimi" => Some(("Kimi Code", "kimi")),
+        "hermes" => Some(("Hermes", "hermes")),
+        "pi" => Some(("Pi", "pi")),
+        "omp" => Some(("Oh My Pi", "omp")),
+        "grok" => Some(("Grok CLI", "grok")),
+        "mcode" => Some(("MiniMax Code", "mcode")),
+        "codebuddy" => Some(("CodeBuddy CLI", "codebuddy")),
+        "qoder" => Some(("Qoder CLI", "qodercli")),
+        "qodercn" => Some(("Qoder CLI CN", "qoderclicn")),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_ps_single_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    use base64::Engine;
+
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_cmd_title(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '%' => out.push_str("%%"),
+            '^' | '&' | '|' | '<' | '>' => {
+                out.push('^');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_cli_launcher_cmd_script(
+    display_name: &str,
+    cli_cmd: &str,
+    managed_node_bin: &Path,
+    managed_npm_prefix: &Path,
+    extra_bin_dir: Option<&Path>,
+) -> String {
+    let mut path_parts: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_literal_dir = |dir: &Path| {
+        let raw = dir.to_string_lossy().replace('"', "");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = trimmed
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            path_parts.push(escape_cmd_percent(trimmed));
+        }
+    };
+
+    push_literal_dir(managed_node_bin);
+    push_literal_dir(managed_npm_prefix);
+    if let Some(extra) = extra_bin_dir {
+        push_literal_dir(extra);
+    }
+
+    path_parts.push("%LOCALAPPDATA%\\omp".to_string());
+    path_parts.push("%USERPROFILE%\\.local\\bin".to_string());
+    path_parts.push("%APPDATA%\\npm".to_string());
+    path_parts.push("%PATH%".to_string());
+
+    let safe_title = escape_cmd_title(display_name);
+    format!(
+        "@chcp 65001>nul\r\n@echo off\r\ntitle {safe_title} - 诛冬AI管家\r\nset \"PATH={}\"\r\n{cli_cmd}\r\n",
+        path_parts.join(";")
+    )
+}
+
+/// 在 Windows 上为刚安装的 CLI 工具创建桌面 `.lnk` 快捷方式（失败仅记日志，绝不阻断安装流程）。
+#[cfg(target_os = "windows")]
+pub fn create_cli_desktop_shortcut(tool_id: &str) {
+    if crate::config::test_home_override().is_some() {
+        return;
+    }
+    let normalized = tool_id.trim().to_ascii_lowercase();
+    let Some((display_name, cli_cmd)) = cli_shortcut_spec(&normalized) else {
+        return;
+    };
+
+    let home = crate::config::get_home_dir();
+    if home.as_os_str().is_empty() {
+        return;
+    }
+
+    let launchers_dir = home.join(".cc-switch").join("launchers");
+    if let Err(err) = std::fs::create_dir_all(&launchers_dir) {
+        log::warn!("[app_launcher] 创建 CLI 启动脚本目录失败（已忽略）: {err}");
+        return;
+    }
+
+    let launcher_path = launchers_dir.join(format!("{normalized}.cmd"));
+    let managed_node_bin = super::node_runtime::managed_node_bin_dir();
+    let managed_npm_prefix = super::node_runtime::managed_npm_prefix();
+    let extra_bin_dir = crate::commands::locate_cli_binary_for_zhudong(&normalized)
+        .and_then(|bin| bin.parent().map(Path::to_path_buf));
+
+    let cmd_content = build_cli_launcher_cmd_script(
+        display_name,
+        cli_cmd,
+        &managed_node_bin,
+        &managed_npm_prefix,
+        extra_bin_dir.as_deref(),
+    );
+
+    if let Err(err) = std::fs::write(&launcher_path, cmd_content.as_bytes()) {
+        log::warn!(
+            "[app_launcher] 写入 CLI 启动脚本 {} 失败（已忽略）: {err}",
+            launcher_path.display()
+        );
+        return;
+    }
+
+    let ps_display = escape_ps_single_quote(display_name);
+    let ps_launcher = escape_ps_single_quote(&launcher_path.to_string_lossy());
+    let ps_script = format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $displayName = '{ps_display}'\n\
+         $launcher = '{ps_launcher}'\n\
+         $desktop = [Environment]::GetFolderPath('Desktop')\n\
+         if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) {{ exit 0 }}\n\
+         $lnk = Join-Path $desktop ($displayName + '.lnk')\n\
+         $ws = New-Object -ComObject WScript.Shell\n\
+         $s = $ws.CreateShortcut($lnk)\n\
+         $s.TargetPath = (Join-Path $env:SystemRoot 'System32\\cmd.exe')\n\
+         $s.Arguments = '/k \"' + $launcher + '\"'\n\
+         $s.WorkingDirectory = [Environment]::GetFolderPath('UserProfile')\n\
+         $s.IconLocation = (Join-Path $env:SystemRoot 'System32\\cmd.exe') + ',0'\n\
+         $s.Description = '诛冬AI管家 - ' + $displayName\n\
+         $s.Save()"
+    );
+
+    match run_powershell_encoded(&ps_script, HELPER_COMMAND_TIMEOUT) {
+        Some(out) if out.status.success() => {
+            log::info!("[app_launcher] 已为 {display_name} 创建桌面快捷方式");
+        }
+        Some(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            log::warn!(
+                "[app_launcher] 为 {display_name} 创建桌面快捷方式失败（已忽略）: {}",
+                stderr.trim()
+            );
+        }
+        None => {
+            log::warn!("[app_launcher] 为 {display_name} 创建桌面快捷方式超时（已忽略）");
+        }
+    }
+}
+
+/// 非 Windows 平台空操作。
+#[cfg(not(target_os = "windows"))]
+pub fn create_cli_desktop_shortcut(tool_id: &str) {
+    let _ = tool_id;
+}
+
+/// 在 Windows 上清理指定 CLI 工具对应的启动脚本与桌面快捷方式（仅删除指向本应用启动脚本的 `.lnk`）。
+#[cfg(target_os = "windows")]
+pub fn remove_cli_desktop_shortcut(tool_id: &str) {
+    if crate::config::test_home_override().is_some() {
+        return;
+    }
+    let normalized = tool_id.trim().to_ascii_lowercase();
+    let Some((display_name, _)) = cli_shortcut_spec(&normalized) else {
+        return;
+    };
+
+    let home = crate::config::get_home_dir();
+    if !home.as_os_str().is_empty() {
+        let launcher_path = home
+            .join(".cc-switch")
+            .join("launchers")
+            .join(format!("{normalized}.cmd"));
+        match std::fs::remove_file(&launcher_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                log::warn!(
+                    "[app_launcher] 删除 CLI 启动脚本 {} 失败（已忽略）: {err}",
+                    launcher_path.display()
+                );
+            }
+        }
+    }
+
+    let marker = format!(r".cc-switch\launchers\{normalized}.cmd");
+    let ps_display = escape_ps_single_quote(display_name);
+    let ps_marker = escape_ps_single_quote(&marker);
+    let ps_script = format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $displayName = '{ps_display}'\n\
+         $marker = '{ps_marker}'\n\
+         $desktop = [Environment]::GetFolderPath('Desktop')\n\
+         if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) {{ exit 0 }}\n\
+         $lnk = Join-Path $desktop ($displayName + '.lnk')\n\
+         if (-not (Test-Path -LiteralPath $lnk)) {{ exit 0 }}\n\
+         $ws = New-Object -ComObject WScript.Shell\n\
+         $s = $ws.CreateShortcut($lnk)\n\
+         if ($s.Arguments -and $s.Arguments.ToLowerInvariant().Contains($marker.ToLowerInvariant())) {{\n\
+           Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue\n\
+         }}"
+    );
+
+    match run_powershell_encoded(&ps_script, HELPER_COMMAND_TIMEOUT) {
+        Some(out) if out.status.success() => {}
+        Some(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            log::warn!(
+                "[app_launcher] 清理 {display_name} 桌面快捷方式失败（已忽略）: {}",
+                stderr.trim()
+            );
+        }
+        None => {
+            log::warn!("[app_launcher] 清理 {display_name} 桌面快捷方式超时（已忽略）");
+        }
+    }
+}
+
+/// 非 Windows 平台空操作。
+#[cfg(not(target_os = "windows"))]
+pub fn remove_cli_desktop_shortcut(tool_id: &str) {
+    let _ = tool_id;
+}
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbuddy_download_url_allowlist_accepts_trusted_https_hosts_only() {
+        for ok_url in [
+            "https://www.workbuddy.cn/releases/WorkBuddy-Setup.exe",
+            "https://workbuddy.cn/pkg/WorkBuddy.dmg",
+            "https://cdn.codebuddy.cn/download/WorkBuddy-1.2.3.exe",
+            "https://codebuddy.cn./download/WorkBuddy-1.2.3.exe",
+            "https://workbuddy-1258344707.cos.ap-guangzhou.myqcloud.com/WorkBuddy-1.2.3.exe",
+        ] {
+            assert!(
+                validate_workbuddy_download_url(ok_url).is_ok(),
+                "expected allowed URL: {ok_url}"
+            );
+        }
+
+        for bad_url in [
+            "http://www.workbuddy.cn/releases/WorkBuddy.exe",
+            "https://evilworkbuddy.cn/WorkBuddy.exe",
+            "https://workbuddy.cn.evil.com/WorkBuddy.exe",
+            "https://evil.myqcloud.com.attacker.org/WorkBuddy.exe",
+            "https://127.0.0.1/WorkBuddy.exe",
+            "https://user:pass@www.workbuddy.cn/WorkBuddy.exe",
+            "ftp://www.codebuddy.cn/WorkBuddy.exe",
+        ] {
+            assert!(
+                validate_workbuddy_download_url(bad_url).is_err(),
+                "expected rejected URL: {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn installer_spec_lookup_covers_all_targets_and_rejects_cli_only() {
+        assert_eq!(
+            workbuddy_platform_param("windows", "x86_64").unwrap(),
+            "workbuddy-win32-x64-user"
+        );
+        assert_eq!(
+            workbuddy_platform_param("macos", "aarch64").unwrap(),
+            "workbuddy-darwin-arm64"
+        );
+        assert_eq!(
+            workbuddy_platform_param("macos", "x86_64").unwrap(),
+            "workbuddy-darwin-x64"
+        );
+        assert!(workbuddy_platform_param("linux", "x86_64").is_err());
+
+        let claude_win_x64 = static_installer_spec("claude-desktop", "windows", "x86_64").unwrap();
+        assert_eq!(claude_win_x64.filename, "Claude-Desktop-Setup-x64.exe");
+        assert!(claude_win_x64.url.ends_with("/Claude-Setup-x64.exe"));
+
+        let claude_win_arm64 =
+            static_installer_spec("claude-desktop", "windows", "aarch64").unwrap();
+        assert_eq!(claude_win_arm64.filename, "Claude-Desktop-Setup-arm64.exe");
+
+        let claude_mac = static_installer_spec("claude-desktop", "macos", "aarch64").unwrap();
+        assert_eq!(claude_mac.filename, "Claude-Desktop.dmg");
+        assert!(static_installer_spec("claude-desktop", "linux", "x86_64").is_err());
+
+        let oc_win_x64 = static_installer_spec("opencode", "windows", "x86_64").unwrap();
+        assert_eq!(oc_win_x64.filename, "OpenCode-Desktop-Setup-x64.exe");
+        let oc_mac_arm = static_installer_spec("opencode", "macos", "aarch64").unwrap();
+        assert_eq!(oc_mac_arm.filename, "OpenCode-Desktop-arm64.dmg");
+        assert!(static_installer_spec("opencode", "linux", "x86_64").is_err());
+
+        assert!(static_installer_spec("claude", "windows", "x86_64").is_err());
+        assert!(static_installer_spec("codex", "macos", "aarch64").is_err());
+    }
+
+    #[test]
+    fn cli_launcher_cmd_script_builder_formats_utf8_and_escapes_percent() {
+        let script = build_cli_launcher_cmd_script(
+            "DeepSeek (dsh)",
+            "dsh",
+            Path::new(r"C:\Users\100%User\.cc-switch\runtimes\node\current"),
+            Path::new(r"C:\Users\100%User\.cc-switch\runtimes\npm-global"),
+            Some(Path::new(r"C:\Tools\dsh\bin")),
+        );
+
+        assert!(script.starts_with("@chcp 65001>nul\r\n@echo off\r\n"));
+        assert!(script.contains("title DeepSeek (dsh) - 诛冬AI管家\r\n"));
+        assert!(script.contains(
+            r#"set "PATH=C:\Users\100%%User\.cc-switch\runtimes\node\current;C:\Users\100%%User\.cc-switch\runtimes\npm-global;C:\Tools\dsh\bin;%LOCALAPPDATA%\omp;%USERPROFILE%\.local\bin;%APPDATA%\npm;%PATH%""#
+        ));
+        assert!(script.ends_with("\r\ndsh\r\n"));
+    }
+
+    #[test]
+    fn powershell_escaping_and_utf16le_base64_roundtrip() {
+        assert_eq!(escape_ps_single_quote("O'Reilly's App"), "O''Reilly''s App");
+        assert_eq!(escape_ps_single_quote("Claude Code"), "Claude Code");
+
+        let sample = "$title = '诛冬AI管家 - O''Brien'";
+        let encoded = encode_powershell_utf16le_base64(sample);
+        use base64::Engine;
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .unwrap();
+        assert_eq!(decoded_bytes.len() % 2, 0);
+        let units: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&units).unwrap();
+        assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn cli_launch_commands_prepend_paths_safely_on_both_platforms() {
+        let win_dirs = vec![
+            PathBuf::from(r"C:\Users\张三\.cc-switch\runtimes\npm-global"),
+            PathBuf::from(r"C:\Users\100%\node"),
+        ];
+        let win_cmd = build_windows_cli_launch_command("claude", &win_dirs);
+        assert!(win_cmd.starts_with("chcp 65001>nul\r\n"));
+        assert!(win_cmd.contains(
+            r#"set "PATH=C:\Users\张三\.cc-switch\runtimes\npm-global;C:\Users\100%%\node;%PATH%""#
+        ));
+        assert!(win_cmd.ends_with("\r\ncall claude"));
+
+        let unix_dirs = vec![
+            PathBuf::from("/Users/alice/my dir"),
+            PathBuf::from("/Users/o'brien/.cc-switch/runtimes/node/current/bin"),
+        ];
+        let unix_cmd = build_unix_cli_launch_command("codex", &unix_dirs);
+        assert_eq!(
+            unix_cmd,
+            "export PATH='/Users/alice/my dir:/Users/o'\"'\"'brien/.cc-switch/runtimes/node/current/bin':\"$PATH\"; codex"
+        );
+    }
+
+    #[test]
+    fn cli_shortcut_and_launch_specs_cover_all_expected_tools() {
+        for app in [
+            "claude", "codex", "dsh", "opencode", "openclaw", "gemini", "kimi", "hermes", "pi",
+            "omp",
+        ] {
+            assert!(
+                cli_launch_spec(app).is_some(),
+                "missing cli_launch_spec: {app}"
+            );
+            assert!(
+                cli_shortcut_spec(app).is_some(),
+                "missing cli_shortcut_spec: {app}"
+            );
+        }
+        for extra in ["grok", "mcode", "codebuddy", "qoder", "qodercn"] {
+            assert!(
+                cli_shortcut_spec(extra).is_some(),
+                "missing extra cli_shortcut_spec: {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_sanitization_and_extension_inference_are_safe() {
+        assert_eq!(
+            sanitize_version_for_filename(Some("1.2.3-beta.1")),
+            "1.2.3-beta.1"
+        );
+        assert_eq!(
+            sanitize_version_for_filename(Some("../evil/1.0")),
+            "evil1.0"
+        );
+        assert_eq!(sanitize_version_for_filename(None), "latest");
+
+        let url_exe = url::Url::parse("https://cdn.workbuddy.cn/WorkBuddy-1.0.exe?sig=1").unwrap();
+        assert_eq!(infer_installer_extension(&url_exe, "windows"), "exe");
+        let url_zip = url::Url::parse("https://cdn.workbuddy.cn/WorkBuddy-1.0.zip").unwrap();
+        assert_eq!(infer_installer_extension(&url_zip, "macos"), "zip");
+        let url_none = url::Url::parse("https://cdn.workbuddy.cn/download").unwrap();
+        assert_eq!(infer_installer_extension(&url_none, "macos"), "dmg");
+    }
+
+    #[test]
+    fn installer_flight_guard_blocks_concurrent_duplicate_and_releases_on_drop() {
+        let key = format!("test-app-{}", uuid::Uuid::new_v4());
+        {
+            let _guard = acquire_installer_flight(&key).expect("first lock succeeds");
+            assert!(acquire_installer_flight(&key).is_err());
+        }
+        assert!(acquire_installer_flight(&key).is_ok());
+    }
+
+    #[test]
+    fn optional_sha256_validation_and_cmd_title_escaping_work() {
+        assert_eq!(normalize_optional_sha256(None).unwrap(), None);
+        assert_eq!(
+            normalize_optional_sha256(Some("   ".to_string())).unwrap(),
+            None
+        );
+        let valid_hash = "A".repeat(64);
+        assert_eq!(
+            normalize_optional_sha256(Some(valid_hash)).unwrap(),
+            Some("a".repeat(64))
+        );
+        assert!(normalize_optional_sha256(Some("not-hex".to_string())).is_err());
+        assert!(normalize_optional_sha256(Some("a".repeat(63))).is_err());
+
+        assert_eq!(escape_cmd_title("A & B | 100%\r\n"), "A ^& B ^| 100%%");
+        assert_eq!(escape_cmd_title("DeepSeek (dsh)"), "DeepSeek (dsh)");
+
+        assert!(is_plausible_desktop_exe_name(
+            "WorkBuddy.exe",
+            "WorkBuddy.exe"
+        ));
+        assert!(is_plausible_desktop_exe_name("claude.exe", "Claude.exe"));
+        assert!(is_plausible_desktop_exe_name(
+            "OpenCode Desktop.exe",
+            "OpenCode.exe"
+        ));
+        assert!(!is_plausible_desktop_exe_name(
+            "wb-switch-rust.exe",
+            "WorkBuddy.exe"
+        ));
+        assert!(!is_plausible_desktop_exe_name(
+            "WorkBuddySwitch.exe",
+            "WorkBuddy.exe"
+        ));
+        assert!(!is_plausible_desktop_exe_name(
+            "WorkBuddy-Setup-1.0.exe",
+            "WorkBuddy.exe"
+        ));
+        assert!(!is_plausible_desktop_exe_name(
+            "unins000.exe",
+            "WorkBuddy.exe"
+        ));
+    }
+}

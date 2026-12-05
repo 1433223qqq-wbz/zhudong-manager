@@ -45,6 +45,10 @@ import {
 } from "lucide-react";
 import { settingsApi, type AppId } from "@/lib/api";
 import { providersApi } from "@/lib/api/providers";
+import type {
+  ZhudongDesktopInstallerAppId,
+  ZhudongInstallerProgressPayload,
+} from "@/lib/api/zhudong";
 import { toast } from "@/lib/toast";
 import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
 import type { ToolInstallationOverview } from "@/lib/api/settings";
@@ -198,14 +202,101 @@ function formatCheckedAt(timestamp: number, locale: string): string {
     : `${date.toLocaleDateString(locale, { month: "numeric", day: "numeric" })} ${time}`;
 }
 
+interface DesktopInstallerLabels {
+  preparing: string;
+  downloading: string;
+  downloadInstaller: string;
+  redownloadInstaller: string;
+  desktopInstaller: string;
+  downloadingOfficialPrefix: string;
+  opencodeHint: string;
+  opencodeTooltip: string;
+  workbuddyTooltip: string;
+  claudeDesktopTooltip: string;
+}
+
+const DEFAULT_DESKTOP_INSTALLER_LABELS: DesktopInstallerLabels = {
+  preparing: "Preparing...",
+  downloading: "Downloading...",
+  downloadInstaller: "Download Installer",
+  redownloadInstaller: "Re-download",
+  desktopInstaller: "Desktop Installer",
+  downloadingOfficialPrefix: "Downloading official installer...",
+  opencodeHint: "Download the OpenCode Desktop graphical installer",
+  opencodeTooltip: "Download and launch OpenCode Desktop installer",
+  workbuddyTooltip: "Download and launch WorkBuddy installer",
+  claudeDesktopTooltip: "Download and launch Claude Desktop installer",
+};
+
+function renderDesktopInstallerProgress(
+  progress: ZhudongInstallerProgressPayload | undefined,
+  isBusy: boolean,
+  displayName: string,
+  labels: DesktopInstallerLabels,
+) {
+  const show =
+    isBusy ||
+    (progress && progress.stage !== "done" && progress.stage !== "error");
+  if (!show) return null;
+  const percent =
+    typeof progress?.percent === "number" ? progress.percent : undefined;
+  return (
+    <div className="space-y-1.5 rounded-control border border-border bg-subtle px-3 py-2">
+      <div className="flex items-center justify-between gap-2 text-caption">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-action-text" />
+          <span
+            className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg-2"
+            title={progress?.line}
+          >
+            {progress?.line ||
+              `${displayName} ${labels.downloadingOfficialPrefix}`}
+          </span>
+        </div>
+        {percent !== undefined ? (
+          <span className="shrink-0 font-semibold tabular-nums text-action-text">
+            {percent}%
+          </span>
+        ) : (
+          <span className="shrink-0 text-fg-3">{labels.preparing}</span>
+        )}
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+        {percent !== undefined ? (
+          <div
+            className="h-full rounded-full bg-action transition-[width] duration-200"
+            style={{ width: `${percent}%` }}
+          />
+        ) : (
+          <div className="tool-progress-indeterminate h-full rounded-full bg-action opacity-85" />
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface DesktopInstallerController {
+  busyApps: ReadonlySet<string>;
+  progressByApp: ReadonlyMap<string, ZhudongInstallerProgressPayload>;
+  downloadAndLaunch: (
+    app: ZhudongDesktopInstallerAppId,
+    displayName?: string,
+  ) => Promise<boolean>;
+  labels?: DesktopInstallerLabels;
+}
+
 /**
  * 「应用」页（v7）：每个应用一行 = 安装状态 / 版本 + 安装 / 升级 + 在侧栏显示的开关 + 「⋯」菜单（卸载）。
  * 隐藏一个应用只影响界面（侧栏、MCP / Skills 的列、提示词和会话的下拉），配置照常同步。
  */
 export function AppsPage({
   onCheckClientUpdate,
+  enableDesktopInstallers = false,
+  desktopInstaller,
 }: {
   onCheckClientUpdate?: () => Promise<boolean>;
+  enableDesktopInstallers?: boolean;
+  desktopInstaller?: DesktopInstallerController;
 } = {}) {
   const { t, i18n } = useTranslation();
   const { settings, updateSettings, autoSaveSettings } = useSettings({
@@ -216,6 +307,9 @@ export function AppsPage({
   const edition = qoderEdition(settings, i18n.language);
   const qoderTool = qoderToolId(edition);
   const tools = useToolManagement(qoderTool);
+  const showDesktopInstallers = Boolean(
+    enableDesktopInstallers && desktopInstaller,
+  );
   const [savingEdition, setSavingEdition] = useState(false);
   const changeQoderEdition = async (next: QoderEdition) => {
     if (!settings || savingEdition || next === edition) return;
@@ -394,7 +488,7 @@ export function AppsPage({
     const observer = new ResizeObserver(updateActionWidth);
     actions.forEach((action) => observer.observe(action));
     return () => observer.disconnect();
-  }, [sectionLayoutKey]);
+  }, [sectionLayoutKey, showDesktopInstallers]);
 
   const [showCommands, setShowCommands] = useState(false);
   const [showUninstallCommands, setShowUninstallCommands] = useState(false);
@@ -542,6 +636,65 @@ export function AppsPage({
     </div>
   );
 
+  const workbuddyInstallerBusy =
+    showDesktopInstallers &&
+    Boolean(desktopInstaller?.busyApps.has("workbuddy"));
+  const workbuddyInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("workbuddy")
+    : undefined;
+  const claudeDesktopInstallerBusy =
+    showDesktopInstallers &&
+    Boolean(desktopInstaller?.busyApps.has("claude-desktop"));
+  const claudeDesktopInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("claude-desktop")
+    : undefined;
+  const opencodeInstallerBusy =
+    showDesktopInstallers &&
+    Boolean(desktopInstaller?.busyApps.has("opencode"));
+  const opencodeInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("opencode")
+    : undefined;
+
+  const installerLabels =
+    desktopInstaller?.labels ?? DEFAULT_DESKTOP_INSTALLER_LABELS;
+
+  const opencodeDesktopFooter = showDesktopInstallers ? (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/70 bg-subtle/60 px-3 py-1.5 text-caption">
+        <span className="text-fg-2">{installerLabels.opencodeHint}</span>
+        <Button
+          type="button"
+          variant="neutral"
+          size="compact"
+          disabled={opencodeInstallerBusy}
+          aria-busy={opencodeInstallerBusy}
+          title={installerLabels.opencodeTooltip}
+          onClick={() =>
+            void desktopInstaller?.downloadAndLaunch(
+              "opencode",
+              "OpenCode Desktop",
+            )
+          }
+        >
+          {opencodeInstallerBusy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {opencodeInstallerBusy
+            ? installerLabels.downloading
+            : installerLabels.desktopInstaller}
+        </Button>
+      </div>
+      {renderDesktopInstallerProgress(
+        opencodeInstallerProgress,
+        opencodeInstallerBusy,
+        "OpenCode Desktop",
+        installerLabels,
+      )}
+    </div>
+  ) : undefined;
+
   const renderRow = (row: Row, section: RowSection["key"]) =>
     row.kind === "zcode" ? (
       <AppRow
@@ -575,6 +728,45 @@ export function AppsPage({
             </HelpTip>
           </span>
         }
+        action={
+          showDesktopInstallers ? (
+            <Button
+              type="button"
+              variant="neutral"
+              size="compact"
+              disabled={workbuddyInstallerBusy}
+              aria-busy={workbuddyInstallerBusy}
+              title={installerLabels.workbuddyTooltip}
+              onClick={() =>
+                void desktopInstaller?.downloadAndLaunch(
+                  "workbuddy",
+                  APP_DISPLAY_NAME.workbuddy,
+                )
+              }
+            >
+              {workbuddyInstallerBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {workbuddyInstallerBusy
+                ? installerLabels.downloading
+                : workbuddyStatus?.exists
+                  ? installerLabels.redownloadInstaller
+                  : installerLabels.downloadInstaller}
+            </Button>
+          ) : undefined
+        }
+        footer={
+          showDesktopInstallers
+            ? renderDesktopInstallerProgress(
+                workbuddyInstallerProgress,
+                workbuddyInstallerBusy,
+                APP_DISPLAY_NAME.workbuddy,
+                installerLabels,
+              )
+            : undefined
+        }
         visibility={visibilitySwitch("workbuddy")}
       />
     ) : row.kind === "desktop" ? (
@@ -596,6 +788,45 @@ export function AppsPage({
             </HelpTip>
           </span>
         }
+        action={
+          showDesktopInstallers ? (
+            <Button
+              type="button"
+              variant="neutral"
+              size="compact"
+              disabled={claudeDesktopInstallerBusy}
+              aria-busy={claudeDesktopInstallerBusy}
+              title={installerLabels.claudeDesktopTooltip}
+              onClick={() =>
+                void desktopInstaller?.downloadAndLaunch(
+                  "claude-desktop",
+                  APP_DISPLAY_NAME["claude-desktop"],
+                )
+              }
+            >
+              {claudeDesktopInstallerBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {claudeDesktopInstallerBusy
+                ? installerLabels.downloading
+                : desktopStatus?.installed
+                  ? installerLabels.redownloadInstaller
+                  : installerLabels.downloadInstaller}
+            </Button>
+          ) : undefined
+        }
+        footer={
+          showDesktopInstallers
+            ? renderDesktopInstallerProgress(
+                claudeDesktopInstallerProgress,
+                claudeDesktopInstallerBusy,
+                APP_DISPLAY_NAME["claude-desktop"],
+                installerLabels,
+              )
+            : undefined
+        }
         visibility={visibilitySwitch("claude-desktop")}
       />
     ) : (
@@ -612,6 +843,9 @@ export function AppsPage({
           }))
         }
         visibility={visibilitySwitch(TOOL_APP_IDS[row.tool])}
+        extraFooter={
+          row.tool === "opencode" ? opencodeDesktopFooter : undefined
+        }
         subRow={
           row.tool === qoderTool
             ? qoderEditionSubRow
@@ -1035,6 +1269,7 @@ function ToolRow({
   expanded,
   onToggleExpanded,
   visibility,
+  extraFooter,
   subRow,
 }: {
   tool: ToolName;
@@ -1043,6 +1278,7 @@ function ToolRow({
   expanded: boolean;
   onToggleExpanded: () => void;
   visibility: React.ReactNode;
+  extraFooter?: React.ReactNode;
   subRow?: React.ReactNode;
 }) {
   const { t } = useTranslation();
@@ -1315,7 +1551,8 @@ function ToolRow({
     errorLine ||
     nodeLine ||
     desktopLine ||
-    conflictList ? (
+    conflictList ||
+    extraFooter ? (
       <div className="space-y-2">
         {progressBar}
         {errorLine}
@@ -1323,6 +1560,7 @@ function ToolRow({
         {desktopLine}
         {wslControls}
         {conflictList}
+        {extraFooter}
       </div>
     ) : undefined;
 

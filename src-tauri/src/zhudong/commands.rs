@@ -1,4 +1,4 @@
-//! 诛冬AI管家 19 个 Tauri IPC 命令入口。
+//! 诛冬AI管家 21 个 Tauri IPC 命令入口。
 
 use tauri::{AppHandle, State};
 
@@ -12,10 +12,11 @@ use super::bridge::{deactivate_provider, get_apps_sync_status, inject_provider, 
 use super::client::{normalize_page_number, ZhudongClient};
 use super::types::{
     mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput, ApiKeyLoginInput,
-    ZhudongAppSyncStatus, ZhudongCreateTokenInput, ZhudongInjectRequest, ZhudongInjectResult,
-    ZhudongKeyBilling, ZhudongLoginWindowResult, ZhudongLogsPage, ZhudongLogsQuery,
-    ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken,
-    ZhudongTokenListResponse, ZhudongTopupResult, AUTH_MODE_API_KEY,
+    ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput, ZhudongInjectRequest,
+    ZhudongInjectResult, ZhudongInstallerResult, ZhudongKeyBilling, ZhudongLoginWindowResult,
+    ZhudongLogsPage, ZhudongLogsQuery, ZhudongPricingSnapshot, ZhudongSessionSnapshot,
+    ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse, ZhudongTopupResult,
+    AUTH_MODE_API_KEY,
 };
 use super::ZhudongState;
 
@@ -391,4 +392,21 @@ pub async fn zhudong_deactivate_provider(
         .await
         .map_err(|e| format!("读取站点配置失败: {e}"))?;
     deactivate_provider(&app_handle, state.inner(), &base_url, app, provider_id).await
+}
+
+/// 20. 一键重启并打开指定 AI 客户端（桌面端自动平滑关闭并重启，CLI 在首选终端中启动并加载最新配置）
+#[tauri::command]
+pub async fn zhudong_restart_and_open_app(app: String) -> Result<ZhudongAppLaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || super::app_launcher::restart_and_open_app(&app))
+        .await
+        .map_err(|e| format!("启动应用任务执行失败: {e}"))?
+}
+
+/// 21. 自动下载官方桌面端安装包（实时推送下载进度）并启动交互式安装向导
+#[tauri::command]
+pub async fn zhudong_download_and_launch_installer(
+    app_handle: AppHandle,
+    app: String,
+) -> Result<ZhudongInstallerResult, String> {
+    super::app_launcher::download_and_launch_installer(app_handle, &app).await
 }
