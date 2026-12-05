@@ -266,7 +266,7 @@ fn write(path: &Path, before: &Value, after: &Value) -> Result<(), AppError> {
         let next = serialized
             .parse::<toml_edit::DocumentMut>()
             .map_err(|e| AppError::Config(e.to_string()))?;
-        for section in ["providers", "models", "services"] {
+        for section in ["providers", "models", "services", "secondary_model"] {
             let old = before.get(section).and_then(Value::as_object);
             let new = after.get(section).and_then(Value::as_object);
             if old == new {
@@ -464,6 +464,232 @@ pub(crate) fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
 pub(crate) fn current_provider() -> Result<String, AppError> {
     let document = read(&config_path())?;
     Ok(current_provider_in(&document).unwrap_or_default().into())
+}
+
+pub(crate) fn read_default_model() -> Result<Option<String>, AppError> {
+    read_default_model_at(&config_path())
+}
+
+fn read_default_model_at(path: &Path) -> Result<Option<String>, AppError> {
+    let document = read(path)?;
+    Ok(document
+        .get("default_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string))
+}
+
+fn ensure_not_official(before: &Value, id: &str) -> Result<(), AppError> {
+    if before
+        .get("providers")
+        .and_then(|providers| providers.get(id))
+        .is_some_and(|provider| is_official_provider(&json!({"provider": provider})))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "Refusing to modify official Kimi Code OAuth provider '{id}'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_and_switch_and_commit<T>(
+    id: &str,
+    config: Value,
+    commit: impl FnOnce(Value) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&WRITE_LOCK);
+    let path = config_path();
+    replace_and_switch_at(&path, id, config, commit)
+}
+
+fn replace_and_switch_at<T>(
+    path: &Path,
+    id: &str,
+    config: Value,
+    commit: impl FnOnce(Value) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let before = read(path)?;
+    ensure_not_official(&before, id)?;
+    validate_provider(id, &config)?;
+
+    let before_models = before.get("models").and_then(Value::as_object);
+    let new_models = config["models"].as_object().unwrap();
+    for key in new_models.keys() {
+        if before_models
+            .and_then(|models| models.get(key))
+            .is_some_and(|model| model.get("provider").and_then(Value::as_str) != Some(id))
+        {
+            return Err(AppError::InvalidInput(format!(
+                "Kimi Code model key '{key}' belongs to another provider"
+            )));
+        }
+    }
+
+    let mut after = before.clone();
+    for key in ["providers", "models"] {
+        if after.get(key).is_none() {
+            after[key] = json!({});
+        }
+    }
+    let is_dropped_own_model = |key: &str| {
+        before_models
+            .and_then(|models| models.get(key))
+            .and_then(|model| model.get("provider"))
+            .and_then(Value::as_str)
+            == Some(id)
+            && !new_models.contains_key(key)
+    };
+
+    after["models"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, model| model.get("provider").and_then(Value::as_str) != Some(id));
+    after["providers"][id] = config["provider"].clone();
+    for (key, model) in new_models {
+        let mut model = model.clone();
+        model["provider"] = json!(id);
+        after["models"][key] = model;
+    }
+    let first_new_model = new_models
+        .keys()
+        .next()
+        .expect("validate_provider requires at least one model")
+        .clone();
+    after["default_model"] = json!(first_new_model);
+
+    if let Some(secondary) = after
+        .get_mut("secondary_model")
+        .and_then(Value::as_object_mut)
+    {
+        if secondary
+            .get("default_model")
+            .and_then(Value::as_str)
+            .is_some_and(is_dropped_own_model)
+        {
+            secondary.insert("default_model".to_string(), json!(first_new_model));
+        }
+        if let Some(sec_models) = secondary.get_mut("models").and_then(Value::as_object_mut) {
+            sec_models.retain(|key, _| !is_dropped_own_model(key));
+        }
+    }
+
+    let committed_models: serde_json::Map<String, Value> = after["models"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, model)| model.get("provider").and_then(Value::as_str) == Some(id))
+        .map(|(key, model)| (key.clone(), model.clone()))
+        .collect();
+    let committed_config = json!({
+        "provider": after["providers"][id],
+        "models": committed_models,
+    });
+    crate::mcode_config::write_and_commit(
+        path,
+        || {
+            if before == after {
+                Ok(())
+            } else {
+                write(path, &before, &after)
+            }
+        },
+        || commit(committed_config),
+    )
+}
+
+pub(crate) fn remove_provider_and_restore_default_and_commit<T>(
+    id: &str,
+    restore_default_model: Option<&str>,
+    commit: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(&WRITE_LOCK);
+    let path = config_path();
+    remove_provider_and_restore_default_at(&path, id, restore_default_model, commit)
+}
+
+fn remove_provider_and_restore_default_at<T>(
+    path: &Path,
+    id: &str,
+    restore_default_model: Option<&str>,
+    commit: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let before = read(path)?;
+    ensure_not_official(&before, id)?;
+    if before
+        .get("providers")
+        .and_then(|providers| providers.get(id))
+        .is_none()
+    {
+        return commit();
+    }
+
+    let before_models = before.get("models").and_then(Value::as_object);
+    let belongs_to_id = |key: &str| {
+        before_models
+            .and_then(|models| models.get(key))
+            .and_then(|model| model.get("provider"))
+            .and_then(Value::as_str)
+            == Some(id)
+    };
+
+    let mut after = before.clone();
+    if let Some(models) = after.get_mut("models").and_then(Value::as_object_mut) {
+        models.retain(|_, model| model.get("provider").and_then(Value::as_str) != Some(id));
+    }
+    if let Some(providers) = after.get_mut("providers").and_then(Value::as_object_mut) {
+        providers.remove(id);
+    }
+
+    let current_default = before
+        .get("default_model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !current_default.is_empty() && belongs_to_id(current_default) {
+        let remaining_models = after.get("models").and_then(Value::as_object);
+        let replacement = restore_default_model
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())
+            .filter(|candidate| {
+                remaining_models.is_some_and(|models| models.contains_key(*candidate))
+            })
+            .or_else(|| {
+                remaining_models
+                    .and_then(|models| models.keys().next())
+                    .map(String::as_str)
+            })
+            .unwrap_or("")
+            .to_string();
+        after["default_model"] = json!(replacement);
+    }
+
+    if let Some(secondary) = after
+        .get_mut("secondary_model")
+        .and_then(Value::as_object_mut)
+    {
+        if secondary
+            .get("default_model")
+            .and_then(Value::as_str)
+            .is_some_and(belongs_to_id)
+        {
+            secondary.insert("default_model".to_string(), json!(""));
+        }
+        if let Some(sec_models) = secondary.get_mut("models").and_then(Value::as_object_mut) {
+            sec_models.retain(|key, _| !belongs_to_id(key));
+        }
+    }
+
+    crate::mcode_config::write_and_commit(
+        path,
+        || {
+            if before == after {
+                Ok(())
+            } else {
+                write(path, &before, &after)
+            }
+        },
+        commit,
+    )
 }
 
 fn current_provider_in(document: &Value) -> Option<&str> {
@@ -1157,5 +1383,127 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         assert!(update(&path, "custom", None, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn replace_and_switch_updates_active_provider_models_and_secondary_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = "# keep comment\ndefault_model = 'zhudong/old-model'\n[providers.customer]\ntype = 'openai'\napi_key = 'cust-key'\n[models.'customer/m1']\nprovider = 'customer'\nmodel = 'm1'\nmax_context_size = 64000\n[providers.zhudong]\ntype = 'openai'\nbase_url = 'https://old.example/v1'\napi_key = 'old-key'\n[models.'zhudong/old-model']\nprovider = 'zhudong'\nmodel = 'old-model'\nmax_context_size = 128000\n[secondary_model]\ndefault_model = 'zhudong/old-model'\n[secondary_model.models.'zhudong/old-model']\nprovider = 'zhudong'\nmodel = 'old-model'\nmax_context_size = 128000\n";
+        fs::write(&path, initial).unwrap();
+
+        assert_eq!(
+            read_default_model_at(&path).unwrap().as_deref(),
+            Some("zhudong/old-model")
+        );
+
+        let replacement = json!({
+            "provider": {
+                "type": "openai",
+                "base_url": "https://new.example/v1",
+                "api_key": "new-key"
+            },
+            "models": {
+                "zhudong/new-model": {
+                    "model": "new-model",
+                    "max_context_size": 200000
+                }
+            }
+        });
+        let committed = replace_and_switch_at(&path, "zhudong", replacement, Ok).unwrap();
+        assert_eq!(
+            committed["provider"]["base_url"],
+            json!("https://new.example/v1")
+        );
+        assert_eq!(
+            committed["models"]["zhudong/new-model"]["provider"],
+            json!("zhudong")
+        );
+
+        let saved = read(&path).unwrap();
+        assert_eq!(saved["default_model"], json!("zhudong/new-model"));
+        assert!(saved["models"].get("zhudong/old-model").is_none());
+        assert_eq!(
+            saved["models"]["zhudong/new-model"]["model"],
+            json!("new-model")
+        );
+        assert_eq!(
+            saved["secondary_model"]["default_model"],
+            json!("zhudong/new-model")
+        );
+        assert!(saved["secondary_model"]["models"]
+            .get("zhudong/old-model")
+            .is_none());
+        assert!(saved["providers"].get("customer").is_some());
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("# keep comment"));
+
+        // Rejects cross-provider model key collision without modifying file.
+        let before_collision = fs::read_to_string(&path).unwrap();
+        let colliding = json!({
+            "provider": { "type": "openai", "api_key": "new-key" },
+            "models": { "customer/m1": { "model": "m1", "max_context_size": 64000 } }
+        });
+        assert!(replace_and_switch_at(&path, "zhudong", colliding, Ok).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before_collision);
+    }
+
+    #[test]
+    fn remove_provider_and_restore_default_restores_saved_falls_back_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Case 1: restores explicitly saved customer default_model and clears secondary_model.
+        let initial = "# keep\ndefault_model = 'zhudong/m1'\n[providers.other]\ntype = 'openai'\napi_key = 'k1'\n[providers.customer]\ntype = 'openai'\napi_key = 'k2'\n[providers.zhudong]\ntype = 'openai'\napi_key = 'k3'\n[models.'other/m1']\nprovider = 'other'\nmodel = 'm1'\nmax_context_size = 32000\n[models.'customer/fav']\nprovider = 'customer'\nmodel = 'fav'\nmax_context_size = 64000\n[models.'zhudong/m1']\nprovider = 'zhudong'\nmodel = 'm1'\nmax_context_size = 128000\n[secondary_model]\ndefault_model = 'zhudong/m1'\n";
+        fs::write(&path, initial).unwrap();
+
+        let mut committed = false;
+        remove_provider_and_restore_default_at(&path, "zhudong", Some("customer/fav"), || {
+            committed = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(committed);
+        let saved = read(&path).unwrap();
+        assert!(saved["providers"].get("zhudong").is_none());
+        assert!(saved["models"].get("zhudong/m1").is_none());
+        assert_eq!(saved["default_model"], json!("customer/fav"));
+        assert_eq!(saved["secondary_model"]["default_model"], json!(""));
+        assert!(fs::read_to_string(&path).unwrap().contains("# keep"));
+
+        // Case 2: saved default_model missing -> falls back to first remaining model.
+        let fallback_toml = "default_model = 'zhudong/m1'\n[providers.other]\ntype = 'openai'\napi_key = 'k1'\n[providers.zhudong]\ntype = 'openai'\napi_key = 'k3'\n[models.'other/m1']\nprovider = 'other'\nmodel = 'm1'\nmax_context_size = 32000\n[models.'zhudong/m1']\nprovider = 'zhudong'\nmodel = 'm1'\nmax_context_size = 128000\n";
+        fs::write(&path, fallback_toml).unwrap();
+        remove_provider_and_restore_default_at(&path, "zhudong", Some("gone/model"), || Ok(()))
+            .unwrap();
+        assert_eq!(
+            read_default_model_at(&path).unwrap().as_deref(),
+            Some("other/m1")
+        );
+
+        // Case 3: no remaining models -> clears default_model to "".
+        let sole_toml = "default_model = 'zhudong/m1'\n[providers.zhudong]\ntype = 'openai'\napi_key = 'k3'\n[models.'zhudong/m1']\nprovider = 'zhudong'\nmodel = 'm1'\nmax_context_size = 128000\n";
+        fs::write(&path, sole_toml).unwrap();
+        remove_provider_and_restore_default_at(&path, "zhudong", None, || Ok(())).unwrap();
+        assert_eq!(read(&path).unwrap()["default_model"], json!(""));
+        assert_eq!(read_default_model_at(&path).unwrap(), None);
+
+        // Case 4: missing provider still runs commit without error.
+        let mut ran_commit = false;
+        remove_provider_and_restore_default_at(&path, "nonexistent", None, || {
+            ran_commit = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran_commit);
+
+        // Case 5: refuses to remove official OAuth provider.
+        let official_toml = "default_model = 'kimi-code/k3'\n[providers.'managed:kimi-code']\ntype = 'kimi'\nbase_url = 'https://api.kimi.com/coding/v1'\napi_key = ''\n[providers.'managed:kimi-code'.oauth]\nstorage = 'file'\nkey = 'oauth/kimi-code'\n[models.'kimi-code/k3']\nprovider = 'managed:kimi-code'\nmodel = 'k3'\nmax_context_size = 262144\n";
+        fs::write(&path, official_toml).unwrap();
+        assert!(
+            remove_provider_and_restore_default_at(&path, OFFICIAL_PROVIDER_ID, None, || Ok(()))
+                .is_err()
+        );
     }
 }

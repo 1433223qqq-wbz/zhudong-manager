@@ -23,7 +23,6 @@ import {
   RotateCw,
   Shield,
   Sparkles,
-  Terminal,
   Trash2,
   Wallet,
   Zap,
@@ -56,6 +55,7 @@ import {
   useZhudongCreateToken,
   useZhudongDeactivateProvider,
   useZhudongDeleteToken,
+  useZhudongDesktopClients,
   useZhudongDesktopInstaller,
   useZhudongInjectProvider,
   useZhudongPricing,
@@ -112,17 +112,17 @@ interface MyAiAppsViewProps {
 
 const FLAGSHIP_APP_IDS: AppId[] = ZHUDONG_APPS.map((a) => a.id);
 
-// 未下载软件时的国内常见优先顺序（DeepSeek dsh / WorkBuddy / Kimi / OpenCode / OpenClaw 等靠前）
+// 未安装软件时的优先顺序（主推 WorkBuddy 与 DeepSeek 官方桌面客户端，其次 OpenCode / Claude Desktop）
 const DOMESTIC_POPULAR_ORDER: readonly AppId[] = [
-  "dsh",
   "workbuddy",
-  "kimi",
+  "dsh",
   "opencode",
-  "openclaw",
+  "claude-desktop",
   "claude",
   "codex",
+  "openclaw",
+  "kimi",
   "gemini",
-  "claude-desktop",
   "hermes",
   "pi",
   "omp",
@@ -138,8 +138,9 @@ function getDesktopInstallerId(
 ): ZhudongDesktopInstallerAppId | null {
   if (
     appId === "workbuddy" ||
-    appId === "claude-desktop" ||
-    appId === "opencode"
+    appId === "dsh" ||
+    appId === "opencode" ||
+    appId === "claude-desktop"
   ) {
     return appId;
   }
@@ -158,6 +159,28 @@ function isRecommendedGroup(
 ): boolean {
   if (!group) return false;
   return recommendedGroups.includes(group);
+}
+
+function isClaudeSafeModelId(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return lower.startsWith("claude-") || lower.startsWith("anthropic/claude-");
+}
+
+function batchNeedsProxyRoute(
+  app: ZhudongAppSpec,
+  model: string,
+  apiFormat: string,
+): boolean {
+  if (!app.supportsLocalProxy) return false;
+  if (app.id === "claude") return apiFormat !== "anthropic";
+  if (app.id === "claude-desktop") {
+    return apiFormat !== "anthropic" || !isClaudeSafeModelId(model);
+  }
+  if (app.id === "codex") return apiFormat !== "openai_responses";
+  if (app.id === "grokbuild") {
+    return apiFormat !== "openai_responses" && apiFormat !== "openai_chat";
+  }
+  return false;
 }
 
 function deriveApiFormat(appId: AppId, model: string): string {
@@ -198,7 +221,7 @@ export function MyAiAppsView({
     const candidate = focusRequest?.app ?? initialAppId;
     return candidate && FLAGSHIP_APP_IDS.includes(candidate)
       ? candidate
-      : "dsh";
+      : "workbuddy";
   });
   const userManuallySelectedAppRef = useRef(
     Boolean(focusRequest?.app || initialAppId),
@@ -278,6 +301,7 @@ export function MyAiAppsView({
   const deactivateMutation = useZhudongDeactivateProvider();
   const restartAndOpenMutation = useZhudongRestartAndOpenApp();
   const desktopInstaller = useZhudongDesktopInstaller(true);
+  const desktopClientsQuery = useZhudongDesktopClients(true);
 
   const {
     toolVersionByName,
@@ -312,10 +336,10 @@ export function MyAiAppsView({
   // Batch inject modal state
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchSelectedApps, setBatchSelectedApps] = useState<AppId[]>([
-    "claude",
-    "codex",
-    "opencode",
+    "workbuddy",
     "dsh",
+    "opencode",
+    "claude-desktop",
   ]);
   const [batchTokenByApp, setBatchTokenByApp] = useState<
     Partial<Record<AppId, number>>
@@ -329,7 +353,6 @@ export function MyAiAppsView({
     () => new Set(),
   );
   const [quickCreating, setQuickCreating] = useState(false);
-  const [launchingTerminal, setLaunchingTerminal] = useState(false);
   const [restartingAppId, setRestartingAppId] = useState<AppId | null>(null);
   const [probingGateway, setProbingGateway] = useState(false);
 
@@ -382,17 +405,30 @@ export function MyAiAppsView({
 
   const desktopInstalledByApp = useMemo<Partial<Record<AppId, boolean>>>(
     () => ({
-      "claude-desktop": Boolean(claudeDesktopStatusQuery.data?.installed),
-      workbuddy: Boolean(workbuddyStatusQuery.data?.exists),
+      "claude-desktop": Boolean(
+        desktopClientsQuery.data?.claudeDesktop ||
+          claudeDesktopStatusQuery.data?.installed,
+      ),
+      workbuddy: Boolean(
+        desktopClientsQuery.data?.workbuddy ||
+          workbuddyStatusQuery.data?.exists,
+      ),
+      dsh: Boolean(desktopClientsQuery.data?.dsh),
+      opencode: Boolean(desktopClientsQuery.data?.opencode),
     }),
     [
       claudeDesktopStatusQuery.data?.installed,
+      desktopClientsQuery.data?.claudeDesktop,
+      desktopClientsQuery.data?.dsh,
+      desktopClientsQuery.data?.opencode,
+      desktopClientsQuery.data?.workbuddy,
       workbuddyStatusQuery.data?.exists,
     ],
   );
 
   const sortedApps = useMemo(() => {
     const isInstalledApp = (app: ZhudongAppSpec) => {
+      if (desktopInstalledByApp[app.id]) return true;
       if (app.toolName) {
         const toolVer = toolVersionByName.get(app.toolName);
         return Boolean(
@@ -401,7 +437,7 @@ export function MyAiAppsView({
               (installReports?.[app.toolName]?.installs.length ?? 0) > 0),
         );
       }
-      return Boolean(desktopInstalledByApp[app.id]);
+      return false;
     };
 
     return [...ZHUDONG_APPS].sort((a, b) => {
@@ -417,14 +453,16 @@ export function MyAiAppsView({
     });
   }, [desktopInstalledByApp, installReports, syncByApp, toolVersionByName]);
 
-  // 首次完成本机安装探测后，若用户尚未手动点选卡片，自动选中排在首位的软件（已安装优先，否则 DeepSeek）
+  // 首次完成本机安装探测后，若用户尚未手动点选卡片，自动选中排在首位的软件（已安装优先，否则 WorkBuddy）
   useEffect(() => {
     if (userManuallySelectedAppRef.current || autoSelectedInitialRef.current) {
       return;
     }
     const cliReady = installReports !== null;
     const desktopReady =
-      !claudeDesktopStatusQuery.isLoading && !workbuddyStatusQuery.isLoading;
+      !desktopClientsQuery.isPending &&
+      !claudeDesktopStatusQuery.isLoading &&
+      !workbuddyStatusQuery.isLoading;
     if (!cliReady || !desktopReady) return;
     autoSelectedInitialRef.current = true;
     const topApp = sortedApps[0];
@@ -433,6 +471,7 @@ export function MyAiAppsView({
     }
   }, [
     claudeDesktopStatusQuery.isLoading,
+    desktopClientsQuery.isPending,
     installReports,
     selectedAppId,
     sortedApps,
@@ -1164,6 +1203,20 @@ export function MyAiAppsView({
     setBatchOpen(true);
   };
 
+  const getBatchTokenForApp = (appId: AppId): ZhudongToken | undefined => {
+    const chosenId = batchTokenByApp[appId];
+    return enabledTokens.find((t) => t.id === chosenId) ?? enabledTokens[0];
+  };
+
+  const getBatchModelForApp = (
+    appSpec: ZhudongAppSpec,
+    token?: ZhudongToken,
+  ): string => {
+    if (!token) return appSpec.defaultModel;
+    const group = token.group || "default";
+    return getModelOptionsFor(appSpec, group)[0] ?? appSpec.defaultModel;
+  };
+
   const handleConfirmBatchInject = async () => {
     if (batchSubmittingRef.current || batchInjectMutation.isPending) return;
     if (batchSelectedApps.length === 0) {
@@ -1174,23 +1227,22 @@ export function MyAiAppsView({
     for (const appId of batchSelectedApps) {
       const appSpec = ZHUDONG_APPS.find((a) => a.id === appId);
       if (!appSpec) continue;
-      const chosenId = batchTokenByApp[appId];
-      const tok =
-        enabledTokens.find((t) => t.id === chosenId) ?? enabledTokens[0];
+      const tok = getBatchTokenForApp(appId);
       if (!tok) continue;
       const group = tok.group || "default";
-      const model =
-        getModelOptionsFor(appSpec, group)[0] ?? appSpec.defaultModel;
+      const batchModel = getBatchModelForApp(appSpec, tok);
+      const apiFormat = deriveApiFormat(appId, batchModel);
+      const needsProxy = batchNeedsProxyRoute(appSpec, batchModel, apiFormat);
       requests.push({
         app: appId,
         tokenId: tok.id > 0 ? tok.id : null,
         apiKey: tok.key,
         tokenName: tok.name,
         group,
-        model,
-        apiFormat: deriveApiFormat(appId, model),
+        model: batchModel,
+        apiFormat,
         activate: true,
-        enableProxyRoute: undefined,
+        enableProxyRoute: needsProxy ? true : false,
       });
     }
 
@@ -1204,6 +1256,9 @@ export function MyAiAppsView({
     batchSubmittingRef.current = true;
     try {
       const results = await batchInjectMutation.mutateAsync(requests);
+      for (const req of requests) {
+        userTouchedProxyAppsRef.current.delete(req.app);
+      }
       const okCount = results.filter(
         (r) => r.activated || r.proxyRouted,
       ).length;
@@ -1217,27 +1272,6 @@ export function MyAiAppsView({
       });
     } finally {
       batchSubmittingRef.current = false;
-    }
-  };
-
-  const handleLaunchTerminal = async () => {
-    if (!currentAppSync?.activeProviderId) {
-      toast.info(`请先为 ${selectedApp.name} 启用一个诛冬配置，再启动终端`);
-      return;
-    }
-    setLaunchingTerminal(true);
-    try {
-      await providersApi.openTerminal(
-        currentAppSync.activeProviderId,
-        selectedApp.id,
-      );
-      toast.success(`已在终端中启动 ${selectedApp.name}`);
-    } catch (error) {
-      toast.error("启动终端失败", {
-        description: extractErrorMessage(error) || undefined,
-      });
-    } finally {
-      setLaunchingTerminal(false);
     }
   };
 
@@ -1399,15 +1433,15 @@ export function MyAiAppsView({
           <section aria-label="AI 应用切换栏" className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-caption font-medium text-fg-2">
-                选择要管理的 AI 编程工具（已安装优先，未安装优先推荐 DeepSeek /
-                WorkBuddy 等常用软件）
+                选择要管理的 AI 客户端（已安装优先，推荐首选 WorkBuddy 与
+                DeepSeek 官方桌面端）
               </span>
               <button
                 type="button"
                 onClick={onNavigateTools}
                 className="text-caption font-medium text-action-text hover:underline"
               >
-                前往工具安装中心管理全部 CLI →
+                前往客户端安装中心 →
               </button>
             </div>
             <div
@@ -1420,14 +1454,17 @@ export function MyAiAppsView({
                 const toolVer = app.toolName
                   ? toolVersionByName.get(app.toolName)
                   : undefined;
-                const isInstalled = app.toolName
+                const isDesktopAppInstalled = Boolean(
+                  desktopInstalledByApp[app.id],
+                );
+                const isToolInstalled = app.toolName
                   ? Boolean(
                       (toolVer?.version && !toolVer.installed_but_broken) ||
                         (!toolVer?.installed_but_broken &&
                           (installReports?.[app.toolName]?.installs.length ??
                             0) > 0),
                     )
-                  : Boolean(desktopInstalledByApp[app.id]);
+                  : false;
                 return (
                   <button
                     key={app.id}
@@ -1468,24 +1505,38 @@ export function MyAiAppsView({
                         )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-3">
-                        {app.toolName ? (
+                        {app.isDesktopClient ? (
+                          isDesktopAppInstalled ? (
+                            <span className="font-medium text-success-text">
+                              已安装 · 桌面端
+                            </span>
+                          ) : isToolInstalled ? (
+                            <span className="font-medium text-success-text">
+                              已安装
+                            </span>
+                          ) : desktopClientsQuery.isPending ? (
+                            <span>检测中...</span>
+                          ) : app.featured ? (
+                            <span className="font-medium text-action-text">
+                              桌面端 · 推荐
+                            </span>
+                          ) : (
+                            <span>未安装 · 桌面端</span>
+                          )
+                        ) : app.toolName ? (
                           toolVer?.installed_but_broken ? (
                             <span className="font-medium text-warning-text">
-                              CLI 异常
+                              客户端异常
                             </span>
-                          ) : isInstalled ? (
+                          ) : isToolInstalled ? (
                             <span className="font-medium text-success-text">
                               已安装
                             </span>
                           ) : installReports === null && !toolVer ? (
-                            <span>检测 CLI...</span>
+                            <span>检测中...</span>
                           ) : (
-                            <span>未检测 CLI</span>
+                            <span>未安装</span>
                           )
-                        ) : isInstalled ? (
-                          <span className="font-medium text-success-text">
-                            已安装 · 桌面端
-                          </span>
                         ) : (
                           <span>桌面端</span>
                         )}
@@ -1551,97 +1602,18 @@ export function MyAiAppsView({
 
               {/* Quick actions */}
               <div className="flex flex-wrap items-center gap-2">
-                {selectedApp.toolName && (
-                  <Button
-                    type="button"
-                    variant="neutral"
-                    size="compact"
-                    disabled={
-                      Boolean(selectedToolBusyAction) || selectedToolDetecting
-                    }
-                    title={
-                      selectedToolDetecting
-                        ? "正在检测本机 CLI 安装状态"
-                        : selectedToolBroken
-                          ? "检测到 CLI 安装异常或无法运行，点击前往工具安装中心排查"
-                          : selectedToolNodeGap
-                            ? `需要 Node ${selectedToolNodeGap.required}（当前 ${selectedToolNodeGap.current}），点击前往工具安装中心查看`
-                            : selectedToolDesktopManaged
-                              ? "由 OpenCode Desktop 管理更新，点击前往工具安装中心查看"
-                              : selectedToolInstalled && !selectedToolUpdatable
-                                ? "已是最新或已安装，点击前往工具安装中心管理"
-                                : undefined
-                    }
-                    onClick={() => {
-                      if (selectedToolDetecting) return;
-                      if (selectedToolBroken) {
-                        onNavigateTools();
-                      } else if (selectedToolUpdatable) {
-                        void handleRunToolAction(
-                          [selectedApp.toolName!],
-                          "update",
-                        );
-                      } else if (selectedToolInstalled) {
-                        onNavigateTools();
-                      } else {
-                        void handleRunToolAction(
-                          [selectedApp.toolName!],
-                          "install",
-                        );
-                      }
-                    }}
-                  >
-                    {selectedToolBusyAction || selectedToolDetecting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : selectedToolBroken ? (
-                      <AlertTriangle className="h-3.5 w-3.5 text-warning-text" />
-                    ) : selectedToolUpdatable ? (
-                      <ArrowUpCircle className="h-3.5 w-3.5 text-action-text" />
-                    ) : selectedToolInstalled ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-success-text" />
-                    ) : (
-                      <Download className="h-3.5 w-3.5" />
-                    )}
-                    {selectedToolBusyAction
-                      ? "处理中..."
-                      : selectedToolDetecting
-                        ? "检测 CLI..."
-                        : selectedToolBroken
-                          ? "CLI 异常"
-                          : selectedToolUpdatable
-                            ? `升级 CLI (${selectedToolInfo?.latest_version})`
-                            : selectedToolInstalled
-                              ? selectedToolNodeGap
-                                ? `CLI v${selectedToolInfo?.version} (需升级 Node)`
-                                : selectedToolDesktopManaged
-                                  ? selectedToolInfo?.version
-                                    ? `CLI v${selectedToolInfo.version} (桌面端管理)`
-                                    : "已安装 CLI (桌面端管理)"
-                                  : selectedToolInfo?.version
-                                    ? `CLI v${selectedToolInfo.version}`
-                                    : "已安装 CLI"
-                              : "安装 CLI"}
-                  </Button>
-                )}
-
-                {selectedDesktopInstallerId && (
+                {selectedDesktopInstallerId ? (
                   <Button
                     type="button"
                     variant="neutral"
                     size="compact"
                     disabled={selectedInstallerBusy}
                     aria-busy={selectedInstallerBusy}
-                    title={
-                      selectedDesktopInstallerId === "opencode"
-                        ? "下载并启动 OpenCode Desktop 官方图形安装向导（可自选安装目录并创建桌面快捷方式）"
-                        : `下载并启动 ${selectedApp.name} 官方图形安装向导（可自选安装目录并创建桌面快捷方式）`
-                    }
+                    title={`下载并启动 ${selectedApp.name} 官方图形安装向导（可自选安装位置并创建桌面快捷方式）`}
                     onClick={() =>
                       void desktopInstaller.downloadAndLaunch(
                         selectedDesktopInstallerId,
-                        selectedDesktopInstallerId === "opencode"
-                          ? "OpenCode Desktop"
-                          : selectedApp.name,
+                        selectedApp.name,
                       )
                     }
                   >
@@ -1652,29 +1624,80 @@ export function MyAiAppsView({
                     )}
                     {selectedInstallerBusy
                       ? "正在下载..."
-                      : selectedDesktopInstallerId === "opencode"
-                        ? "桌面端安装包"
-                        : selectedDesktopInstalled
-                          ? "重新下载安装包"
-                          : "下载安装包"}
+                      : selectedDesktopInstalled
+                        ? "重下安装包"
+                        : "下载官方安装包"}
                   </Button>
-                )}
-
-                {selectedApp.supportsTerminalLaunch && (
-                  <Button
-                    type="button"
-                    variant="neutral"
-                    size="compact"
-                    disabled={launchingTerminal}
-                    onClick={() => void handleLaunchTerminal()}
-                  >
-                    {launchingTerminal ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Terminal className="h-3.5 w-3.5" />
-                    )}
-                    启动终端
-                  </Button>
+                ) : (
+                  selectedApp.toolName && (
+                    <Button
+                      type="button"
+                      variant="neutral"
+                      size="compact"
+                      disabled={
+                        Boolean(selectedToolBusyAction) || selectedToolDetecting
+                      }
+                      title={
+                        selectedToolDetecting
+                          ? "正在检测本机客户端安装状态"
+                          : selectedToolBroken
+                            ? "检测到客户端运行异常，点击前往客户端安装中心排查"
+                            : selectedToolNodeGap
+                              ? `需要 Node ${selectedToolNodeGap.required}（当前 ${selectedToolNodeGap.current}），点击前往客户端安装中心查看`
+                              : selectedToolDesktopManaged
+                                ? "由桌面客户端管理更新，点击前往客户端安装中心查看"
+                                : selectedToolInstalled &&
+                                    !selectedToolUpdatable
+                                  ? "已是最新或已安装，点击前往客户端安装中心管理"
+                                  : undefined
+                      }
+                      onClick={() => {
+                        if (selectedToolDetecting) return;
+                        if (selectedToolBroken) {
+                          onNavigateTools();
+                        } else if (selectedToolUpdatable) {
+                          void handleRunToolAction(
+                            [selectedApp.toolName!],
+                            "update",
+                          );
+                        } else if (selectedToolInstalled) {
+                          onNavigateTools();
+                        } else {
+                          void handleRunToolAction(
+                            [selectedApp.toolName!],
+                            "install",
+                          );
+                        }
+                      }}
+                    >
+                      {selectedToolBusyAction || selectedToolDetecting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : selectedToolBroken ? (
+                        <AlertTriangle className="h-3.5 w-3.5 text-warning-text" />
+                      ) : selectedToolUpdatable ? (
+                        <ArrowUpCircle className="h-3.5 w-3.5 text-action-text" />
+                      ) : selectedToolInstalled ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success-text" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {selectedToolBusyAction
+                        ? "处理中..."
+                        : selectedToolDetecting
+                          ? "检测中..."
+                          : selectedToolBroken
+                            ? "客户端异常"
+                            : selectedToolUpdatable
+                              ? `升级客户端 (${selectedToolInfo?.latest_version})`
+                              : selectedToolInstalled
+                                ? selectedToolNodeGap
+                                  ? `v${selectedToolInfo?.version} (需升级 Node)`
+                                  : selectedToolInfo?.version
+                                    ? `已安装 v${selectedToolInfo.version}`
+                                    : "已安装"
+                                : "安装客户端"}
+                    </Button>
+                  )
                 )}
 
                 <Button
@@ -1700,7 +1723,7 @@ export function MyAiAppsView({
                     disabled={anyActionPendingCurrentApp}
                     title={
                       selectedApp.supportsOfficialSwitch
-                        ? `关闭当前诛冬配置并还原 ${selectedApp.name} 为官方配置`
+                        ? `关闭当前诛冬配置并自动还原 ${selectedApp.name} 原有配置（若无则还原官方）`
                         : `从 ${selectedApp.name} 当前配置中移除诛冬配置（保留站内密钥）`
                     }
                     onClick={() => void handleDeactivateToken()}
@@ -1874,6 +1897,14 @@ export function MyAiAppsView({
                   </span>
                 </label>
               )}
+            </div>
+
+            {/* Config Backup & Restore Trust Tip */}
+            <div className="mt-3 flex items-center gap-2 rounded-control border border-border bg-subtle/70 px-3 py-1.5 text-[12px] text-fg-2">
+              <Shield className="h-3.5 w-3.5 shrink-0 text-success-text" />
+              <span>
+                自动保留原有配置：配置前自动备份您原有的第三方密钥，关闭诛冬线路时自动还原
+              </span>
             </div>
           </section>
 
@@ -2201,7 +2232,7 @@ export function MyAiAppsView({
                                   disabled={anyActionPendingCurrentApp}
                                   title={
                                     selectedApp.supportsOfficialSwitch
-                                      ? `关闭该密钥并还原 ${selectedApp.name} 为官方配置`
+                                      ? `关闭该密钥并自动还原 ${selectedApp.name} 原有配置（若无则还原官方）`
                                       : `从 ${selectedApp.name} 当前配置中移除（保留站内密钥）`
                                   }
                                   onClick={() =>
@@ -2455,6 +2486,12 @@ export function MyAiAppsView({
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[55vh] space-y-2 overflow-y-auto px-6 py-1">
+            <div className="flex items-center gap-2 rounded-control border border-border bg-subtle/70 px-3 py-2 text-[12px] text-fg-2">
+              <Shield className="h-3.5 w-3.5 shrink-0 text-success-text" />
+              <span>
+                自动保留原有配置：配置前自动备份您原有的第三方密钥，关闭诛冬线路时自动还原
+              </span>
+            </div>
             {!tokensQuery.isLoading && enabledTokens.length === 0 && (
               <div className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 px-3.5 py-2.5 text-caption">
                 <div className="space-y-0.5">
@@ -2484,6 +2521,8 @@ export function MyAiAppsView({
             )}
             {ZHUDONG_APPS.map((app) => {
               const checked = batchSelectedApps.includes(app.id);
+              const batchToken = getBatchTokenForApp(app.id);
+              const batchModel = getBatchModelForApp(app, batchToken);
               return (
                 <div
                   key={app.id}
@@ -2517,7 +2556,7 @@ export function MyAiAppsView({
                         {app.name}
                       </div>
                       <div className="font-mono text-[11px] text-fg-3">
-                        默认模型：{app.defaultModel}
+                        默认模型：{batchModel}
                       </div>
                     </div>
                   </label>
@@ -2587,7 +2626,7 @@ export function MyAiAppsView({
         title="确认删除此 API 密钥？"
         message={
           deleteTarget
-            ? `删除密钥「${deleteTarget.name}」后，正在使用该密钥的终端或工具将无法继续调用诛冬API，此操作不可撤销。`
+            ? `删除密钥「${deleteTarget.name}」后，正在使用该密钥的客户端将无法继续调用诛冬API，此操作不可撤销。`
             : ""
         }
         variant="destructive"

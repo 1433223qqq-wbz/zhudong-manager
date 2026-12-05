@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 use super::types::{
-    ZhudongAppLaunchResult, ZhudongInstallerProgressPayload, ZhudongInstallerResult,
-    INSTALLER_PROGRESS_EVENT,
+    ZhudongAppLaunchResult, ZhudongDesktopClientsStatus, ZhudongInstallerProgressPayload,
+    ZhudongInstallerResult, INSTALLER_PROGRESS_EVENT,
 };
 
 const WORKBUDDY_UPDATE_ENDPOINTS: [&str; 2] = [
@@ -95,12 +95,12 @@ fn cli_launch_spec(app_id: &str) -> Option<CliLaunchSpec> {
         "codex" => Some(CliLaunchSpec {
             tool_id: "codex",
             cli_cmd: "codex",
-            display_name: "Codex CLI",
+            display_name: "Codex",
         }),
         "dsh" => Some(CliLaunchSpec {
             tool_id: "dsh",
-            cli_cmd: "dsh",
-            display_name: "DeepSeek (dsh)",
+            cli_cmd: "dsh web",
+            display_name: "DeepSeek",
         }),
         "opencode" => Some(CliLaunchSpec {
             tool_id: "opencode",
@@ -115,7 +115,7 @@ fn cli_launch_spec(app_id: &str) -> Option<CliLaunchSpec> {
         "gemini" => Some(CliLaunchSpec {
             tool_id: "gemini",
             cli_cmd: "gemini",
-            display_name: "Gemini CLI",
+            display_name: "Gemini",
         }),
         "kimi" => Some(CliLaunchSpec {
             tool_id: "kimi",
@@ -143,24 +143,35 @@ fn cli_launch_spec(app_id: &str) -> Option<CliLaunchSpec> {
 
 /// 重启并打开受支持的 12 款 AI 客户端。
 ///
-/// - 桌面端应用（`workbuddy`、`claude-desktop`）：若正在运行则先平滑关闭再启动；未安装时返回明确提示。
-/// - `opencode`：优先检测并重启 OpenCode Desktop；若未安装桌面端则自动回退到 CLI 终端启动。
-/// - 其余 CLI 应用：检测是否已安装，若已安装则在用户首选终端中前置内置运行时 PATH 启动（绝不误杀 node.exe）。
+/// - 纯桌面端应用（`workbuddy`、`claude-desktop`）：若正在运行则先平滑关闭再启动；未安装时返回明确提示。
+/// - 桌面端优先应用（`dsh`、`opencode`）：优先检测并重启官方桌面客户端；若未安装桌面端但本机已安装对应组件，
+///   则自动回退启动（其中 `dsh` 启动 `dsh web` 图形界面）；若均未安装则提示先下载官方安装包。
+/// - 其余工具：检测本机安装后自动启动并前置内置运行时 PATH（绝不误杀 node.exe）。
 pub fn restart_and_open_app(app_id: &str) -> Result<ZhudongAppLaunchResult, String> {
     let normalized = app_id.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "workbuddy" | "claude-desktop" => {
             restart_and_open_desktop_app(&normalized)?.ok_or_else(|| {
                 let name = desktop_display_name(&normalized);
-                format!("未检测到本机安装的 {name}，请先点击「下载安装包」安装后再打开")
+                format!("未检测到本机安装的 {name}，请先点击「下载官方安装包」安装后再打开")
             })
         }
-        "opencode" => {
-            if let Some(desktop_result) = restart_and_open_desktop_app("opencode")? {
+        "dsh" | "opencode" => {
+            if let Some(desktop_result) = restart_and_open_desktop_app(&normalized)? {
                 return Ok(desktop_result);
             }
-            let spec = cli_launch_spec("opencode").expect("opencode CLI spec exists");
-            open_cli_in_terminal("opencode", spec)
+            let spec =
+                cli_launch_spec(&normalized).expect("desktop-first CLI fallback spec exists");
+            let has_wsl =
+                crate::commands::wsl_cli_launch_command_for_zhudong(spec.tool_id, spec.cli_cmd)?
+                    .is_some();
+            if !has_wsl && locate_cli_with_fallback(spec.tool_id).is_none() {
+                let name = desktop_display_name(&normalized);
+                return Err(format!(
+                    "未检测到本机安装的 {name}，请先点击「下载官方安装包」安装后再打开"
+                ));
+            }
+            open_cli_in_terminal(&normalized, spec)
         }
         _ => {
             let Some(spec) = cli_launch_spec(&normalized) else {
@@ -174,8 +185,9 @@ pub fn restart_and_open_app(app_id: &str) -> Result<ZhudongAppLaunchResult, Stri
 fn desktop_display_name(app_id: &str) -> &'static str {
     match app_id {
         "workbuddy" => "WorkBuddy",
+        "dsh" => "DeepSeek 桌面端",
         "claude-desktop" => "Claude Desktop",
-        "opencode" => "OpenCode Desktop",
+        "opencode" => "OpenCode 桌面端",
         _ => "桌面客户端",
     }
 }
@@ -196,13 +208,13 @@ fn open_cli_in_terminal(
             mode: "terminal".to_string(),
             restarted: false,
             target_path: Some(format!("wsl://{distro}/{}", spec.cli_cmd)),
-            message: format!("已在新终端打开 {}（已加载最新诛冬配置）", spec.display_name),
+            message: format!("已打开 {}（已加载最新诛冬配置）", spec.display_name),
         });
     }
 
     let bin_path = locate_cli_with_fallback(spec.tool_id).ok_or_else(|| {
         format!(
-            "未检测到已安装的 {}，请先点击「安装 CLI」或前往工具安装中心安装",
+            "未检测到已安装的 {}，请先前往客户端安装中心安装",
             spec.display_name
         )
     })?;
@@ -225,7 +237,7 @@ fn open_cli_in_terminal(
         mode: "terminal".to_string(),
         restarted: false,
         target_path: Some(bin_path.to_string_lossy().into_owned()),
-        message: format!("已在新终端打开 {}（已加载最新诛冬配置）", spec.display_name),
+        message: format!("已打开 {}（已加载最新诛冬配置）", spec.display_name),
     })
 }
 
@@ -368,6 +380,14 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
             allow_cli_fallback: false,
             check_start_apps_msix: false,
         }),
+        "dsh" => Some(WindowsDesktopAppSpec {
+            app_id: "dsh",
+            display_name: "DeepSeek 桌面端",
+            process_name: "DeepSeek Harness",
+            exe_name: "DeepSeek Harness.exe",
+            allow_cli_fallback: true,
+            check_start_apps_msix: false,
+        }),
         "claude-desktop" => Some(WindowsDesktopAppSpec {
             app_id: "claude-desktop",
             display_name: "Claude Desktop",
@@ -378,7 +398,7 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         }),
         "opencode" => Some(WindowsDesktopAppSpec {
             app_id: "opencode",
-            display_name: "OpenCode Desktop",
+            display_name: "OpenCode 桌面端",
             process_name: "OpenCode",
             exe_name: "OpenCode.exe",
             allow_cli_fallback: true,
@@ -544,6 +564,41 @@ fn find_standard_windows_desktop_exe(app_id: &str) -> Option<PathBuf> {
                 direct_candidates.push(roaming.join("WorkBuddy").join("WorkBuddy.exe"));
             }
         }
+        "dsh" => {
+            if let Some(ref local) = local_app_data {
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("DeepSeek Harness")
+                        .join("DeepSeek Harness.exe"),
+                );
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("deepseek-harness")
+                        .join("DeepSeek Harness.exe"),
+                );
+                direct_candidates.push(local.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
+                squirrel_bases.push((local.join("DeepSeek Harness"), "DeepSeek Harness.exe"));
+                squirrel_bases.push((
+                    local.join("Programs").join("DeepSeek Harness"),
+                    "DeepSeek Harness.exe",
+                ));
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
+            }
+            if let Some(ref pf86) = program_files_x86 {
+                direct_candidates.push(pf86.join("DeepSeek Harness").join("DeepSeek Harness.exe"));
+            }
+            if let Some(ref roaming) = app_data {
+                direct_candidates.push(
+                    roaming
+                        .join("DeepSeek Harness")
+                        .join("DeepSeek Harness.exe"),
+                );
+            }
+        }
         "claude-desktop" => {
             if let Some(ref local) = local_app_data {
                 direct_candidates.push(local.join("AnthropicClaude").join("claude.exe"));
@@ -623,6 +678,11 @@ fn is_plausible_desktop_exe_name(file_name: &str, expected_exe_name: &str) -> bo
     lower == expected_lower
         || lower == format!("{expected_stem} desktop.exe")
         || lower == format!("{expected_stem}-desktop.exe")
+        || (expected_lower == "deepseek harness.exe"
+            && matches!(
+                lower.as_str(),
+                "deepseek-harness.exe" | "dsh-desktop.exe" | "deepseek.exe"
+            ))
 }
 
 #[cfg(target_os = "windows")]
@@ -634,6 +694,11 @@ fn discover_windows_desktop_via_powershell(
             "$dn -like '*WorkBuddy*'",
             "@('WorkBuddy*.lnk')",
             "WorkBuddy.exe",
+        ),
+        "dsh" => (
+            "($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')",
+            "@('DeepSeek*.lnk')",
+            "DeepSeek Harness.exe",
         ),
         "claude-desktop" => (
             "($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')",
@@ -806,7 +871,7 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
             return Ok(None);
         }
         return Err(format!(
-            "未检测到本机安装的 {}，请先点击「下载安装包」安装后再打开",
+            "未检测到本机安装的 {}，请先点击「下载官方安装包」安装后再打开",
             spec.display_name
         ));
     };
@@ -844,6 +909,12 @@ fn macos_desktop_spec(app_id: &str) -> Option<MacosDesktopAppSpec> {
             bundle_id: Some("com.tencent.workbuddy.mac"),
             allow_cli_fallback: false,
         }),
+        "dsh" => Some(MacosDesktopAppSpec {
+            display_name: "DeepSeek 桌面端",
+            app_name: "DeepSeek Harness",
+            bundle_id: Some("com.deepseek.dsh"),
+            allow_cli_fallback: true,
+        }),
         "claude-desktop" => Some(MacosDesktopAppSpec {
             display_name: "Claude Desktop",
             app_name: "Claude",
@@ -851,7 +922,7 @@ fn macos_desktop_spec(app_id: &str) -> Option<MacosDesktopAppSpec> {
             allow_cli_fallback: false,
         }),
         "opencode" => Some(MacosDesktopAppSpec {
-            display_name: "OpenCode Desktop",
+            display_name: "OpenCode 桌面端",
             app_name: "OpenCode",
             bundle_id: None,
             allow_cli_fallback: true,
@@ -939,7 +1010,7 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
             return Ok(None);
         }
         return Err(format!(
-            "未检测到本机安装的 {}，请先点击「下载安装包」安装后再打开",
+            "未检测到本机安装的 {}，请先点击「下载官方安装包」安装后再打开",
             spec.display_name
         ));
     }
@@ -1018,12 +1089,162 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
     match app_id {
-        "opencode" => Ok(None),
+        "opencode" | "dsh" => Ok(None),
         "workbuddy" | "claude-desktop" => Err(format!(
             "Linux 暂不支持自动重启打开 {}，请手动启动桌面客户端",
             desktop_display_name(app_id)
         )),
         _ => Ok(None),
+    }
+}
+
+/// 快速只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / OpenCode / Claude Desktop）。
+///
+/// 绝不终止运行中进程，也不因仅存在配置目录而误报已安装。
+#[cfg(target_os = "windows")]
+pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
+    let mut status = ZhudongDesktopClientsStatus {
+        workbuddy: find_standard_windows_desktop_exe("workbuddy").is_some(),
+        dsh: find_standard_windows_desktop_exe("dsh").is_some(),
+        opencode: find_standard_windows_desktop_exe("opencode").is_some(),
+        claude_desktop: find_standard_windows_desktop_exe("claude-desktop").is_some(),
+    };
+
+    if status.workbuddy && status.dsh && status.opencode && status.claude_desktop {
+        return status;
+    }
+    if crate::config::test_home_override().is_some() {
+        return status;
+    }
+
+    // 仅启动一次 PowerShell，统一探测用户自定义安装目录（注册表 / 快捷方式 / 运行中进程 / MSIX）。
+    let script = "\
+$ProgressPreference = 'SilentlyContinue'\n\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+$ErrorActionPreference = 'SilentlyContinue'\n\
+$found = @{}\n\
+$procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
+foreach ($k in $procMap.Keys) {\n\
+  if (@(Get-Process -Name $procMap[$k] -ErrorAction SilentlyContinue).Count -gt 0) { $found[$k] = $true }\n\
+}\n\
+$regPaths = @(\n\
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
+  'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'\n\
+)\n\
+foreach ($rp in $regPaths) {\n\
+  foreach ($item in (Get-ItemProperty $rp)) {\n\
+    $dn = [string]$item.DisplayName\n\
+    if (-not $dn) { continue }\n\
+    if (-not $found['workbuddy'] -and ($dn -like '*WorkBuddy*')) { $found['workbuddy'] = $true }\n\
+    if (-not $found['dsh'] -and ($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')) { $found['dsh'] = $true }\n\
+    if (-not $found['opencode'] -and ($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')) { $found['opencode'] = $true }\n\
+    if (-not $found['claude-desktop'] -and ($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')) { $found['claude-desktop'] = $true }\n\
+  }\n\
+}\n\
+if (-not $found['claude-desktop']) {\n\
+  try {\n\
+    $appId = Get-StartApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
+    if ($appId) { $found['claude-desktop'] = $true }\n\
+  } catch {}\n\
+}\n\
+$roots = @(\n\
+  [Environment]::GetFolderPath('Desktop'),\n\
+  [Environment]::GetFolderPath('CommonDesktopDirectory'),\n\
+  [Environment]::GetFolderPath('Programs'),\n\
+  [Environment]::GetFolderPath('CommonPrograms')\n\
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }\n\
+$ws = New-Object -ComObject WScript.Shell\n\
+$lnkRules = @(\n\
+  @{ id = 'workbuddy'; pats = @('WorkBuddy*.lnk'); exe = 'WorkBuddy.exe' },\n\
+  @{ id = 'dsh'; pats = @('DeepSeek*.lnk'); exe = 'DeepSeek Harness.exe' },\n\
+  @{ id = 'opencode'; pats = @('OpenCode.lnk', 'OpenCode Desktop*.lnk'); exe = 'OpenCode.exe' },\n\
+  @{ id = 'claude-desktop'; pats = @('Claude.lnk', 'Claude Desktop*.lnk'); exe = 'Claude.exe' }\n\
+)\n\
+foreach ($rule in $lnkRules) {\n\
+  $rid = $rule.id\n\
+  if ($found[$rid]) { continue }\n\
+  foreach ($root in $roots) {\n\
+    foreach ($pat in $rule.pats) {\n\
+      $files = Get-ChildItem -LiteralPath $root -Filter $pat -Recurse -ErrorAction SilentlyContinue\n\
+      foreach ($f in $files) {\n\
+        try {\n\
+          $target = $ws.CreateShortcut($f.FullName).TargetPath\n\
+          if ($target -and (Test-Path -LiteralPath $target -PathType Leaf) -and $target.ToLowerInvariant().EndsWith('.exe')) {\n\
+            Write-Output ('LNK:' + $rid + ':' + $target)\n\
+          }\n\
+        } catch {}\n\
+      }\n\
+    }\n\
+  }\n\
+}\n\
+foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
+
+    if let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().map(str::trim) {
+            if let Some(found_id) = line.strip_prefix("FOUND:") {
+                match found_id.trim() {
+                    "workbuddy" => status.workbuddy = true,
+                    "dsh" => status.dsh = true,
+                    "opencode" => status.opencode = true,
+                    "claude-desktop" => status.claude_desktop = true,
+                    _ => {}
+                }
+            } else if let Some((app_id, exe_path)) = line
+                .strip_prefix("LNK:")
+                .and_then(|rest| rest.split_once(':'))
+            {
+                let path = Path::new(exe_path.trim());
+                match app_id.trim() {
+                    "workbuddy" if is_plausible_desktop_exe(path, "WorkBuddy.exe") => {
+                        status.workbuddy = true;
+                    }
+                    "dsh" if is_plausible_desktop_exe(path, "DeepSeek Harness.exe") => {
+                        status.dsh = true;
+                    }
+                    "opencode" if is_plausible_desktop_exe(path, "OpenCode.exe") => {
+                        status.opencode = true;
+                    }
+                    "claude-desktop" if is_plausible_desktop_exe(path, "Claude.exe") => {
+                        status.claude_desktop = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    status
+}
+
+/// 快速只读检测本机已安装的官方桌面客户端（macOS）。
+#[cfg(target_os = "macos")]
+pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
+    let probe = |app_id: &str| -> bool {
+        let Some(spec) = macos_desktop_spec(app_id) else {
+            return false;
+        };
+        find_macos_app_bundle(&spec).is_some() || macos_is_app_running(spec.app_name)
+    };
+    ZhudongDesktopClientsStatus {
+        workbuddy: probe("workbuddy"),
+        dsh: probe("dsh"),
+        opencode: probe("opencode"),
+        claude_desktop: probe("claude-desktop"),
+    }
+}
+
+/// 快速只读检测本机已安装的官方桌面客户端（Linux）。
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
+    let opencode_desktop = Path::new("/usr/bin/opencode-desktop").is_file()
+        || Path::new("/usr/local/bin/opencode-desktop").is_file();
+    ZhudongDesktopClientsStatus {
+        workbuddy: false,
+        dsh: false,
+        opencode: opencode_desktop,
+        claude_desktop: false,
     }
 }
 
@@ -1160,10 +1381,9 @@ async fn download_and_launch_installer_inner(
     app: &AppHandle,
     app_id: &str,
 ) -> Result<ZhudongInstallerResult, String> {
-    if !matches!(app_id, "workbuddy" | "claude-desktop" | "opencode") {
+    if !matches!(app_id, "workbuddy" | "dsh" | "claude-desktop" | "opencode") {
         return Err(
-            "该工具为命令行工具，请在工具安装中心点击「安装」完成安装（Windows 会自动创建桌面快捷方式）"
-                .to_string(),
+            "该工具暂未提供官方桌面安装包，请前往客户端安装中心展开更多开发者工具安装".to_string(),
         );
     }
 
@@ -1177,6 +1397,11 @@ async fn download_and_launch_installer_inner(
 
     let spec = match app_id {
         "workbuddy" => resolve_workbuddy_installer().await?,
+        "dsh" => {
+            let s = static_installer_spec("dsh", std::env::consts::OS, std::env::consts::ARCH)?;
+            validate_dsh_download_url(&s.url)?;
+            s
+        }
         _ => static_installer_spec(app_id, std::env::consts::OS, std::env::consts::ARCH)?,
     };
 
@@ -1280,6 +1505,31 @@ fn validate_workbuddy_download_url(raw_url: &str) -> Result<url::Url, String> {
         || host.ends_with(".myqcloud.com");
     if !allowed {
         return Err(format!("拒绝从非官方域名下载 WorkBuddy 安装包: {host}"));
+    }
+    Ok(parsed)
+}
+
+/// 严格校验 DeepSeek 桌面端下载地址：仅允许 `https://` 且域名必须为
+/// `deepseek.com` / `*.deepseek.com` 或 `myqcloud.com` / `*.myqcloud.com`。
+fn validate_dsh_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("DeepSeek 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("DeepSeek 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("DeepSeek 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("DeepSeek 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "deepseek.com"
+        || host.ends_with(".deepseek.com")
+        || host == "myqcloud.com"
+        || host.ends_with(".myqcloud.com");
+    if !allowed {
+        return Err(format!("拒绝从非官方域名下载 DeepSeek 安装包: {host}"));
     }
     Ok(parsed)
 }
@@ -1438,6 +1688,33 @@ fn static_installer_spec(
     arch: &str,
 ) -> Result<ResolvedInstallerSpec, String> {
     match app_id {
+        "dsh" => match (os, arch) {
+            ("windows", _) => Ok(ResolvedInstallerSpec {
+                display_name: "DeepSeek 桌面端",
+                version: None,
+                url: "https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe".to_string(),
+                filename: "DeepSeek-Harness-Setup-x64.exe".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", "aarch64") => Ok(ResolvedInstallerSpec {
+                display_name: "DeepSeek 桌面端",
+                version: None,
+                url: "https://download.deepseek.com/desktop/dsh-latest-macos-arm64.dmg".to_string(),
+                filename: "DeepSeek-Harness-arm64.dmg".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", _) => Ok(ResolvedInstallerSpec {
+                display_name: "DeepSeek 桌面端",
+                version: None,
+                url: "https://download.deepseek.com/desktop/dsh-latest-macos-x64.dmg".to_string(),
+                filename: "DeepSeek-Harness-x64.dmg".to_string(),
+                expected_sha256: None,
+            }),
+            _ => Err(
+                "DeepSeek 桌面端暂未提供 Linux 官方安装包，请前往 https://github.com/deepseek-ai/deepseek-harness 查看"
+                    .to_string(),
+            ),
+        },
         "claude-desktop" => match (os, arch) {
             ("windows", "aarch64") => Ok(ResolvedInstallerSpec {
                 display_name: "Claude Desktop",
@@ -1464,28 +1741,28 @@ fn static_installer_spec(
         },
         "opencode" => match (os, arch) {
             ("windows", "aarch64") => Ok(ResolvedInstallerSpec {
-                display_name: "OpenCode Desktop",
+                display_name: "OpenCode 桌面端",
                 version: None,
                 url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-win-arm64.exe".to_string(),
                 filename: "OpenCode-Desktop-Setup-arm64.exe".to_string(),
                 expected_sha256: None,
             }),
             ("windows", _) => Ok(ResolvedInstallerSpec {
-                display_name: "OpenCode Desktop",
+                display_name: "OpenCode 桌面端",
                 version: None,
                 url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-win-x64.exe".to_string(),
                 filename: "OpenCode-Desktop-Setup-x64.exe".to_string(),
                 expected_sha256: None,
             }),
             ("macos", "aarch64") => Ok(ResolvedInstallerSpec {
-                display_name: "OpenCode Desktop",
+                display_name: "OpenCode 桌面端",
                 version: None,
                 url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-mac-arm64.dmg".to_string(),
                 filename: "OpenCode-Desktop-arm64.dmg".to_string(),
                 expected_sha256: None,
             }),
             ("macos", _) => Ok(ResolvedInstallerSpec {
-                display_name: "OpenCode Desktop",
+                display_name: "OpenCode 桌面端",
                 version: None,
                 url: "https://github.com/anomalyco/opencode/releases/latest/download/opencode-desktop-mac-x64.dmg".to_string(),
                 filename: "OpenCode-Desktop-x64.dmg".to_string(),
@@ -1494,7 +1771,7 @@ fn static_installer_spec(
             _ => Err("Linux 请前往 https://opencode.ai/download 选择对应格式安装包".to_string()),
         },
         _ => Err(
-            "该工具为命令行工具，请在工具安装中心点击「安装」完成安装（Windows 会自动创建桌面快捷方式）"
+            "该工具暂未提供官方桌面安装包，请前往客户端安装中心展开更多开发者工具安装"
                 .to_string(),
         ),
     }
@@ -1800,11 +2077,11 @@ fn launch_installer_file(_installer_path: &Path) -> Result<(), String> {
 fn cli_shortcut_spec(tool_id: &str) -> Option<(&'static str, &'static str)> {
     match tool_id.trim().to_ascii_lowercase().as_str() {
         "claude" => Some(("Claude Code", "claude")),
-        "codex" => Some(("Codex CLI", "codex")),
-        "dsh" => Some(("DeepSeek (dsh)", "dsh")),
-        "opencode" => Some(("OpenCode CLI", "opencode")),
+        "codex" => Some(("Codex", "codex")),
+        "dsh" => Some(("DeepSeek", "dsh web")),
+        "opencode" => Some(("OpenCode", "opencode")),
         "openclaw" => Some(("OpenClaw", "openclaw")),
-        "gemini" => Some(("Gemini CLI", "gemini")),
+        "gemini" => Some(("Gemini", "gemini")),
         "kimi" => Some(("Kimi Code", "kimi")),
         "hermes" => Some(("Hermes", "hermes")),
         "pi" => Some(("Pi", "pi")),
@@ -2105,6 +2382,25 @@ mod tests {
         );
         assert!(workbuddy_platform_param("linux", "x86_64").is_err());
 
+        let dsh_win = static_installer_spec("dsh", "windows", "x86_64").unwrap();
+        assert_eq!(dsh_win.filename, "DeepSeek-Harness-Setup-x64.exe");
+        assert_eq!(
+            dsh_win.url,
+            "https://download.deepseek.com/desktop/dsh-latest-windows-x64.exe"
+        );
+        assert!(validate_dsh_download_url(&dsh_win.url).is_ok());
+
+        let dsh_mac_arm = static_installer_spec("dsh", "macos", "aarch64").unwrap();
+        assert_eq!(dsh_mac_arm.filename, "DeepSeek-Harness-arm64.dmg");
+        assert!(validate_dsh_download_url(&dsh_mac_arm.url).is_ok());
+
+        let dsh_mac_x64 = static_installer_spec("dsh", "macos", "x86_64").unwrap();
+        assert_eq!(dsh_mac_x64.filename, "DeepSeek-Harness-x64.dmg");
+        assert!(static_installer_spec("dsh", "linux", "x86_64").is_err());
+
+        assert!(validate_dsh_download_url("http://download.deepseek.com/desktop/a.exe").is_err());
+        assert!(validate_dsh_download_url("https://deepseek.com.evil.org/a.exe").is_err());
+
         let claude_win_x64 = static_installer_spec("claude-desktop", "windows", "x86_64").unwrap();
         assert_eq!(claude_win_x64.filename, "Claude-Desktop-Setup-x64.exe");
         assert!(claude_win_x64.url.ends_with("/Claude-Setup-x64.exe"));
@@ -2269,6 +2565,16 @@ mod tests {
             "OpenCode Desktop.exe",
             "OpenCode.exe"
         ));
+        assert!(is_plausible_desktop_exe_name(
+            "DeepSeek Harness.exe",
+            "DeepSeek Harness.exe"
+        ));
+        assert!(is_plausible_desktop_exe_name(
+            "deepseek-harness.exe",
+            "DeepSeek Harness.exe"
+        ));
+        assert_eq!(cli_launch_spec("dsh").unwrap().cli_cmd, "dsh web");
+        assert_eq!(desktop_display_name("dsh"), "DeepSeek 桌面端");
         assert!(!is_plausible_desktop_exe_name(
             "wb-switch-rust.exe",
             "WorkBuddy.exe"

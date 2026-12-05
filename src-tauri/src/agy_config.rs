@@ -613,11 +613,24 @@ pub fn read_live_settings() -> Result<Value, AppError> {
 /// `config.json` 里开着的网关读回成行；没有文件、没开网关或没有 Key 时为 `None`。
 /// 投影时自动补的 `x-goog-api-key`（值就是 Key）不读回，下次投影会再补上。
 fn read_gateway_settings() -> Result<Option<Value>, AppError> {
-    let path = gateway_config_path();
-    let raw = match fs::read(&path) {
+    read_gateway_settings_from_path(&gateway_config_path(), true, false)
+}
+
+/// 读取 `config.json` 里的网关设置（即使 `gateway.enabled` 不为 `true`），
+/// 只要同时存在非空的 `gateway.apiKey` 和 `gateway.url` 即按与 `read_gateway_settings` 相同的形状返回。
+pub(crate) fn read_gateway_settings_including_disabled() -> Result<Option<Value>, AppError> {
+    read_gateway_settings_from_path(&gateway_config_path(), false, true)
+}
+
+fn read_gateway_settings_from_path(
+    path: &Path,
+    require_enabled: bool,
+    require_url: bool,
+) -> Result<Option<Value>, AppError> {
+    let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(AppError::io(&path, error)),
+        Err(error) => return Err(AppError::io(path, error)),
     };
     let doc: Value = serde_json::from_slice(&raw)
         .map_err(|e| AppError::Config(format!("Invalid agy config.json: {e}")))?;
@@ -634,12 +647,16 @@ fn read_gateway_settings() -> Result<Option<Value>, AppError> {
     let Some(key) = text(gateway.get("apiKey")) else {
         return Ok(None);
     };
-    if gateway.get("enabled").and_then(Value::as_bool) != Some(true) {
+    if require_enabled && gateway.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let url = text(gateway.get("url"));
+    if require_url && url.is_none() {
         return Ok(None);
     }
     let mut env = serde_json::Map::new();
     env.insert("GEMINI_API_KEY".into(), json!(key));
-    if let Some(url) = text(gateway.get("url")) {
+    if let Some(url) = url {
         env.insert("GOOGLE_GEMINI_BASE_URL".into(), json!(url));
     }
     let mut options = serde_json::Map::new();
@@ -1679,6 +1696,104 @@ mod tests {
         assert_eq!(
             detect_linux_desktop(&[], &[ide_user_data, user_data.clone()]),
             Some((user_data, None))
+        );
+    }
+
+    #[test]
+    fn read_gateway_settings_including_disabled_captures_saved_disabled_gateway() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{
+                "gateway": {
+                    "enabled": false,
+                    "url": "https://relay.example.com",
+                    "apiKey": "sk-disabled",
+                    "wireProtocol": "openai",
+                    "customHeaders": { "X-Team": "dev" }
+                },
+                "models": {
+                    "defaultModelId": "m2",
+                    "list": [
+                        { "modelId": "m1" },
+                        {
+                            "modelId": "m2",
+                            "displayName": "Model Two",
+                            "maxTokens": 128000,
+                            "maxOutputTokens": 16000,
+                            "supportsThinking": true
+                        }
+                    ]
+                },
+                "caCertPath": "/certs/ca.pem"
+            }"#,
+        )
+        .unwrap();
+
+        // Standard reader skips disabled gateway.
+        assert_eq!(
+            read_gateway_settings_from_path(&path, true, false).unwrap(),
+            None
+        );
+
+        // Including-disabled reader captures full projection cleanly.
+        let captured = read_gateway_settings_from_path(&path, false, true)
+            .unwrap()
+            .expect("disabled gateway should be captured");
+        assert_eq!(
+            captured,
+            json!({
+                "env": {
+                    "GEMINI_API_KEY": "sk-disabled",
+                    "GOOGLE_GEMINI_BASE_URL": "https://relay.example.com"
+                },
+                "config": {},
+                "gateway": {
+                    "wireProtocol": "openai",
+                    "customHeaders": { "X-Team": "dev" },
+                    "models": ["m1", "m2"],
+                    "defaultModel": "m2",
+                    "modelOptions": {
+                        "m2": {
+                            "displayName": "Model Two",
+                            "maxTokens": 128000,
+                            "maxOutputTokens": 16000,
+                            "supportsThinking": true
+                        }
+                    },
+                    "caCertPath": "/certs/ca.pem"
+                }
+            })
+        );
+
+        let projected = crate::live::project::agy::AgyProjection::of(&captured, false);
+        assert_eq!(
+            projected.top["gateway"]["url"],
+            json!("https://relay.example.com")
+        );
+        assert_eq!(projected.top["gateway"]["apiKey"], json!("sk-disabled"));
+        assert_eq!(projected.top["gateway"]["wireProtocol"], json!("openai"));
+        assert_eq!(projected.exclusive["caCertPath"], json!("/certs/ca.pem"));
+
+        // Missing URL or missing API key returns None when require_url = true.
+        fs::write(
+            &path,
+            r#"{"gateway":{"enabled":false,"apiKey":"sk-only","url":"   "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_gateway_settings_from_path(&path, false, true).unwrap(),
+            None
+        );
+        fs::write(
+            &path,
+            r#"{"gateway":{"enabled":false,"apiKey":"  ","url":"https://relay.example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_gateway_settings_from_path(&path, false, true).unwrap(),
+            None
         );
     }
 }

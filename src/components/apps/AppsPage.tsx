@@ -41,11 +41,13 @@ import {
   Loader2,
   MoreHorizontal,
   RefreshCw,
+  RotateCw,
   Trash2,
 } from "lucide-react";
 import { settingsApi, type AppId } from "@/lib/api";
 import { providersApi } from "@/lib/api/providers";
 import type {
+  ZhudongDesktopClientsStatus,
   ZhudongDesktopInstallerAppId,
   ZhudongInstallerProgressPayload,
 } from "@/lib/api/zhudong";
@@ -203,12 +205,31 @@ function formatCheckedAt(timestamp: number, locale: string): string {
 }
 
 interface DesktopInstallerLabels {
+  pageTitle?: string;
+  pageSubtitle?: string;
+  desktopSectionTitle: string;
+  desktopSectionHint: string;
+  featuredBadge: string;
+  installedBadge: string;
+  notInstalledBadge: string;
+  detectingBadge: string;
+  restartAndOpen: string;
+  restartingAndOpening: string;
   preparing: string;
   downloading: string;
   downloadInstaller: string;
   redownloadInstaller: string;
   desktopInstaller: string;
   downloadingOfficialPrefix: string;
+  toggleMoreToolsShow: string;
+  toggleMoreToolsHide: string;
+  moreToolsHint: string;
+  workbuddyDesc: string;
+  dshDesc: string;
+  opencodeDesc: string;
+  claudeDesktopDesc: string;
+  dshHint: string;
+  dshTooltip: string;
   opencodeHint: string;
   opencodeTooltip: string;
   workbuddyTooltip: string;
@@ -216,12 +237,30 @@ interface DesktopInstallerLabels {
 }
 
 const DEFAULT_DESKTOP_INSTALLER_LABELS: DesktopInstallerLabels = {
+  desktopSectionTitle: "Official Desktop Clients",
+  desktopSectionHint:
+    "Download official desktop installers and launch clients directly.",
+  featuredBadge: "Recommended",
+  installedBadge: "Installed",
+  notInstalledBadge: "Not Installed",
+  detectingBadge: "Detecting...",
+  restartAndOpen: "Restart & Open",
+  restartingAndOpening: "Launching...",
   preparing: "Preparing...",
   downloading: "Downloading...",
   downloadInstaller: "Download Installer",
   redownloadInstaller: "Re-download",
   desktopInstaller: "Desktop Installer",
   downloadingOfficialPrefix: "Downloading official installer...",
+  toggleMoreToolsShow: "Show developer command-line tools",
+  toggleMoreToolsHide: "Hide developer command-line tools",
+  moreToolsHint: "Most users only need the desktop clients above.",
+  workbuddyDesc: "WorkBuddy official desktop assistant",
+  dshDesc: "DeepSeek official desktop client",
+  opencodeDesc: "OpenCode open-source desktop client",
+  claudeDesktopDesc: "Claude official desktop workspace",
+  dshHint: "Download the DeepSeek official desktop installer",
+  dshTooltip: "Download and launch DeepSeek desktop installer",
   opencodeHint: "Download the OpenCode Desktop graphical installer",
   opencodeTooltip: "Download and launch OpenCode Desktop installer",
   workbuddyTooltip: "Download and launch WorkBuddy installer",
@@ -282,7 +321,12 @@ interface DesktopInstallerController {
     app: ZhudongDesktopInstallerAppId,
     displayName?: string,
   ) => Promise<boolean>;
-  labels?: DesktopInstallerLabels;
+  desktopClients?: ZhudongDesktopClientsStatus;
+  isDetectingDesktopClients?: boolean;
+  openingApp?: string | null;
+  onRestartAndOpen?: (app: ZhudongDesktopInstallerAppId) => Promise<void>;
+  onRefreshDesktopClients?: () => Promise<void>;
+  labels?: Partial<DesktopInstallerLabels>;
 }
 
 /**
@@ -469,6 +513,8 @@ export function AppsPage({
     .map((section) => `${section.key}:${section.rows.map(rowKey).join(",")}`)
     .join("|");
 
+  const [showMoreTools, setShowMoreTools] = useState(false);
+
   useLayoutEffect(() => {
     const table = tableRef.current;
     if (!table) return;
@@ -488,7 +534,7 @@ export function AppsPage({
     const observer = new ResizeObserver(updateActionWidth);
     actions.forEach((action) => observer.observe(action));
     return () => observer.disconnect();
-  }, [sectionLayoutKey, showDesktopInstallers]);
+  }, [sectionLayoutKey, showDesktopInstallers, showMoreTools]);
 
   const [showCommands, setShowCommands] = useState(false);
   const [showUninstallCommands, setShowUninstallCommands] = useState(false);
@@ -642,6 +688,11 @@ export function AppsPage({
   const workbuddyInstallerProgress = showDesktopInstallers
     ? desktopInstaller?.progressByApp.get("workbuddy")
     : undefined;
+  const dshInstallerBusy =
+    showDesktopInstallers && Boolean(desktopInstaller?.busyApps.has("dsh"));
+  const dshInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("dsh")
+    : undefined;
   const claudeDesktopInstallerBusy =
     showDesktopInstallers &&
     Boolean(desktopInstaller?.busyApps.has("claude-desktop"));
@@ -655,8 +706,117 @@ export function AppsPage({
     ? desktopInstaller?.progressByApp.get("opencode")
     : undefined;
 
-  const installerLabels =
-    desktopInstaller?.labels ?? DEFAULT_DESKTOP_INSTALLER_LABELS;
+  const installerLabels: DesktopInstallerLabels = {
+    ...DEFAULT_DESKTOP_INSTALLER_LABELS,
+    ...desktopInstaller?.labels,
+  };
+
+  const dshDesktopFooter = showDesktopInstallers ? (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/70 bg-subtle/60 px-3 py-1.5 text-caption">
+        <span className="text-fg-2">{installerLabels.dshHint}</span>
+        <Button
+          type="button"
+          variant="neutral"
+          size="compact"
+          disabled={dshInstallerBusy}
+          aria-busy={dshInstallerBusy}
+          title={installerLabels.dshTooltip}
+          onClick={() =>
+            void desktopInstaller?.downloadAndLaunch("dsh", "DeepSeek")
+          }
+        >
+          {dshInstallerBusy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {dshInstallerBusy
+            ? installerLabels.downloading
+            : installerLabels.desktopInstaller}
+        </Button>
+      </div>
+      {renderDesktopInstallerProgress(
+        dshInstallerProgress,
+        dshInstallerBusy,
+        "DeepSeek",
+        installerLabels,
+      )}
+    </div>
+  ) : undefined;
+
+  const desktopClientCards: readonly {
+    id: ZhudongDesktopInstallerAppId;
+    app: AppId;
+    name: string;
+    desc: string;
+    tooltip: string;
+    featured?: boolean;
+    installed: boolean | null;
+    busy: boolean;
+    progress: ZhudongInstallerProgressPayload | undefined;
+  }[] = showDesktopInstallers
+    ? [
+        {
+          id: "workbuddy",
+          app: "workbuddy",
+          name: "WorkBuddy",
+          desc: installerLabels.workbuddyDesc,
+          tooltip: installerLabels.workbuddyTooltip,
+          featured: true,
+          installed: desktopInstaller?.isDetectingDesktopClients
+            ? null
+            : Boolean(
+                desktopInstaller?.desktopClients?.workbuddy ||
+                  workbuddyStatus?.exists,
+              ),
+          busy: workbuddyInstallerBusy,
+          progress: workbuddyInstallerProgress,
+        },
+        {
+          id: "dsh",
+          app: "dsh",
+          name: "DeepSeek",
+          desc: installerLabels.dshDesc,
+          tooltip: installerLabels.dshTooltip,
+          featured: true,
+          installed: desktopInstaller?.isDetectingDesktopClients
+            ? null
+            : Boolean(desktopInstaller?.desktopClients?.dsh),
+          busy: dshInstallerBusy,
+          progress: dshInstallerProgress,
+        },
+        {
+          id: "opencode",
+          app: "opencode",
+          name: "OpenCode",
+          desc: installerLabels.opencodeDesc,
+          tooltip: installerLabels.opencodeTooltip,
+          installed: desktopInstaller?.isDetectingDesktopClients
+            ? null
+            : Boolean(desktopInstaller?.desktopClients?.opencode),
+          busy: opencodeInstallerBusy,
+          progress: opencodeInstallerProgress,
+        },
+        {
+          id: "claude-desktop",
+          app: "claude-desktop",
+          name: APP_DISPLAY_NAME["claude-desktop"],
+          desc: installerLabels.claudeDesktopDesc,
+          tooltip: installerLabels.claudeDesktopTooltip,
+          installed:
+            desktopInstaller?.isDetectingDesktopClients &&
+            isDesktopStatusPending
+              ? null
+              : Boolean(
+                  desktopInstaller?.desktopClients?.claudeDesktop ||
+                    desktopStatus?.installed,
+                ),
+          busy: claudeDesktopInstallerBusy,
+          progress: claudeDesktopInstallerProgress,
+        },
+      ]
+    : [];
 
   const opencodeDesktopFooter = showDesktopInstallers ? (
     <div className="space-y-2">
@@ -844,7 +1004,11 @@ export function AppsPage({
         }
         visibility={visibilitySwitch(TOOL_APP_IDS[row.tool])}
         extraFooter={
-          row.tool === "opencode" ? opencodeDesktopFooter : undefined
+          row.tool === "opencode"
+            ? opencodeDesktopFooter
+            : row.tool === "dsh"
+              ? dshDesktopFooter
+              : undefined
         }
         subRow={
           row.tool === qoderTool
@@ -861,11 +1025,20 @@ export function AppsPage({
     <>
       <AppPageHeader
         icon={<LayoutGrid className="h-5 w-5" strokeWidth={1.5} />}
-        title={t("nav.apps")}
+        title={
+          showDesktopInstallers && installerLabels.pageTitle
+            ? installerLabels.pageTitle
+            : t("nav.apps")
+        }
+        subtitle={
+          showDesktopInstallers ? installerLabels.pageSubtitle : undefined
+        }
         titleExtra={
-          <HelpTip title={t("appsPage.helpTitle")}>
-            {t("appsPage.helpBody")}
-          </HelpTip>
+          showDesktopInstallers ? undefined : (
+            <HelpTip title={t("appsPage.helpTitle")}>
+              {t("appsPage.helpBody")}
+            </HelpTip>
+          )
         }
         actions={
           <div data-tour="apps-actions" className="flex items-center gap-2">
@@ -913,6 +1086,11 @@ export function AppsPage({
                     refetchDesktopStatus(),
                     refetchWorkbuddyStatus(),
                     refetchZcodeStatus(),
+                    desktopInstaller?.onRefreshDesktopClients
+                      ? desktopInstaller
+                          .onRefreshDesktopClients()
+                          .catch(() => undefined)
+                      : Promise.resolve(),
                   ]);
                   if (!mountedRef.current) return;
                   if (clientHasUpdate) {
@@ -1032,75 +1210,230 @@ export function AppsPage({
         id="main-content"
         className="min-h-0 flex-1 overflow-y-auto scroll-stable"
       >
-        <div ref={tableRef} className="px-6 pb-10 pt-4">
-          <div
-            className={cn(
-              APP_ROW_GRID,
-              "mx-px h-8 px-4 text-caption font-medium text-fg-2",
-            )}
-          >
-            <SectionTitle title={sections[0]?.title} />
-            <span className="text-end">{t("appsPage.columnVersion")}</span>
-            {/* 看不见的「安装 / 升级」按钮只用来量宽：操作列始终留出按钮的位置，
-                版本号加载完或检查到新版本、按钮冒出来时，版本列不会被推开。 */}
-            <div
-              data-tool-actions
-              aria-hidden
-              className="invisible grid w-max justify-self-end [&>*]:col-start-1 [&>*]:row-start-1"
+        <div ref={tableRef} className="px-6 pb-10 pt-4 space-y-5">
+          {showDesktopInstallers && (
+            <section
+              aria-label={installerLabels.desktopSectionTitle}
+              className="space-y-3"
             >
-              <Button variant="neutral" size="compact" tabIndex={-1}>
-                <Download className="h-3.5 w-3.5" />
-                {t("settings.toolInstall")}
-              </Button>
-              <Button variant="neutral" size="compact" tabIndex={-1}>
-                <ArrowUpCircle className="h-3.5 w-3.5" />
-                {t("settings.toolUpdate")}
-              </Button>
-            </div>
-            <span className="flex items-center justify-end gap-0.5">
-              {t("appsPage.columnVisible")}
-              <HelpTip title={t("appsPage.columnVisible")} align="end">
-                {t("appsPage.visibleHelp")}
-              </HelpTip>
-            </span>
-            <span />
-          </div>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="m-0 text-section font-semibold text-fg-1">
+                  {installerLabels.desktopSectionTitle}
+                </h2>
+                <span className="text-caption text-fg-2">
+                  {installerLabels.desktopSectionHint}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                {desktopClientCards.map((card) => {
+                  const isOpening = desktopInstaller?.openingApp === card.id;
+                  return (
+                    <div
+                      key={card.id}
+                      data-desktop-client-card={card.id}
+                      className={cn(
+                        "flex flex-col justify-between gap-3 rounded-panel border bg-surface p-4 transition-colors",
+                        card.featured
+                          ? "border-[var(--zd-brand-border)]"
+                          : "border-border",
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-3">
+                          <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-subtle/70">
+                            <AppGlyph app={card.app} size={22} />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[15px] font-semibold text-fg-1">
+                                {card.name}
+                              </span>
+                              {card.featured && (
+                                <span className="rounded-full bg-action-soft px-2 py-0.5 text-[10.5px] font-semibold text-action-text">
+                                  {installerLabels.featuredBadge}
+                                </span>
+                              )}
+                            </div>
+                            <p className="m-0 mt-1 text-caption leading-relaxed text-fg-2">
+                              {card.desc}
+                            </p>
+                          </div>
+                        </div>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                            card.installed === true
+                              ? "bg-success-soft text-success-text"
+                              : "bg-subtle text-fg-2",
+                          )}
+                        >
+                          {card.installed === null
+                            ? installerLabels.detectingBadge
+                            : card.installed
+                              ? installerLabels.installedBadge
+                              : installerLabels.notInstalledBadge}
+                        </span>
+                      </div>
 
-          {sections.map((section, index) => (
-            <section key={section.key} aria-label={section.title}>
-              {index > 0 && (
-                <div className="mx-px mt-4 flex h-8 items-center px-4">
-                  <SectionTitle title={section.title} />
-                </div>
-              )}
-              {section.key === "installed" ? (
-                // 只有已安装的能拖：未安装的排在哪无所谓；首次探测时还不知道装没装，也先不给拖
-                <DndContext
-                  sensors={dragSensors}
-                  modifiers={verticalDragModifiers}
-                  collisionDetection={closestCenter}
-                  onDragEnd={handleDragEnd}
-                >
-                  <SortableContext
-                    items={section.rows.map(rowKey)}
-                    strategy={verticalListSortingStrategy}
-                  >
-                    <div className="divide-y divide-border overflow-hidden rounded-panel border border-border bg-surface">
-                      {section.rows.map((row) => (
-                        <SortableAppRow key={rowKey(row)} id={rowKey(row)}>
-                          {renderRow(row, section.key)}
-                        </SortableAppRow>
-                      ))}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          variant={card.installed ? "neutral" : "solid"}
+                          size="compact"
+                          disabled={card.busy}
+                          aria-busy={card.busy}
+                          title={card.tooltip}
+                          onClick={() =>
+                            void desktopInstaller?.downloadAndLaunch(
+                              card.id,
+                              card.name,
+                            )
+                          }
+                        >
+                          {card.busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          {card.busy
+                            ? installerLabels.downloading
+                            : card.installed
+                              ? installerLabels.redownloadInstaller
+                              : installerLabels.downloadInstaller}
+                        </Button>
+                        {desktopInstaller?.onRestartAndOpen && (
+                          <Button
+                            type="button"
+                            variant={card.installed ? "solid" : "neutral"}
+                            size="compact"
+                            disabled={
+                              card.busy || Boolean(desktopInstaller.openingApp)
+                            }
+                            aria-busy={isOpening}
+                            onClick={() =>
+                              void desktopInstaller.onRestartAndOpen?.(card.id)
+                            }
+                          >
+                            {isOpening ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RotateCw className="h-3.5 w-3.5" />
+                            )}
+                            {isOpening
+                              ? installerLabels.restartingAndOpening
+                              : installerLabels.restartAndOpen}
+                          </Button>
+                        )}
+                      </div>
+
+                      {renderDesktopInstallerProgress(
+                        card.progress,
+                        card.busy,
+                        card.name,
+                        installerLabels,
+                      )}
                     </div>
-                  </SortableContext>
-                </DndContext>
-              ) : (
-                <div className="divide-y divide-border overflow-hidden rounded-panel border border-border bg-surface">
-                  {section.rows.map((row) => renderRow(row, section.key))}
-                </div>
-              )}
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-border/80 bg-subtle/40 px-4 py-2.5">
+                <span className="text-caption text-fg-2">
+                  {installerLabels.moreToolsHint}
+                </span>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  size="compact"
+                  aria-expanded={showMoreTools}
+                  onClick={() => setShowMoreTools((prev) => !prev)}
+                >
+                  <ChevronDown
+                    className={cn(
+                      "h-3.5 w-3.5 transition-transform",
+                      showMoreTools && "rotate-180",
+                    )}
+                  />
+                  {showMoreTools
+                    ? installerLabels.toggleMoreToolsHide
+                    : installerLabels.toggleMoreToolsShow}
+                </Button>
+              </div>
             </section>
-          ))}
+          )}
+
+          {(!showDesktopInstallers || showMoreTools) && (
+            <div>
+              <div
+                className={cn(
+                  APP_ROW_GRID,
+                  "mx-px h-8 px-4 text-caption font-medium text-fg-2",
+                )}
+              >
+                <SectionTitle title={sections[0]?.title} />
+                <span className="text-end">{t("appsPage.columnVersion")}</span>
+                {/* 看不见的「安装 / 升级」按钮只用来量宽：操作列始终留出按钮的位置，
+                    版本号加载完或检查到新版本、按钮冒出来时，版本列不会被推开。 */}
+                <div
+                  data-tool-actions
+                  aria-hidden
+                  className="invisible grid w-max justify-self-end [&>*]:col-start-1 [&>*]:row-start-1"
+                >
+                  <Button variant="neutral" size="compact" tabIndex={-1}>
+                    <Download className="h-3.5 w-3.5" />
+                    {t("settings.toolInstall")}
+                  </Button>
+                  <Button variant="neutral" size="compact" tabIndex={-1}>
+                    <ArrowUpCircle className="h-3.5 w-3.5" />
+                    {t("settings.toolUpdate")}
+                  </Button>
+                </div>
+                <span className="flex items-center justify-end gap-0.5">
+                  {t("appsPage.columnVisible")}
+                  <HelpTip title={t("appsPage.columnVisible")} align="end">
+                    {t("appsPage.visibleHelp")}
+                  </HelpTip>
+                </span>
+                <span />
+              </div>
+
+              {sections.map((section, index) => (
+                <section key={section.key} aria-label={section.title}>
+                  {index > 0 && (
+                    <div className="mx-px mt-4 flex h-8 items-center px-4">
+                      <SectionTitle title={section.title} />
+                    </div>
+                  )}
+                  {section.key === "installed" ? (
+                    // 只有已安装的能拖：未安装的排在哪无所谓；首次探测时还不知道装没装，也先不给拖
+                    <DndContext
+                      sensors={dragSensors}
+                      modifiers={verticalDragModifiers}
+                      collisionDetection={closestCenter}
+                      onDragEnd={handleDragEnd}
+                    >
+                      <SortableContext
+                        items={section.rows.map(rowKey)}
+                        strategy={verticalListSortingStrategy}
+                      >
+                        <div className="divide-y divide-border overflow-hidden rounded-panel border border-border bg-surface">
+                          {section.rows.map((row) => (
+                            <SortableAppRow key={rowKey(row)} id={rowKey(row)}>
+                              {renderRow(row, section.key)}
+                            </SortableAppRow>
+                          ))}
+                        </div>
+                      </SortableContext>
+                    </DndContext>
+                  ) : (
+                    <div className="divide-y divide-border overflow-hidden rounded-panel border border-border bg-surface">
+                      {section.rows.map((row) => renderRow(row, section.key))}
+                    </div>
+                  )}
+                </section>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

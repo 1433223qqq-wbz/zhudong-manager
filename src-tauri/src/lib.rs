@@ -2037,6 +2037,7 @@ pub fn run() {
             zhudong::commands::zhudong_deactivate_provider,
             zhudong::commands::zhudong_restart_and_open_app,
             zhudong::commands::zhudong_download_and_launch_installer,
+            zhudong::commands::zhudong_detect_desktop_clients,
         ]);
 
     let app = builder

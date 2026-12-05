@@ -1,4 +1,4 @@
-//! 诛冬AI管家 21 个 Tauri IPC 命令入口。
+//! 诛冬AI管家 22 个 Tauri IPC 命令入口。
 
 use tauri::{AppHandle, State};
 
@@ -12,11 +12,11 @@ use super::bridge::{deactivate_provider, get_apps_sync_status, inject_provider, 
 use super::client::{normalize_page_number, ZhudongClient};
 use super::types::{
     mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput, ApiKeyLoginInput,
-    ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput, ZhudongInjectRequest,
-    ZhudongInjectResult, ZhudongInstallerResult, ZhudongKeyBilling, ZhudongLoginWindowResult,
-    ZhudongLogsPage, ZhudongLogsQuery, ZhudongPricingSnapshot, ZhudongSessionSnapshot,
-    ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse, ZhudongTopupResult,
-    AUTH_MODE_API_KEY,
+    ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput,
+    ZhudongDesktopClientsStatus, ZhudongInjectRequest, ZhudongInjectResult, ZhudongInstallerResult,
+    ZhudongKeyBilling, ZhudongLoginWindowResult, ZhudongLogsPage, ZhudongLogsQuery,
+    ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken,
+    ZhudongTokenListResponse, ZhudongTopupResult, AUTH_MODE_API_KEY,
 };
 use super::ZhudongState;
 
@@ -312,7 +312,15 @@ pub async fn zhudong_inject_provider(
     let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
         .await
         .map_err(|e| format!("读取站点配置失败: {e}"))?;
-    inject_provider(&app, state.inner(), &base_url, request, true).await
+    inject_provider(
+        &app,
+        state.inner(),
+        &zhudong.store,
+        &base_url,
+        request,
+        true,
+    )
+    .await
 }
 
 /// 17. 批量向多个 AI 应用一键注入/更新诛冬供应商（即使后续某项失败，已成功激活项仍刷新托盘）
@@ -335,7 +343,7 @@ pub async fn zhudong_batch_inject_providers(
     let mut batch_err: Option<String> = None;
 
     for req in requests {
-        match inject_provider(&app, state.inner(), &base_url, req, false).await {
+        match inject_provider(&app, state.inner(), &zhudong.store, &base_url, req, false).await {
             Ok(res) => {
                 if res.activated || res.proxy_routed {
                     any_activated = true;
@@ -373,12 +381,13 @@ pub async fn zhudong_batch_inject_providers(
 pub async fn zhudong_switch_official(
     app_handle: AppHandle,
     state: State<'_, AppState>,
+    zhudong: State<'_, ZhudongState>,
     app: String,
 ) -> Result<ZhudongInjectResult, String> {
-    switch_official(&app_handle, state.inner(), app).await
+    switch_official(&app_handle, state.inner(), &zhudong.store, app).await
 }
 
-/// 19. 一键关闭/停用指定应用中正在启用的诛冬配置（累加式应用从 live 配置移除，切换式应用还原官方配置）
+/// 19. 一键关闭/停用指定应用中正在启用的诛冬配置（累加式应用从 live 配置移除，切换式应用优先还原接入前配置，无则还原官方）
 #[tauri::command]
 pub async fn zhudong_deactivate_provider(
     app_handle: AppHandle,
@@ -391,7 +400,15 @@ pub async fn zhudong_deactivate_provider(
     let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
         .await
         .map_err(|e| format!("读取站点配置失败: {e}"))?;
-    deactivate_provider(&app_handle, state.inner(), &base_url, app, provider_id).await
+    deactivate_provider(
+        &app_handle,
+        state.inner(),
+        &zhudong.store,
+        &base_url,
+        app,
+        provider_id,
+    )
+    .await
 }
 
 /// 20. 一键重启并打开指定 AI 客户端（桌面端自动平滑关闭并重启，CLI 在首选终端中启动并加载最新配置）
@@ -409,4 +426,12 @@ pub async fn zhudong_download_and_launch_installer(
     app: String,
 ) -> Result<ZhudongInstallerResult, String> {
     super::app_launcher::download_and_launch_installer(app_handle, &app).await
+}
+
+/// 22. 只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / OpenCode / Claude Desktop）
+#[tauri::command]
+pub async fn zhudong_detect_desktop_clients() -> Result<ZhudongDesktopClientsStatus, String> {
+    tauri::async_runtime::spawn_blocking(super::app_launcher::detect_desktop_clients)
+        .await
+        .map_err(|e| format!("检测桌面客户端安装状态失败: {e}"))
 }

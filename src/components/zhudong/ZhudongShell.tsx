@@ -34,9 +34,11 @@ import { ZHUDONG_APP_MAP } from "@/config/zhudongCatalog";
 import { useUpdate } from "@/contexts/UpdateContext";
 import { getCurrentVersion } from "@/lib/updater";
 import {
+  useZhudongDesktopClients,
   useZhudongDesktopInstaller,
   useZhudongEvents,
   useZhudongRefreshProfile,
+  useZhudongRestartAndOpenApp,
   useZhudongSession,
   useZhudongTokens,
 } from "@/hooks/useZhudong";
@@ -124,15 +126,36 @@ function PageFallback() {
 }
 
 const DESKTOP_INSTALLER_LABELS = {
+  pageTitle: "客户端安装中心",
+  pageSubtitle: "下载官方桌面安装包，安装时可自选位置并自动创建桌面快捷方式",
+  desktopSectionTitle: "官方桌面客户端（推荐）",
+  desktopSectionHint:
+    "点击「下载官方安装包」自动下载并弹出安装向导；安装完成后可直接一键「重启并打开」",
+  featuredBadge: "推荐主推",
+  installedBadge: "已安装",
+  notInstalledBadge: "未安装",
+  detectingBadge: "检测中...",
+  restartAndOpen: "重启并打开",
+  restartingAndOpening: "正在启动...",
   preparing: "准备中...",
   downloading: "下载中...",
-  downloadInstaller: "下载安装包",
+  downloadInstaller: "下载官方安装包",
   redownloadInstaller: "重下安装包",
-  desktopInstaller: "桌面端安装包",
+  desktopInstaller: "下载桌面安装包",
   downloadingOfficialPrefix: "正在下载官方安装包...",
+  toggleMoreToolsShow: "展开更多开发者工具（终端命令版）",
+  toggleMoreToolsHide: "收起开发者工具（终端命令版）",
+  moreToolsHint: "普通用户只需安装上方桌面客户端，无需关注下方命令行工具",
+  workbuddyDesc: "腾讯官方桌面端 AI 办公与代码助手，支持多模型自由切换",
+  dshDesc: "DeepSeek 官方桌面客户端，开箱即用支持诛冬低倍率线路",
+  opencodeDesc: "开源多协议桌面端 AI 编程助手，支持 Anthropic 与 OpenAI 双通道",
+  claudeDesktopDesc: "Anthropic 官方桌面协作工作台，支持 MCP 扩展与本地路由",
+  dshHint:
+    "支持下载 DeepSeek 官方桌面图形安装包（可自选安装位置并创建桌面快捷方式）",
+  dshTooltip: "下载并启动 DeepSeek 官方桌面安装向导",
   opencodeHint:
-    "支持下载 OpenCode Desktop 官方图形安装包（可自选安装目录并创建桌面快捷方式）",
-  opencodeTooltip: "下载并启动 OpenCode Desktop 官方图形安装向导",
+    "支持下载 OpenCode 桌面端官方图形安装包（可自选安装位置并创建桌面快捷方式）",
+  opencodeTooltip: "下载并启动 OpenCode 桌面端官方图形安装向导",
   workbuddyTooltip:
     "下载并启动 WorkBuddy 官方图形安装向导（可自选安装位置并创建桌面快捷方式）",
   claudeDesktopTooltip:
@@ -145,12 +168,43 @@ function ZhudongAppsPageWithInstallers({
   onCheckClientUpdate?: () => Promise<boolean>;
 }) {
   const desktopInstaller = useZhudongDesktopInstaller(true);
+  const desktopClientsQuery = useZhudongDesktopClients(true);
+  const restartAndOpenMutation = useZhudongRestartAndOpenApp();
+  const [openingApp, setOpeningApp] = useState<string | null>(null);
+
+  const handleRestartAndOpen = useCallback(
+    async (app: "workbuddy" | "dsh" | "opencode" | "claude-desktop") => {
+      if (openingApp) return;
+      setOpeningApp(app);
+      try {
+        const res = await restartAndOpenMutation.mutateAsync(app);
+        toast.success(res.message || "已启动桌面客户端");
+      } catch (error) {
+        toast.error("打开桌面客户端失败", {
+          description: extractErrorMessage(error) || undefined,
+        });
+      } finally {
+        setOpeningApp(null);
+      }
+    },
+    [openingApp, restartAndOpenMutation],
+  );
+
+  const handleRefreshDesktopClients = useCallback(async () => {
+    await desktopClientsQuery.refetch();
+  }, [desktopClientsQuery]);
+
   return (
     <AppsPage
       onCheckClientUpdate={onCheckClientUpdate}
       enableDesktopInstallers
       desktopInstaller={{
         ...desktopInstaller,
+        desktopClients: desktopClientsQuery.data,
+        isDetectingDesktopClients: desktopClientsQuery.isPending,
+        openingApp,
+        onRestartAndOpen: handleRestartAndOpen,
+        onRefreshDesktopClients: handleRefreshDesktopClients,
         labels: DESKTOP_INSTALLER_LABELS,
       }}
     />
@@ -180,7 +234,7 @@ const NAV_ITEMS: readonly {
   icon: NavIcon;
 }[] = [
   { id: "my-apps", label: "我的 AI 应用", icon: Sparkles },
-  { id: "tools", label: "工具安装中心", icon: LayoutGrid },
+  { id: "tools", label: "客户端安装中心", icon: LayoutGrid },
   { id: "wallet", label: "充值与兑换", icon: Wallet },
   { id: "usage", label: "用量中心", icon: BarChart3 },
   { id: "models", label: "模型与线路", icon: Gauge },

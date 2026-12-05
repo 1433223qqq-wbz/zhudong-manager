@@ -496,8 +496,8 @@ export function ZhudongSettingsView({
               />
 
               <SettingsRow
-                label="CLI 工具安装与版本管理"
-                description="统一安装、升级和诊断全部本机 AI 编程命令行工具"
+                label="AI 客户端安装与版本管理"
+                description="一键下载官方桌面客户端安装包，并支持重启打开与版本管理"
                 control={
                   <Button
                     type="button"
@@ -505,7 +505,7 @@ export function ZhudongSettingsView({
                     size="compact"
                     onClick={onOpenApps}
                   >
-                    前往工具安装中心
+                    前往客户端安装中心
                     <ChevronRight className="h-3.5 w-3.5" />
                   </Button>
                 }

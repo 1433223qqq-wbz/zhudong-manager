@@ -450,6 +450,16 @@ pub struct ZhudongInstallerProgressPayload {
     pub percent: Option<u8>,
 }
 
+/// 本机常见官方桌面客户端安装检测状态（只读检测，不中断运行中进程）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongDesktopClientsStatus {
+    pub workbuddy: bool,
+    pub dsh: bool,
+    pub opencode: bool,
+    pub claude_desktop: bool,
+}
+
 // ============================================================================
 // 通用规范化与换算工具函数
 // ============================================================================
@@ -712,7 +722,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             name: "Claude Code官方纯血max-可外接".into(),
             ratio: 1.38,
             ratio_label: "1.38x".into(),
-            description: "官方满血号池，支持直接外接 Claude Code CLI / Agent 工具".into(),
+            description: "官方满血号池，支持直接外接 Claude Code 及主流 AI 桌面客户端".into(),
             highlight: true,
             usable: true,
         },

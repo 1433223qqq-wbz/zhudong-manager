@@ -57,6 +57,7 @@ export const zhudongKeys = {
   syncStatus: (apps?: AppId[]) =>
     ["zhudong", "syncStatus", apps ? apps.join(",") : "all"] as const,
   syncStatusRoot: ["zhudong", "syncStatus"] as const,
+  desktopClients: ["zhudong", "desktopClients"] as const,
 };
 
 async function clearZhudongAccountCaches(queryClient: QueryClient) {
@@ -257,6 +258,16 @@ export function useZhudongAppsSyncStatus(apps?: AppId[]) {
     queryFn: () => zhudongApi.getAppsSyncStatus(apps),
     staleTime: 10_000,
     retry: 1,
+  });
+}
+
+export function useZhudongDesktopClients(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.desktopClients,
+    queryFn: () => zhudongApi.detectDesktopClients(),
+    enabled,
+    staleTime: 30_000,
+    retry: 0,
   });
 }
 
@@ -598,6 +609,9 @@ export function useZhudongDesktopInstaller(enabled = true) {
         });
         void queryClient.invalidateQueries({
           queryKey: ["config-status", "workbuddy"],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.desktopClients,
         });
         void queryClient.invalidateQueries({
           queryKey: ["tools"],

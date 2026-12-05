@@ -257,6 +257,9 @@ fn write_entry(
                 ));
             }
             models.remove(index);
+            if let Some(Value::Array(available)) = desired.get_mut("availableModels") {
+                available.retain(|v| v.as_str() != Some(id));
+            }
         }
     }
 
@@ -458,6 +461,30 @@ mod tests {
         .unwrap();
         let value = read_document(&path).unwrap().value().clone();
         assert_eq!(value["availableModels"], json!([]));
+    }
+
+    #[test]
+    fn removing_model_prunes_available_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let settings = dir.path().join("settings.json");
+        fs::write(&path, r#"{"availableModels":["gpt-5"]}"#).unwrap();
+
+        write_entry(
+            &path,
+            &settings,
+            "m",
+            Some(model("https://e.example")),
+            false,
+        )
+        .unwrap();
+        let value = read_document(&path).unwrap().value().clone();
+        assert_eq!(value["availableModels"], json!(["gpt-5", "m"]));
+
+        write_entry(&path, &settings, "m", None, false).unwrap();
+        let value = read_document(&path).unwrap().value().clone();
+        assert_eq!(value["availableModels"], json!(["gpt-5"]));
+        assert!(providers_in(&value).unwrap().is_empty());
     }
 
     #[test]

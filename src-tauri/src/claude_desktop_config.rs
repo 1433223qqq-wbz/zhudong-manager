@@ -123,6 +123,19 @@ pub struct ClaudeDesktopStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaudeDesktopLiveSnapshot {
+    pub normal_deployment_mode: Option<String>,
+    pub threep_deployment_mode: Option<String>,
+    pub applied_profile_id: Option<String>,
+    pub applied_is_external_profile: bool,
+    pub active_base_url: Option<String>,
+    pub active_api_key: Option<String>,
+    pub active_models: Vec<String>,
+    pub legacy_enterprise_base_url: Option<String>,
+    pub legacy_enterprise_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModelRoute {
     pub route_id: String,
     pub upstream_model: String,
@@ -1332,6 +1345,191 @@ fn restore_official_at_paths(
     write_desktop_files(db, paths, op, &changes, target)
 }
 
+pub(crate) fn read_live_external_snapshot() -> Result<Option<ClaudeDesktopLiveSnapshot>, AppError> {
+    if !is_supported_platform() {
+        return Ok(None);
+    }
+    let paths = current_platform_paths()?;
+    read_live_external_snapshot_at_paths(&paths)
+}
+
+fn read_live_external_snapshot_at_paths(
+    paths: &ClaudeDesktopPaths,
+) -> Result<Option<ClaudeDesktopLiveSnapshot>, AppError> {
+    if !paths.normal_config_path.exists()
+        && !paths.threep_config_path.exists()
+        && !paths.meta_path.exists()
+        && !paths.profile_path.exists()
+    {
+        return Ok(None);
+    }
+
+    let normal = read_json_or_empty(&paths.normal_config_path)?;
+    let threep = read_json_or_empty(&paths.threep_config_path)?;
+    let meta = read_json_or_empty(&paths.meta_path)?;
+
+    let normal_deployment_mode = non_empty_str(normal.get("deploymentMode"));
+    let threep_deployment_mode = non_empty_str(threep.get("deploymentMode"));
+    let applied_profile_id = non_empty_str(meta.get("appliedId"));
+
+    let applied_profile_path = applied_profile_id
+        .as_deref()
+        .filter(|id| is_safe_profile_id(id))
+        .map(|id| paths.config_library_path.join(format!("{id}.json")));
+    let applied_file_exists = applied_profile_path.as_deref().is_some_and(Path::is_file);
+    let applied_is_external_profile = applied_profile_id
+        .as_deref()
+        .is_some_and(|id| id != PROFILE_ID && is_safe_profile_id(id))
+        && applied_file_exists;
+
+    let active_profile_path = if applied_file_exists {
+        applied_profile_path.as_deref()
+    } else {
+        paths
+            .profile_path
+            .is_file()
+            .then_some(paths.profile_path.as_path())
+    };
+    let active_profile = match active_profile_path {
+        Some(path) => read_json_or_empty(path)?,
+        None => json!({}),
+    };
+
+    let active_base_url = non_empty_str(active_profile.get("inferenceGatewayBaseUrl"));
+    let active_api_key = non_empty_str(active_profile.get("inferenceGatewayApiKey"));
+    let active_models: Vec<String> = active_profile
+        .get("inferenceModels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+
+    let enterprise = threep.get("enterpriseConfig").and_then(Value::as_object);
+    let legacy_enterprise_base_url =
+        non_empty_str(enterprise.and_then(|obj| obj.get("inferenceGatewayBaseUrl")));
+    let legacy_enterprise_api_key =
+        non_empty_str(enterprise.and_then(|obj| obj.get("inferenceGatewayApiKey")));
+
+    let has_any_state = normal_deployment_mode.is_some()
+        || threep_deployment_mode.is_some()
+        || applied_profile_id.is_some()
+        || active_base_url.is_some()
+        || active_api_key.is_some()
+        || !active_models.is_empty()
+        || legacy_enterprise_base_url.is_some()
+        || legacy_enterprise_api_key.is_some();
+    if !has_any_state {
+        return Ok(None);
+    }
+
+    Ok(Some(ClaudeDesktopLiveSnapshot {
+        normal_deployment_mode,
+        threep_deployment_mode,
+        applied_profile_id,
+        applied_is_external_profile,
+        active_base_url,
+        active_api_key,
+        active_models,
+        legacy_enterprise_base_url,
+        legacy_enterprise_api_key,
+    }))
+}
+
+pub(crate) fn restore_external_profile(
+    db: &Database,
+    applied_id: &str,
+    normal_mode: Option<&str>,
+    threep_mode: Option<&str>,
+) -> Result<bool, AppError> {
+    if !is_supported_platform() {
+        return Ok(false);
+    }
+    let paths = current_platform_paths()?;
+    restore_external_profile_at_paths(
+        db,
+        &paths,
+        applied_id,
+        normal_mode,
+        threep_mode,
+        PendingTarget::pointer(Some(CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID.to_string())),
+    )
+}
+
+fn restore_external_profile_at_paths(
+    db: &Database,
+    paths: &ClaudeDesktopPaths,
+    applied_id: &str,
+    normal_mode: Option<&str>,
+    threep_mode: Option<&str>,
+    target: PendingTarget,
+) -> Result<bool, AppError> {
+    let applied_id = applied_id.trim();
+    if !is_safe_profile_id(applied_id) || applied_id == PROFILE_ID {
+        return Ok(false);
+    }
+
+    let external_profile_path = paths.config_library_path.join(format!("{applied_id}.json"));
+    if !external_profile_path.is_file() || !meta_has_entry(&paths.meta_path, applied_id) {
+        return Ok(false);
+    }
+
+    let normal_mode = normal_mode
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or("3p");
+    let threep_mode = threep_mode
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or("3p");
+
+    let normal = deployment_mode_patch(normal_mode);
+    let threep = deployment_mode_patch(threep_mode);
+    let meta = RestoreExternalMetaPatch { applied_id };
+    let profile = JsonPatch {
+        clear: vec![ClearScope {
+            parent: KeyPath::root(),
+            is_floor: floor::desktop_profile_floor,
+        }],
+        ..JsonPatch::default()
+    };
+
+    let mut changes = vec![
+        FileChange {
+            file: LiveFile::shared(&paths.normal_config_path),
+            patch: &normal,
+        },
+        FileChange {
+            file: LiveFile::shared(&paths.threep_config_path),
+            patch: &threep,
+        },
+        FileChange {
+            file: LiveFile::shared(&paths.meta_path),
+            patch: &meta,
+        },
+    ];
+    if paths.profile_path.exists() {
+        changes.push(FileChange {
+            file: LiveFile::private(&paths.profile_path),
+            patch: &profile,
+        });
+    }
+    let op = if target.pointer.is_some() {
+        state::op::SWITCH
+    } else {
+        state::op::APPLY
+    };
+    write_desktop_files(db, paths, op, &changes, target)?;
+    Ok(true)
+}
+
 /// Desktop 的几个文件作为一次操作写入，`target`（直连指针、模式状态）在文件都写完之后
 /// 落定：任何一个解析失败都不写；写到一半失败或崩溃，下次写入或启动时按写前意图补完。
 fn write_desktop_files(
@@ -1470,6 +1668,36 @@ impl LivePatch for MetaPatch {
     }
 }
 
+struct RestoreExternalMetaPatch<'a> {
+    applied_id: &'a str,
+}
+
+impl LivePatch for RestoreExternalMetaPatch<'_> {
+    fn apply(&self, path: &Path, pre: Option<&[u8]>) -> Result<Vec<u8>, LiveWriteError> {
+        let (mut doc, style) = patch_json::parse(path, pre)?;
+        let obj = doc.as_object_mut().expect("parse guarantees an object");
+        let not_an_array = || LiveWriteError::Shape {
+            path: path.to_path_buf(),
+            key_path: KeyPath::new(&["entries"]),
+            expected: "数组",
+        };
+        let is_ours = |entry: &Value| entry.get("id").and_then(Value::as_str) == Some(PROFILE_ID);
+
+        if let Some(entries) = obj.get_mut("entries") {
+            let entries = entries.as_array_mut().ok_or_else(not_an_array)?;
+            entries.retain(|entry| !is_ours(entry));
+        }
+        match obj.get_mut("appliedId") {
+            Some(slot) => *slot = json!(self.applied_id),
+            None => {
+                obj.insert("appliedId".to_string(), json!(self.applied_id));
+            }
+        }
+
+        patch_json::serialize(path, &doc, &style)
+    }
+}
+
 fn build_gateway_profile(
     base_url: &str,
     api_key: &str,
@@ -1515,15 +1743,31 @@ fn read_applied_id(path: &Path) -> Option<String> {
     })
 }
 
-fn meta_has_profile_entry(path: &Path) -> bool {
+fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn is_safe_profile_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
+fn meta_has_entry(path: &Path, id: &str) -> bool {
     read_json_or_empty(path)
         .ok()
         .and_then(|value| value.get("entries").and_then(Value::as_array).cloned())
         .is_some_and(|entries| {
             entries
                 .iter()
-                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(PROFILE_ID))
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
         })
+}
+
+fn meta_has_profile_entry(path: &Path) -> bool {
+    meta_has_entry(path, PROFILE_ID)
 }
 
 /// Claude Desktop 没有可调的命令，只能推断装没装。
@@ -3229,5 +3473,235 @@ mod tests {
             None,
         );
         assert!(!is_compatible_direct_provider(&missing_bearer));
+    }
+
+    #[test]
+    fn read_live_external_snapshot_captures_external_profile_and_legacy_enterprise() {
+        let temp = TempDir::new().expect("tempdir");
+        let paths = test_paths(temp.path());
+
+        assert_eq!(
+            read_live_external_snapshot_at_paths(&paths).expect("empty snapshot"),
+            None
+        );
+
+        write_json_file(
+            &paths.normal_config_path,
+            &json!({ "deploymentMode": "3p" }),
+        )
+        .expect("write normal");
+        write_json_file(
+            &paths.threep_config_path,
+            &json!({
+                "deploymentMode": "3p",
+                "enterpriseConfig": {
+                    "inferenceGatewayBaseUrl": "https://legacy.example.com",
+                    "inferenceGatewayApiKey": "legacy-key"
+                }
+            }),
+        )
+        .expect("write 3p");
+        write_json_file(
+            &paths.meta_path,
+            &json!({
+                "entries": [
+                    { "id": "corp-ext", "name": "Corporate" }
+                ],
+                "appliedId": "corp-ext"
+            }),
+        )
+        .expect("write meta");
+        write_json_file(
+            &paths.config_library_path.join("corp-ext.json"),
+            &json!({
+                "inferenceGatewayBaseUrl": "https://corp.example.com",
+                "inferenceGatewayApiKey": "corp-token",
+                "inferenceModels": [
+                    "claude-sonnet-4-6",
+                    { "id": "claude-opus-4-8" },
+                    { "name": "claude-haiku-4-5", "supports1m": true }
+                ]
+            }),
+        )
+        .expect("write external profile");
+
+        let snapshot = read_live_external_snapshot_at_paths(&paths)
+            .expect("read snapshot")
+            .expect("snapshot present");
+        assert_eq!(snapshot.normal_deployment_mode.as_deref(), Some("3p"));
+        assert_eq!(snapshot.threep_deployment_mode.as_deref(), Some("3p"));
+        assert_eq!(snapshot.applied_profile_id.as_deref(), Some("corp-ext"));
+        assert!(snapshot.applied_is_external_profile);
+        assert_eq!(
+            snapshot.active_base_url.as_deref(),
+            Some("https://corp.example.com")
+        );
+        assert_eq!(snapshot.active_api_key.as_deref(), Some("corp-token"));
+        assert_eq!(
+            snapshot.active_models,
+            vec![
+                "claude-sonnet-4-6".to_string(),
+                "claude-opus-4-8".to_string(),
+                "claude-haiku-4-5".to_string()
+            ]
+        );
+        assert_eq!(
+            snapshot.legacy_enterprise_base_url.as_deref(),
+            Some("https://legacy.example.com")
+        );
+        assert_eq!(
+            snapshot.legacy_enterprise_api_key.as_deref(),
+            Some("legacy-key")
+        );
+    }
+
+    #[test]
+    fn read_live_external_snapshot_handles_missing_external_file_and_unsafe_applied_id() {
+        let temp = TempDir::new().expect("tempdir");
+        let paths = test_paths(temp.path());
+
+        write_json_file(
+            &paths.meta_path,
+            &json!({
+                "entries": [{ "id": "../escape", "name": "Bad" }],
+                "appliedId": "../escape"
+            }),
+        )
+        .expect("write meta");
+        write_json_file(
+            &paths.profile_path,
+            &json!({
+                "inferenceGatewayBaseUrl": "https://fallback.example.com",
+                "inferenceGatewayApiKey": "fallback-key",
+                "inferenceModels": ["claude-sonnet-5"]
+            }),
+        )
+        .expect("write fallback profile");
+
+        let snapshot = read_live_external_snapshot_at_paths(&paths)
+            .expect("read snapshot")
+            .expect("snapshot present");
+        assert_eq!(snapshot.applied_profile_id.as_deref(), Some("../escape"));
+        assert!(!snapshot.applied_is_external_profile);
+        assert_eq!(
+            snapshot.active_base_url.as_deref(),
+            Some("https://fallback.example.com")
+        );
+        assert_eq!(snapshot.active_api_key.as_deref(), Some("fallback-key"));
+        assert_eq!(snapshot.active_models, vec!["claude-sonnet-5".to_string()]);
+    }
+
+    #[test]
+    fn restore_external_profile_preserves_enterprise_config_and_reapplies_target_id() {
+        let temp = TempDir::new().expect("tempdir");
+        let paths = test_paths(temp.path());
+        let db = test_db();
+
+        write_json_file(
+            &paths.normal_config_path,
+            &json!({ "deploymentMode": "1p", "keepNormal": true }),
+        )
+        .expect("write normal");
+        write_json_file(
+            &paths.threep_config_path,
+            &json!({
+                "deploymentMode": "3p",
+                "enterpriseConfig": {
+                    "inferenceGatewayBaseUrl": "https://legacy.example.com",
+                    "inferenceGatewayApiKey": "legacy-key"
+                }
+            }),
+        )
+        .expect("write 3p");
+        write_json_file(
+            &paths.meta_path,
+            &json!({
+                "entries": [
+                    { "id": "other-1", "name": "Other 1" },
+                    { "id": "corp-ext", "name": "Corporate" }
+                ],
+                "appliedId": "corp-ext"
+            }),
+        )
+        .expect("write meta");
+        write_json_file(
+            &paths.config_library_path.join("corp-ext.json"),
+            &json!({
+                "inferenceGatewayBaseUrl": "https://corp.example.com",
+                "inferenceGatewayApiKey": "corp-token"
+            }),
+        )
+        .expect("write external profile");
+
+        // Apply CC Switch profile over the external profile, then add a user-owned key.
+        apply_provider_to_paths(&db, &direct_provider("zhudong"), &paths).expect("apply");
+        let mut ccs_profile: Value = read_json_file(&paths.profile_path).expect("read ccs profile");
+        ccs_profile["userAutoMode"] = json!(true);
+        write_json_file(&paths.profile_path, &ccs_profile).expect("seed user key");
+
+        // Reject unsafe, blank, self, or missing ids.
+        for rejected in [
+            "",
+            "  ",
+            PROFILE_ID,
+            "../corp-ext",
+            "a/b",
+            "a\\b",
+            "missing",
+        ] {
+            assert!(
+                !restore_external_profile_at_paths(
+                    &db,
+                    &paths,
+                    rejected,
+                    Some("1p"),
+                    Some("3p"),
+                    PendingTarget::default(),
+                )
+                .expect("reject invalid id"),
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        // Restore the original external profile.
+        let restored = restore_external_profile_at_paths(
+            &db,
+            &paths,
+            "corp-ext",
+            Some("1p"),
+            None,
+            PendingTarget::default(),
+        )
+        .expect("restore external");
+        assert!(restored);
+
+        let normal: Value = read_json_file(&paths.normal_config_path).expect("read normal");
+        let threep: Value = read_json_file(&paths.threep_config_path).expect("read 3p");
+        let meta: Value = read_json_file(&paths.meta_path).expect("read meta");
+        let ccs_profile: Value = read_json_file(&paths.profile_path).expect("read ccs profile");
+
+        assert_eq!(normal["deploymentMode"], json!("1p"));
+        assert_eq!(normal["keepNormal"], json!(true));
+        assert_eq!(threep["deploymentMode"], json!("3p"));
+        assert_eq!(
+            threep["enterpriseConfig"]["inferenceGatewayBaseUrl"],
+            json!("https://legacy.example.com")
+        );
+        assert_eq!(
+            threep["enterpriseConfig"]["inferenceGatewayApiKey"],
+            json!("legacy-key")
+        );
+        assert_eq!(meta["appliedId"], json!("corp-ext"));
+        assert_eq!(
+            meta["entries"],
+            json!([
+                { "id": "other-1", "name": "Other 1" },
+                { "id": "corp-ext", "name": "Corporate" }
+            ])
+        );
+        for key in floor::DESKTOP_PROFILE_FLOOR {
+            assert!(ccs_profile.get(*key).is_none(), "{key} must be cleared");
+        }
+        assert_eq!(ccs_profile["userAutoMode"], json!(true));
     }
 }

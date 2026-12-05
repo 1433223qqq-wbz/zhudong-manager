@@ -29,6 +29,28 @@ pub const SECRET_WEB_COOKIE: &str = "web_cookie";
 pub const SECRET_ACCESS_TOKEN: &str = "access_token";
 pub const SECRET_QUICK_API_KEY: &str = "quick_api_key";
 
+/// 切换至诛冬线路前记录的本地原有配置还原目标（仅存 ID / 模型名 / 部署模式，绝不存明文密钥）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PreZhudongRestoreTarget {
+    Provider {
+        provider_id: String,
+    },
+    DesktopExternal {
+        applied_id: String,
+        normal_mode: Option<String>,
+        threep_mode: Option<String>,
+    },
+    KimiDefaultModel {
+        default_model: String,
+    },
+    HermesModel {
+        provider: Option<String>,
+        default: Option<String>,
+        base_url: Option<String>,
+    },
+}
+
 /// 落盘到 `<app_config_dir>/zhudong.json` 的非敏感数据结构（无钥匙串平台才写入 fallback_secrets）
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +73,9 @@ struct PersistedSession {
     last_synced_at: Option<i64>,
     #[serde(default = "default_true")]
     auto_sync_enabled: bool,
+    /// 各应用接入诛冬前的原有本地配置还原目标（不含任何密钥；登出时有意保留）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pre_zhudong_restore: BTreeMap<String, PreZhudongRestoreTarget>,
     /// 仅在无系统钥匙串（如 Linux）或显式无后端测试环境下保存密文
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     fallback_secrets: BTreeMap<String, String>,
@@ -68,6 +93,7 @@ impl std::fmt::Debug for PersistedSession {
             .field("quick_key_label", &self.quick_key_label)
             .field("last_synced_at", &self.last_synced_at)
             .field("auto_sync_enabled", &self.auto_sync_enabled)
+            .field("pre_zhudong_restore", &self.pre_zhudong_restore)
             .field("fallback_secrets_count", &self.fallback_secrets.len())
             .finish()
     }
@@ -97,6 +123,7 @@ impl Default for PersistedSession {
             quick_key_label: None,
             last_synced_at: None,
             auto_sync_enabled: true,
+            pre_zhudong_restore: BTreeMap::new(),
             fallback_secrets: BTreeMap::new(),
         }
     }
@@ -433,7 +460,8 @@ impl ZhudongStore {
         })
     }
 
-    /// 登出：彻底清空 OS 凭据管理器中的全部诛冬凭据与本地会话状态，并将站点地址重置为默认值
+    /// 登出：彻底清空 OS 凭据管理器中的全部诛冬凭据与本地会话状态，并将站点地址重置为默认值。
+    /// 有意保留 `pre_zhudong_restore`，确保用户登出后仍能安全还原接入诛冬前的原有本地配置。
     pub fn clear_session(&self) -> Result<ZhudongSessionSnapshot> {
         let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
@@ -454,11 +482,45 @@ impl ZhudongStore {
         data.quick_key_label = None;
         data.last_synced_at = None;
         data.fallback_secrets.clear();
+        // 注意：绝不清空 data.pre_zhudong_restore
         self.write_persisted(&data)?;
         if let Some(err) = first_err {
             log::warn!("[ZhudongStore] 登出时存在非致命凭据清理告警: {err}");
         }
         Ok(self.to_snapshot(&data))
+    }
+
+    /// 读取指定应用在接入诛冬前记录的还原目标
+    pub fn get_pre_zhudong_restore(&self, app: &str) -> Option<PreZhudongRestoreTarget> {
+        let _guard = self.lock.lock_recover();
+        let data = self.read_persisted().unwrap_or_default();
+        data.pre_zhudong_restore.get(app).cloned()
+    }
+
+    /// 仅在该应用尚未记录还原目标时写入，确保从诛冬 Key A 切换到 Key B 时绝不覆盖用户原有配置目标
+    pub fn set_pre_zhudong_restore_if_absent(
+        &self,
+        app: &str,
+        target: PreZhudongRestoreTarget,
+    ) -> Result<bool> {
+        let _guard = self.lock.lock_recover();
+        let mut data = self.read_persisted().unwrap_or_default();
+        if data.pre_zhudong_restore.contains_key(app) {
+            return Ok(false);
+        }
+        data.pre_zhudong_restore.insert(app.to_string(), target);
+        self.write_persisted(&data)?;
+        Ok(true)
+    }
+
+    /// 清除指定应用已消费或已重置的还原目标
+    pub fn clear_pre_zhudong_restore(&self, app: &str) -> Result<()> {
+        let _guard = self.lock.lock_recover();
+        let mut data = self.read_persisted().unwrap_or_default();
+        if data.pre_zhudong_restore.remove(app).is_some() {
+            self.write_persisted(&data)?;
+        }
+        Ok(())
     }
 
     fn to_snapshot(&self, data: &PersistedSession) -> ZhudongSessionSnapshot {
@@ -1187,5 +1249,94 @@ mod tests {
             .is_none());
         assert!(!store.snapshot().authenticated);
         assert!(store.load_secrets().unwrap().access_token.is_none());
+    }
+
+    #[test]
+    fn pre_zhudong_restore_is_write_once_clearable_and_survives_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem)));
+
+        store
+            .save_api_key_session(
+                DEFAULT_BASE_URL,
+                500_000,
+                "sk-zhudong-secret-1234567890",
+                Some("deepseek".into()),
+                Some("测试密钥".into()),
+            )
+            .unwrap();
+
+        let provider_target = PreZhudongRestoreTarget::Provider {
+            provider_id: "user-backup-claude-deadbeef".into(),
+        };
+        let overwritten_target = PreZhudongRestoreTarget::Provider {
+            provider_id: "user-backup-claude-99999999".into(),
+        };
+        assert!(store
+            .set_pre_zhudong_restore_if_absent("claude", provider_target.clone())
+            .unwrap());
+        // Second call must NOT overwrite existing restore target (Key A -> Key B switch)
+        assert!(!store
+            .set_pre_zhudong_restore_if_absent("claude", overwritten_target)
+            .unwrap());
+        assert_eq!(
+            store.get_pre_zhudong_restore("claude"),
+            Some(provider_target.clone())
+        );
+
+        let desktop_target = PreZhudongRestoreTarget::DesktopExternal {
+            applied_id: "ext-profile-uuid".into(),
+            normal_mode: Some("3p".into()),
+            threep_mode: Some("3p".into()),
+        };
+        let kimi_target = PreZhudongRestoreTarget::KimiDefaultModel {
+            default_model: "my-provider/kimi-k2".into(),
+        };
+        let hermes_target = PreZhudongRestoreTarget::HermesModel {
+            provider: Some("openrouter".into()),
+            default: Some("anthropic/claude-opus-4-8".into()),
+            base_url: Some("https://openrouter.ai/api/v1".into()),
+        };
+        assert!(store
+            .set_pre_zhudong_restore_if_absent("claude-desktop", desktop_target.clone())
+            .unwrap());
+        assert!(store
+            .set_pre_zhudong_restore_if_absent("kimi", kimi_target.clone())
+            .unwrap());
+        assert!(store
+            .set_pre_zhudong_restore_if_absent("hermes", hermes_target.clone())
+            .unwrap());
+
+        // Logout must clear auth/secrets while preserving all pre_zhudong_restore targets
+        let cleared = store.clear_session().unwrap();
+        assert!(!cleared.authenticated);
+        assert!(store.load_secrets().unwrap().quick_api_key.is_none());
+        assert_eq!(
+            store.get_pre_zhudong_restore("claude"),
+            Some(provider_target)
+        );
+        assert_eq!(
+            store.get_pre_zhudong_restore("claude-desktop"),
+            Some(desktop_target)
+        );
+        assert_eq!(store.get_pre_zhudong_restore("kimi"), Some(kimi_target));
+        assert_eq!(store.get_pre_zhudong_restore("hermes"), Some(hermes_target));
+
+        // Verify persisted JSON contains no secrets
+        let raw_json = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_json.contains("sk-zhudong-secret-1234567890"));
+        assert!(raw_json.contains("user-backup-claude-deadbeef"));
+        assert!(raw_json.contains("desktop_external"));
+        assert!(raw_json.contains("kimi_default_model"));
+        assert!(raw_json.contains("hermes_model"));
+
+        // Clear removes only the requested app entry
+        store.clear_pre_zhudong_restore("claude").unwrap();
+        assert!(store.get_pre_zhudong_restore("claude").is_none());
+        assert!(store.get_pre_zhudong_restore("kimi").is_some());
+        // Clearing an already-absent app is a clean no-op
+        store.clear_pre_zhudong_restore("claude").unwrap();
     }
 }

@@ -251,6 +251,15 @@ impl OpenClawConfigDocument {
         })
     }
 
+    fn parsed_value(&self) -> Result<Value, AppError> {
+        match self.original_source.as_deref() {
+            Some(source) => json5::from_str(source).map_err(|e| {
+                AppError::Config(format!("Failed to parse OpenClaw config as JSON5: {e}"))
+            }),
+            None => Ok(default_openclaw_config_value()),
+        }
+    }
+
     fn set_root_section(&mut self, key: &str, value: &Value) -> Result<(), AppError> {
         let RtJSONValue::JSONObject {
             key_value_pairs,
@@ -315,7 +324,10 @@ impl OpenClawConfigDocument {
 
     fn save(self) -> Result<OpenClawWriteOutcome, AppError> {
         let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
+        self.save_locked()
+    }
 
+    fn save_locked(self) -> Result<OpenClawWriteOutcome, AppError> {
         let current_source = if self.path.exists() {
             Some(fs::read_to_string(&self.path).map_err(|e| AppError::io(&self.path, e))?)
         } else {
@@ -649,7 +661,9 @@ pub fn get_provider(id: &str) -> Result<Option<Value>, AppError> {
 ///
 /// 写入到 `models.providers`
 pub fn set_provider(id: &str, provider_config: Value) -> Result<OpenClawWriteOutcome, AppError> {
-    let mut full_config = read_openclaw_config()?;
+    let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
+    let mut document = OpenClawConfigDocument::load()?;
+    let mut full_config = document.parsed_value()?;
     let root = ensure_object(&mut full_config);
     let models = root.entry("models".to_string()).or_insert_with(|| {
         json!({
@@ -668,12 +682,15 @@ pub fn set_provider(id: &str, provider_config: Value) -> Result<OpenClawWriteOut
             "providers": {}
         })
     });
-    write_root_section("models", &models_value)
+    document.set_root_section("models", &models_value)?;
+    document.save_locked()
 }
 
 /// 删除供应商配置
 pub fn remove_provider(id: &str) -> Result<OpenClawWriteOutcome, AppError> {
-    let mut config = read_openclaw_config()?;
+    let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
+    let mut document = OpenClawConfigDocument::load()?;
+    let mut config = document.parsed_value()?;
     let mut removed = false;
 
     if let Some(providers) = config
@@ -694,7 +711,8 @@ pub fn remove_provider(id: &str) -> Result<OpenClawWriteOutcome, AppError> {
             "providers": {}
         })
     });
-    write_root_section("models", &models_value)
+    document.set_root_section("models", &models_value)?;
+    document.save_locked()
 }
 
 // ============================================================================
@@ -1114,6 +1132,33 @@ mod tests {
             let written = fs::read_to_string(get_openclaw_config_path()).unwrap();
             assert!(written.ends_with("}\n// 手动维护"));
             assert!(read_openclaw_config().is_ok());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn concurrent_provider_updates_serialize_without_lost_writes() {
+        let source = "{\n  models: {\n    mode: 'merge',\n    providers: {},\n  },\n}\n";
+
+        with_test_paths(source, |_| {
+            let handles: Vec<_> = (0..6)
+                .map(|idx| {
+                    std::thread::spawn(move || {
+                        let id = format!("p-{idx}");
+                        set_provider(&id, json!({ "api": "openai-completions" })).unwrap();
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            let providers = get_providers().unwrap();
+            assert_eq!(providers.len(), 6);
+            for idx in 0..6 {
+                assert!(providers.contains_key(&format!("p-{idx}")));
+            }
         });
     }
 }

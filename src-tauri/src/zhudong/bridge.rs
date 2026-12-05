@@ -6,10 +6,12 @@
 //! - 幂等原地更新（`zhudong-tok-{id}` / `zhudong-quick-{app}`），避免重复卡片
 //! - 一键激活、可选开启本地路由（跨协议调用）、一键切回官方账号，并统一刷新托盘与广播 `provider-switched`
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 use crate::app_config::AppType;
@@ -18,11 +20,15 @@ use crate::database::{
     is_official_seed_id, CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID, CODEX_OFFICIAL_PROVIDER_ID,
     GROKBUILD_OFFICIAL_PROVIDER_ID,
 };
-use crate::provider::{ClaudeDesktopMode, ClaudeDesktopModelRoute, Provider, ProviderMeta};
+use crate::live::project::claude::{ClaudeProjection, PROXY_TOKEN_PLACEHOLDER};
+use crate::provider::{
+    ClaudeDesktopMode, ClaudeDesktopModelRoute, OpenCodeConfigFormat, Provider, ProviderMeta,
+};
 use crate::services::provider::provider_exists_in_live_config;
 use crate::services::ProviderService;
 use crate::store::AppState;
 
+use super::store::{PreZhudongRestoreTarget, ZhudongStore};
 use super::types::{
     deterministic_provider_id, normalize_api_key, ZhudongAppSyncStatus, ZhudongBridgedProvider,
     ZhudongInjectRequest, ZhudongInjectResult,
@@ -33,6 +39,8 @@ const GEMINI_OFFICIAL_SEED_ID: &str = "gemini-official";
 const AGY_OFFICIAL_SEED_ID: &str = "agy-official";
 const KIMI_DEFAULT_CONTEXT_SIZE: u64 = 131_072;
 const ZHUDONG_GROUP_TAG_PREFIX: &str = "[zhudong-group:";
+const USER_BACKUP_ID_PREFIX: &str = "user-backup-";
+const USER_BACKUP_NOTES: &str = "诛冬AI管家在切换前自动备份的原有本地配置（可在专家模式随时切回）";
 
 /// 默认巡检的核心应用清单（不含仅由 Qoder 页单独编辑的 Qoder）
 pub const DEFAULT_SYNC_APPS: &[&str] = &[
@@ -129,22 +137,21 @@ pub fn endpoint_for_app(base_url: &str, app_type: &AppType, api_format: &str) ->
                 format!("{root}/v1")
             }
         }
-        AppType::OpenClaw
-        | AppType::Hermes
-        | AppType::Pi
-        | AppType::Omp
-        | AppType::Mcode
-        | AppType::Dsh
-        | AppType::Kimi
-        | AppType::Copilot
-        | AppType::ZCode => {
+        AppType::OpenClaw | AppType::Pi | AppType::Omp | AppType::Kimi => {
             if api_format == "anthropic" || api_format == "gemini_native" {
                 root.to_string()
             } else {
                 format!("{root}/v1")
             }
         }
-        AppType::Codex | AppType::GrokBuild => {
+        // Dsh / Mcode / Copilot / Hermes / ZCode 在 gemini_native 下回退到 OpenAI 兼容格式，需保留 `/v1`
+        AppType::Dsh
+        | AppType::Mcode
+        | AppType::Copilot
+        | AppType::Hermes
+        | AppType::ZCode
+        | AppType::Codex
+        | AppType::GrokBuild => {
             if api_format == "anthropic" {
                 root.to_string()
             } else {
@@ -184,7 +191,20 @@ fn host_of_url(raw: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
+fn is_zhudong_managed_provider(provider: &Provider) -> bool {
+    if provider.id.starts_with(USER_BACKUP_ID_PREFIX) {
+        return false;
+    }
+    provider.id.starts_with("zhudong-")
+        || provider.notes.as_deref().is_some_and(|n| {
+            n.contains(ZHUDONG_GROUP_TAG_PREFIX) || n.contains("由诛冬AI管家自动桥接")
+        })
+}
+
 fn is_zhudong_provider(app_type: &AppType, provider: &Provider, base_host: Option<&str>) -> bool {
+    if provider.id.starts_with(USER_BACKUP_ID_PREFIX) {
+        return false;
+    }
     if provider.id.starts_with("zhudong-") {
         return true;
     }
@@ -598,7 +618,10 @@ requires_openai_auth = true\n"
         }
 
         AppType::GrokBuild => {
-            let model_toml = toml_edit::Value::from(primary_model.as_str()).to_string();
+            let clean_primary_model = primary_model.trim();
+            let profile_key = format!("zhudong-{clean_primary_model}");
+            let profile_key_toml = toml_edit::Value::from(profile_key.as_str()).to_string();
+            let model_toml = toml_edit::Value::from(clean_primary_model).to_string();
             let name_toml = toml_edit::Value::from(provider_name.as_str()).to_string();
             let endpoint_toml = toml_edit::Value::from(endpoint.as_str()).to_string();
             let key_toml = toml_edit::Value::from(api_key.as_str()).to_string();
@@ -616,7 +639,7 @@ requires_openai_auth = true\n"
             let backend_toml = toml_edit::Value::from(api_backend).to_string();
             json!({
                 "config": format!(
-                    "[models]\ndefault = {model_toml}\n\n[model.{model_toml}]\nmodel = {model_toml}\nbase_url = {endpoint_toml}\nname = {name_toml}\napi_key = {key_toml}\napi_backend = {backend_toml}\ncontext_window = {}\n",
+                    "[models]\ndefault = {profile_key_toml}\n\n[model.{profile_key_toml}]\nmodel = {model_toml}\nbase_url = {endpoint_toml}\nname = {name_toml}\napi_key = {key_toml}\napi_backend = {backend_toml}\ncontext_window = {}\n",
                     crate::grok_config::DEFAULT_CONTEXT_WINDOW,
                 )
             })
@@ -1017,10 +1040,941 @@ pub async fn notify_provider_switched(
     }
 }
 
+struct UserBackupCandidate {
+    backup_id: String,
+    name: String,
+    settings_config: Value,
+    meta: Option<ProviderMeta>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+fn deterministic_backup_id(app: &str, fingerprint: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(app.as_bytes());
+    hasher.update(b":");
+    hasher.update(fingerprint.as_bytes());
+    let digest = hasher.finalize();
+    let hex8 = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    format!("{USER_BACKUP_ID_PREFIX}{app}-{hex8}")
+}
+
+fn backup_card_name(app_type: &AppType, base_url: Option<&str>) -> String {
+    if let Some(host) = base_url.and_then(host_of_url) {
+        format!("原配置备份 ({host})")
+    } else {
+        format!("原配置备份 ({})", app_type.display_name())
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn normalize_url_for_cmp(url: Option<&str>) -> String {
+    url.unwrap_or("").trim().trim_end_matches('/').to_string()
+}
+
+fn json_non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn json_is_truthy(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(num)) => num.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
+fn merge_existing_provider_fields(app_type: &AppType, existing: &Provider, updated: &mut Provider) {
+    updated.created_at = existing.created_at;
+    updated.sort_index = existing.sort_index;
+    updated.in_failover_queue = existing.in_failover_queue;
+
+    let new_meta = updated.meta.take().unwrap_or_default();
+    let merged_meta = match existing.meta.clone() {
+        Some(mut prev) => {
+            prev.api_format = new_meta.api_format;
+            if matches!(app_type, AppType::ClaudeDesktop) {
+                prev.claude_desktop_mode = new_meta.claude_desktop_mode;
+                prev.claude_desktop_model_routes = new_meta.claude_desktop_model_routes;
+            }
+            if prev.common_config_enabled.is_none() {
+                prev.common_config_enabled = new_meta.common_config_enabled;
+            }
+            prev
+        }
+        None => new_meta,
+    };
+    updated.meta = Some(merged_meta);
+}
+
+fn user_backup_row_matches(
+    app_type: &AppType,
+    provider: &Provider,
+    candidate: &UserBackupCandidate,
+) -> bool {
+    if let Some(expected_key) = candidate
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (row_base, row_key) = provider.resolve_usage_credentials(app_type);
+        return row_key.trim() == expected_key
+            && normalize_url_for_cmp(Some(&row_base))
+                == normalize_url_for_cmp(candidate.base_url.as_deref());
+    }
+    if matches!(app_type, AppType::Claude) {
+        return ClaudeProjection::of(&provider.settings_config)
+            == ClaudeProjection::of(&candidate.settings_config);
+    }
+    provider.settings_config == candidate.settings_config
+}
+
+fn upsert_user_backup_card(
+    state: &AppState,
+    app_type: &AppType,
+    candidate: UserBackupCandidate,
+) -> Result<String, String> {
+    let existing_rows = state
+        .db
+        .get_provider_rows(app_type)
+        .map_err(|e| e.to_string())?
+        .readable;
+    let current_id = ProviderService::current(state, app_type.clone())
+        .ok()
+        .filter(|id| !id.is_empty());
+
+    // 优先复用当前正在使用的非诛冬、非官方卡片（免生成重复备份卡）
+    if let Some(cur_id) = current_id.as_deref() {
+        if let Some(cur_provider) = existing_rows.get(cur_id) {
+            if !is_zhudong_managed_provider(cur_provider)
+                && !is_official_provider_entry(app_type, cur_id, cur_provider)
+                && user_backup_row_matches(app_type, cur_provider, &candidate)
+            {
+                return Ok(cur_id.to_string());
+            }
+        }
+    }
+
+    // 命中同确定性 backup_id：仅在内容变化时原地刷新
+    if let Some(existing) = existing_rows.get(&candidate.backup_id) {
+        if !is_zhudong_managed_provider(existing)
+            && !is_official_provider_entry(app_type, &existing.id, existing)
+        {
+            if existing.settings_config != candidate.settings_config {
+                let mut updated = existing.clone();
+                updated.settings_config = candidate.settings_config;
+                if candidate.meta.is_some() {
+                    updated.meta = candidate.meta;
+                }
+                state
+                    .db
+                    .save_provider(app_type, &updated)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(candidate.backup_id);
+        }
+    }
+
+    // 命中任意已有的非诛冬、非官方卡片（同密钥 + 同网关）时直接复用
+    for (id, provider) in &existing_rows {
+        if is_zhudong_managed_provider(provider)
+            || is_official_provider_entry(app_type, id, provider)
+        {
+            continue;
+        }
+        if user_backup_row_matches(app_type, provider, &candidate) {
+            return Ok(id.clone());
+        }
+    }
+
+    let mut card = Provider::with_id(
+        candidate.backup_id.clone(),
+        candidate.name,
+        candidate.settings_config,
+        None,
+    );
+    card.category = Some("custom".to_string());
+    card.notes = Some(USER_BACKUP_NOTES.to_string());
+    card.meta = candidate.meta;
+    state
+        .db
+        .save_provider(app_type, &card)
+        .map_err(|e| e.to_string())?;
+    log::info!(
+        "[ZhudongBridge] 已自动备份用户原有本地配置: app={}, backup_id={}",
+        app_type.as_str(),
+        card.id
+    );
+    Ok(card.id)
+}
+
+fn backup_claude_live(state: &AppState, store: &ZhudongStore, base_host: Option<&str>) -> bool {
+    let Ok(live) = crate::services::provider::read_live_settings(AppType::Claude) else {
+        return false;
+    };
+    let mut proj = ClaudeProjection::of(&live);
+    proj.env
+        .retain(|_, v| !v.as_str().is_some_and(|s| s.trim().is_empty()));
+    proj.exclusive
+        .retain(|_, v| !v.as_str().is_some_and(|s| s.trim().is_empty()));
+
+    for key in [
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+    ] {
+        if proj.env.get(key).and_then(Value::as_str) == Some(PROXY_TOKEN_PLACEHOLDER) {
+            return false;
+        }
+    }
+
+    let gw_base_url = json_non_empty_str(proj.env.get("ANTHROPIC_BASE_URL"))
+        .or_else(|| json_non_empty_str(proj.top.get("apiBaseUrl")));
+    if gw_base_url
+        .as_deref()
+        .and_then(host_of_url)
+        .is_some_and(|h| base_host.is_some_and(|target| h == target))
+    {
+        return false;
+    }
+
+    let api_key = json_non_empty_str(proj.env.get("ANTHROPIC_AUTH_TOKEN"))
+        .or_else(|| json_non_empty_str(proj.env.get("ANTHROPIC_API_KEY")))
+        .or_else(|| json_non_empty_str(proj.env.get("AWS_BEARER_TOKEN_BEDROCK")))
+        .or_else(|| json_non_empty_str(proj.top.get("apiKey")));
+    let has_top_credential = [
+        "apiKeyHelper",
+        "apiBaseUrl",
+        "apiKey",
+        "awsAuthRefresh",
+        "awsCredentialExport",
+        "gcpAuthRefresh",
+    ]
+    .iter()
+    .any(|k| json_non_empty_str(proj.top.get(*k)).is_some());
+    let has_cloud_env = proj.env.iter().any(|(k, v)| {
+        (k.starts_with("AWS_")
+            || k.starts_with("VERTEX_REGION_")
+            || matches!(
+                k.as_str(),
+                "CLOUD_ML_REGION" | "GOOGLE_APPLICATION_CREDENTIALS"
+            ))
+            && json_non_empty_str(Some(v)).is_some()
+    });
+    let has_protocol_selector = crate::live::floor::CLAUDE_PROTOCOL_SELECTORS
+        .iter()
+        .any(|k| json_is_truthy(proj.env.get(*k)));
+
+    if gw_base_url.is_none()
+        && api_key.is_none()
+        && !has_top_credential
+        && !has_cloud_env
+        && !has_protocol_selector
+    {
+        return false;
+    }
+
+    let settings_config = crate::live::project::claude::store_into_row(&json!({}), &proj);
+    let fingerprint = match (gw_base_url.as_deref(), api_key.as_deref()) {
+        (Some(u), Some(k)) => format!("{u}|{k}"),
+        (Some(u), None) => format!("{u}|{settings_config}"),
+        (None, Some(k)) => format!("|{k}"),
+        (None, None) => settings_config.to_string(),
+    };
+    let backup_id = deterministic_backup_id(AppType::Claude.as_str(), &fingerprint);
+    let name = backup_card_name(&AppType::Claude, gw_base_url.as_deref());
+    let candidate = UserBackupCandidate {
+        backup_id,
+        name,
+        settings_config,
+        meta: None,
+        base_url: gw_base_url,
+        api_key,
+    };
+    match upsert_user_backup_card(state, &AppType::Claude, candidate) {
+        Ok(provider_id) => {
+            if let Err(err) = store.set_pre_zhudong_restore_if_absent(
+                AppType::Claude.as_str(),
+                PreZhudongRestoreTarget::Provider { provider_id },
+            ) {
+                log::warn!("[ZhudongBridge] 记录 Claude 还原目标失败: {err}");
+            }
+            true
+        }
+        Err(err) => {
+            log::warn!("[ZhudongBridge] 备份 Claude 本地配置失败: {err}");
+            false
+        }
+    }
+}
+
+fn backup_codex_live(state: &AppState, store: &ZhudongStore, base_host: Option<&str>) -> bool {
+    let Ok(live) = crate::codex_config::read_codex_live_settings() else {
+        return false;
+    };
+    let config_text = live.get("config").and_then(Value::as_str).unwrap_or("");
+    if config_text.trim().is_empty() {
+        return false;
+    }
+    let auth_val = live.get("auth");
+    if auth_val
+        .and_then(crate::codex_config::extract_codex_auth_api_key)
+        .as_deref()
+        == Some(PROXY_TOKEN_PLACEHOLDER)
+        || crate::codex_config::extract_codex_experimental_bearer_token(config_text).as_deref()
+            == Some(PROXY_TOKEN_PLACEHOLDER)
+        || crate::codex_config::codex_config_has_official_proxy_route(config_text)
+        || crate::services::provider::codex_direct::routes_official_to_proxy(&state.db, config_text)
+    {
+        return false;
+    }
+
+    let Ok(doc) = config_text.parse::<toml::Value>() else {
+        return false;
+    };
+    let active_table_base_url = doc
+        .get("model_provider")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|active| {
+            doc.get("model_providers")?
+                .get(active)?
+                .get("base_url")?
+                .as_str()
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let top_base_url = doc
+        .get("openai_base_url")
+        .or_else(|| doc.get("base_url"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(gw_base_url) = active_table_base_url.or(top_base_url) else {
+        return false;
+    };
+    let Some(host) = host_of_url(gw_base_url) else {
+        return false;
+    };
+    if base_host.is_some_and(|target| host == target) || is_loopback_host(&host) {
+        return false;
+    }
+
+    let clean_auth_key = auth_val
+        .filter(|auth| !crate::codex_config::codex_auth_has_credential_login_material(auth))
+        .and_then(crate::codex_config::extract_codex_auth_api_key)
+        .filter(|k| k != PROXY_TOKEN_PLACEHOLDER);
+    let bearer_token = crate::codex_config::extract_codex_experimental_bearer_token(config_text)
+        .filter(|k| k != PROXY_TOKEN_PLACEHOLDER);
+
+    let auth_json = match clean_auth_key.as_deref() {
+        Some(key) => json!({ "OPENAI_API_KEY": key }),
+        None => json!({}),
+    };
+    let settings_config = json!({
+        "auth": auth_json,
+        "config": config_text,
+    });
+    if crate::codex_config::validate_config_toml(config_text).is_err() {
+        return false;
+    }
+
+    let effective_key = clean_auth_key.or(bearer_token);
+    let fingerprint = match effective_key.as_deref() {
+        Some(k) => format!("{gw_base_url}|{k}"),
+        None => format!("{gw_base_url}|{config_text}"),
+    };
+    let backup_id = deterministic_backup_id(AppType::Codex.as_str(), &fingerprint);
+    let name = backup_card_name(&AppType::Codex, Some(gw_base_url));
+    let mut check_provider = Provider::with_id(
+        backup_id.clone(),
+        name.clone(),
+        settings_config.clone(),
+        None,
+    );
+    check_provider.category = Some("custom".to_string());
+    if let Err(err) = crate::services::provider::codex_direct::preflight(&state.db, &check_provider)
+    {
+        log::warn!("[ZhudongBridge] 跳过未通过预检的 Codex 本地配置备份: {err}");
+        return false;
+    }
+
+    let candidate = UserBackupCandidate {
+        backup_id,
+        name,
+        settings_config,
+        meta: None,
+        base_url: Some(gw_base_url.to_string()),
+        api_key: effective_key,
+    };
+    match upsert_user_backup_card(state, &AppType::Codex, candidate) {
+        Ok(provider_id) => {
+            if let Err(err) = store.set_pre_zhudong_restore_if_absent(
+                AppType::Codex.as_str(),
+                PreZhudongRestoreTarget::Provider { provider_id },
+            ) {
+                log::warn!("[ZhudongBridge] 记录 Codex 还原目标失败: {err}");
+            }
+            true
+        }
+        Err(err) => {
+            log::warn!("[ZhudongBridge] 备份 Codex 本地配置失败: {err}");
+            false
+        }
+    }
+}
+
+fn backup_gemini_live(state: &AppState, store: &ZhudongStore, base_host: Option<&str>) -> bool {
+    let Ok(raw_env) = crate::gemini_config::read_gemini_env() else {
+        return false;
+    };
+    let floor_env: BTreeMap<String, String> = raw_env
+        .into_iter()
+        .filter(|(k, v)| crate::live::floor::gemini_floor_env(k) && !v.trim().is_empty())
+        .map(|(k, v)| (k, v.trim().to_string()))
+        .collect();
+
+    let has_third_party = [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ]
+    .iter()
+    .any(|k| floor_env.contains_key(*k));
+    if !has_third_party {
+        return false;
+    }
+    if floor_env.get("GEMINI_API_KEY").map(String::as_str) == Some(PROXY_TOKEN_PLACEHOLDER)
+        || floor_env.get("GOOGLE_API_KEY").map(String::as_str) == Some(PROXY_TOKEN_PLACEHOLDER)
+    {
+        return false;
+    }
+    let gw_base_url = floor_env.get("GOOGLE_GEMINI_BASE_URL").cloned();
+    if gw_base_url
+        .as_deref()
+        .and_then(host_of_url)
+        .is_some_and(|h| base_host.is_some_and(|target| h == target))
+    {
+        return false;
+    }
+
+    let model_name = {
+        let settings_path = crate::gemini_config::get_gemini_settings_path();
+        if settings_path.exists() {
+            crate::config::read_json_file::<Value>(&settings_path)
+                .ok()
+                .and_then(|v| json_non_empty_str(v.pointer("/model/name")))
+        } else {
+            None
+        }
+    };
+    let env_json: Map<String, Value> = floor_env
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    let settings_config = match model_name {
+        Some(name) => json!({ "env": env_json, "config": { "model": { "name": name } } }),
+        None => json!({ "env": env_json }),
+    };
+    if crate::gemini_config::validate_gemini_settings(&settings_config).is_err() {
+        return false;
+    }
+
+    let api_key = floor_env
+        .get("GEMINI_API_KEY")
+        .or_else(|| floor_env.get("GOOGLE_API_KEY"))
+        .cloned();
+    let fingerprint = match (gw_base_url.as_deref(), api_key.as_deref()) {
+        (Some(u), Some(k)) => format!("{u}|{k}"),
+        (Some(u), None) => format!("{u}|{settings_config}"),
+        (None, Some(k)) => format!("|{k}"),
+        (None, None) => settings_config.to_string(),
+    };
+    let backup_id = deterministic_backup_id(AppType::Gemini.as_str(), &fingerprint);
+    let name = backup_card_name(&AppType::Gemini, gw_base_url.as_deref());
+    let strict_ok = crate::gemini_config::validate_gemini_settings_strict(&settings_config).is_ok();
+    let candidate = UserBackupCandidate {
+        backup_id,
+        name,
+        settings_config,
+        meta: None,
+        base_url: gw_base_url,
+        api_key,
+    };
+    match upsert_user_backup_card(state, &AppType::Gemini, candidate) {
+        Ok(provider_id) => {
+            if strict_ok {
+                if let Err(err) = store.set_pre_zhudong_restore_if_absent(
+                    AppType::Gemini.as_str(),
+                    PreZhudongRestoreTarget::Provider { provider_id },
+                ) {
+                    log::warn!("[ZhudongBridge] 记录 Gemini 还原目标失败: {err}");
+                }
+            }
+            true
+        }
+        Err(err) => {
+            log::warn!("[ZhudongBridge] 备份 Gemini 本地配置失败: {err}");
+            false
+        }
+    }
+}
+
+fn build_claude_desktop_backup_card(
+    base_url: &str,
+    api_key: &str,
+    models: &[String],
+) -> Option<UserBackupCandidate> {
+    let base_url = base_url.trim();
+    let api_key = api_key.trim();
+    if base_url.is_empty()
+        || api_key.is_empty()
+        || api_key == PROXY_TOKEN_PLACEHOLDER
+        || base_url.contains("/claude-desktop")
+    {
+        return None;
+    }
+    let clean_models: Vec<String> = models
+        .iter()
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut env = Map::new();
+    env.insert("ANTHROPIC_BASE_URL".into(), json!(base_url));
+    env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(api_key));
+    if let Some(first) = clean_models.first() {
+        env.insert("ANTHROPIC_MODEL".into(), json!(first));
+    }
+    let settings_config = json!({ "env": env });
+
+    let mut meta = ProviderMeta {
+        api_format: Some("anthropic".to_string()),
+        ..Default::default()
+    };
+    if clean_models.iter().all(|m| is_claude_safe_model_id(m)) {
+        meta.claude_desktop_mode = Some(ClaudeDesktopMode::Direct);
+        meta.claude_desktop_model_routes = clean_models
+            .iter()
+            .map(|m| {
+                (
+                    m.clone(),
+                    ClaudeDesktopModelRoute {
+                        model: m.clone(),
+                        label_override: None,
+                        supports_1m: None,
+                    },
+                )
+            })
+            .collect();
+    } else {
+        meta.claude_desktop_mode = Some(ClaudeDesktopMode::Proxy);
+        let primary = clean_models
+            .first()
+            .map(String::as_str)
+            .unwrap_or("claude-sonnet-5-5");
+        let mut routes = HashMap::new();
+        for route in DEFAULT_PROXY_ROUTES {
+            routes.insert(
+                route.route_id.to_string(),
+                ClaudeDesktopModelRoute {
+                    model: primary.to_string(),
+                    label_override: Some(primary.to_string()),
+                    supports_1m: None,
+                },
+            );
+        }
+        meta.claude_desktop_model_routes = routes;
+    }
+
+    let fingerprint = format!("{base_url}|{api_key}");
+    let backup_id = deterministic_backup_id(AppType::ClaudeDesktop.as_str(), &fingerprint);
+    let name = backup_card_name(&AppType::ClaudeDesktop, Some(base_url));
+    let mut check_provider = Provider::with_id(
+        backup_id.clone(),
+        name.clone(),
+        settings_config.clone(),
+        None,
+    );
+    check_provider.category = Some("custom".to_string());
+    check_provider.meta = Some(meta.clone());
+    if let Err(err) = crate::claude_desktop_config::validate_provider(&check_provider) {
+        log::warn!("[ZhudongBridge] 跳过未通过校验的 Claude Desktop 备份快照: {err}");
+        return None;
+    }
+    Some(UserBackupCandidate {
+        backup_id,
+        name,
+        settings_config,
+        meta: Some(meta),
+        base_url: Some(base_url.to_string()),
+        api_key: Some(api_key.to_string()),
+    })
+}
+
+fn backup_claude_desktop_live(
+    state: &AppState,
+    store: &ZhudongStore,
+    base_host: Option<&str>,
+) -> bool {
+    let snap = match crate::claude_desktop_config::read_live_external_snapshot() {
+        Ok(Some(snap)) => snap,
+        Ok(None) => return false,
+        Err(err) => {
+            log::debug!("[ZhudongBridge] 读取 Claude Desktop live 快照跳过: {err}");
+            return false;
+        }
+    };
+
+    let mut backed_up = false;
+    let is_zhudong_url = |url: Option<&str>| {
+        url.and_then(host_of_url)
+            .is_some_and(|h| base_host.is_some_and(|target| h == target))
+    };
+
+    // Case 1: 外部自定义 profile（applied_id != PROFILE_ID）
+    if snap.applied_is_external_profile {
+        if let Some(applied_id) = snap
+            .applied_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_zhudong_url(snap.active_base_url.as_deref()) {
+                let target = PreZhudongRestoreTarget::DesktopExternal {
+                    applied_id: applied_id.to_string(),
+                    normal_mode: snap.normal_deployment_mode.clone(),
+                    threep_mode: snap.threep_deployment_mode.clone(),
+                };
+                if let Err(err) =
+                    store.set_pre_zhudong_restore_if_absent(AppType::ClaudeDesktop.as_str(), target)
+                {
+                    log::warn!("[ZhudongBridge] 记录 Claude Desktop 外部还原目标失败: {err}");
+                }
+                backed_up = true;
+
+                // 同步存一份 SQLite 兜底卡片
+                if let (Some(url), Some(key)) = (
+                    snap.active_base_url.as_deref(),
+                    snap.active_api_key.as_deref(),
+                ) {
+                    if let Some(candidate) =
+                        build_claude_desktop_backup_card(url, key, &snap.active_models)
+                    {
+                        if let Err(err) =
+                            upsert_user_backup_card(state, &AppType::ClaudeDesktop, candidate)
+                        {
+                            log::warn!(
+                                "[ZhudongBridge] 保存 Claude Desktop 外部配置兜底卡片失败: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    } else if let (Some(url), Some(key)) = (
+        snap.active_base_url.as_deref(),
+        snap.active_api_key.as_deref(),
+    ) {
+        // Case 3: 非外部 profile，但当前 live profile 带有非诛冬第三方密钥
+        if !is_zhudong_url(Some(url)) {
+            if let Some(candidate) = build_claude_desktop_backup_card(url, key, &snap.active_models)
+            {
+                match upsert_user_backup_card(state, &AppType::ClaudeDesktop, candidate) {
+                    Ok(provider_id) => {
+                        let _ = store.set_pre_zhudong_restore_if_absent(
+                            AppType::ClaudeDesktop.as_str(),
+                            PreZhudongRestoreTarget::Provider { provider_id },
+                        );
+                        backed_up = true;
+                    }
+                    Err(err) => {
+                        log::warn!("[ZhudongBridge] 保存 Claude Desktop 备份卡片失败: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: 旧版企业网关凭据（非诛冬、非代理占位符）
+    if let (Some(url), Some(key)) = (
+        snap.legacy_enterprise_base_url.as_deref(),
+        snap.legacy_enterprise_api_key.as_deref(),
+    ) {
+        if !is_zhudong_url(Some(url)) {
+            if let Some(candidate) = build_claude_desktop_backup_card(url, key, &snap.active_models)
+            {
+                match upsert_user_backup_card(state, &AppType::ClaudeDesktop, candidate) {
+                    Ok(provider_id) => {
+                        let _ = store.set_pre_zhudong_restore_if_absent(
+                            AppType::ClaudeDesktop.as_str(),
+                            PreZhudongRestoreTarget::Provider { provider_id },
+                        );
+                        backed_up = true;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "[ZhudongBridge] 保存 Claude Desktop 旧版企业网关备份卡片失败: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    backed_up
+}
+
+fn backup_grokbuild_live(state: &AppState, store: &ZhudongStore, base_host: Option<&str>) -> bool {
+    let Ok(mut settings) = crate::grok_config::read_grok_live_settings() else {
+        return false;
+    };
+    let config_text = settings
+        .get("config")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if crate::grok_config::is_official_live_config(&config_text)
+        || crate::grok_config::has_proxy_placeholder(&config_text, PROXY_TOKEN_PLACEHOLDER)
+    {
+        return false;
+    }
+    let Some(model_cfg) = crate::grok_config::extract_model_config(&config_text) else {
+        return false;
+    };
+    if model_cfg.api_key.as_deref() == Some(PROXY_TOKEN_PLACEHOLDER) {
+        return false;
+    }
+    if host_of_url(&model_cfg.base_url).is_some_and(|h| base_host.is_some_and(|target| h == target))
+    {
+        return false;
+    }
+    if crate::grok_config::strip_grok_mcp_servers_from_settings(&mut settings).is_err() {
+        return false;
+    }
+    let clean_toml = settings.get("config").and_then(Value::as_str).unwrap_or("");
+    if crate::grok_config::validate_config_toml(clean_toml).is_err() {
+        return false;
+    }
+
+    let fingerprint = match model_cfg.api_key.as_deref() {
+        Some(k) => format!("{}|{k}", model_cfg.base_url),
+        None => format!("{}|{clean_toml}", model_cfg.base_url),
+    };
+    let backup_id = deterministic_backup_id(AppType::GrokBuild.as_str(), &fingerprint);
+    let name = backup_card_name(&AppType::GrokBuild, Some(&model_cfg.base_url));
+    let candidate = UserBackupCandidate {
+        backup_id,
+        name,
+        settings_config: settings,
+        meta: None,
+        base_url: Some(model_cfg.base_url),
+        api_key: model_cfg.api_key,
+    };
+    match upsert_user_backup_card(state, &AppType::GrokBuild, candidate) {
+        Ok(provider_id) => {
+            if let Err(err) = store.set_pre_zhudong_restore_if_absent(
+                AppType::GrokBuild.as_str(),
+                PreZhudongRestoreTarget::Provider { provider_id },
+            ) {
+                log::warn!("[ZhudongBridge] 记录 Grok Build 还原目标失败: {err}");
+            }
+            true
+        }
+        Err(err) => {
+            log::warn!("[ZhudongBridge] 备份 Grok Build 本地配置失败: {err}");
+            false
+        }
+    }
+}
+
+fn backup_agy_live(state: &AppState, store: &ZhudongStore, base_host: Option<&str>) -> bool {
+    let Ok(Some(settings)) = crate::agy_config::read_gateway_settings_including_disabled() else {
+        return false;
+    };
+    let env = settings.get("env").and_then(Value::as_object);
+    let Some(api_key) = json_non_empty_str(env.and_then(|e| e.get("GEMINI_API_KEY"))) else {
+        return false;
+    };
+    let Some(gw_base_url) = json_non_empty_str(env.and_then(|e| e.get("GOOGLE_GEMINI_BASE_URL")))
+    else {
+        return false;
+    };
+    if api_key == PROXY_TOKEN_PLACEHOLDER {
+        return false;
+    }
+    if host_of_url(&gw_base_url).is_some_and(|h| base_host.is_some_and(|target| h == target)) {
+        return false;
+    }
+    if crate::gemini_config::validate_gemini_settings(&settings).is_err() {
+        return false;
+    }
+
+    let fingerprint = format!("{gw_base_url}|{api_key}");
+    let backup_id = deterministic_backup_id(AppType::Agy.as_str(), &fingerprint);
+    let name = backup_card_name(&AppType::Agy, Some(&gw_base_url));
+    let mut check_provider =
+        Provider::with_id(backup_id.clone(), name.clone(), settings.clone(), None);
+    check_provider.category = Some("custom".to_string());
+    if crate::services::provider::agy_direct::projection(&check_provider).is_err() {
+        return false;
+    }
+
+    let candidate = UserBackupCandidate {
+        backup_id,
+        name,
+        settings_config: settings,
+        meta: None,
+        base_url: Some(gw_base_url),
+        api_key: Some(api_key),
+    };
+    match upsert_user_backup_card(state, &AppType::Agy, candidate) {
+        Ok(provider_id) => {
+            if let Err(err) = store.set_pre_zhudong_restore_if_absent(
+                AppType::Agy.as_str(),
+                PreZhudongRestoreTarget::Provider { provider_id },
+            ) {
+                log::warn!("[ZhudongBridge] 记录 Antigravity 还原目标失败: {err}");
+            }
+            true
+        }
+        Err(err) => {
+            log::warn!("[ZhudongBridge] 备份 Antigravity 本地配置失败: {err}");
+            false
+        }
+    }
+}
+
+fn backup_hermes_live(store: &ZhudongStore) {
+    let Ok(Some(model_cfg)) = crate::hermes_config::get_model_config() else {
+        return;
+    };
+    if model_cfg
+        .provider
+        .as_deref()
+        .is_some_and(|p| p.starts_with("zhudong-"))
+    {
+        return;
+    }
+    if model_cfg.provider.is_none() && model_cfg.default.is_none() && model_cfg.base_url.is_none() {
+        return;
+    }
+    let target = PreZhudongRestoreTarget::HermesModel {
+        provider: model_cfg.provider,
+        default: model_cfg.default,
+        base_url: model_cfg.base_url,
+    };
+    if let Err(err) = store.set_pre_zhudong_restore_if_absent(AppType::Hermes.as_str(), target) {
+        log::warn!("[ZhudongBridge] 记录 Hermes 原有默认模型失败: {err}");
+    }
+}
+
+fn backup_kimi_live(store: &ZhudongStore) {
+    let Ok(Some(dm)) = crate::kimi_config::read_default_model() else {
+        return;
+    };
+    let trimmed = dm.trim();
+    if trimmed.is_empty() || trimmed.starts_with("zhudong-") {
+        return;
+    }
+    let target = PreZhudongRestoreTarget::KimiDefaultModel {
+        default_model: trimmed.to_string(),
+    };
+    if let Err(err) = store.set_pre_zhudong_restore_if_absent(AppType::Kimi.as_str(), target) {
+        log::warn!("[ZhudongBridge] 记录 Kimi 原有默认模型失败: {err}");
+    }
+}
+
+/// 在覆盖本地客户端配置前自动备份用户原有的第三方密钥与还原目标。
+///
+/// - 代理模式或 live 含 `PROXY_MANAGED` 占位符时跳过（避免误备份代理契约）
+/// - 即使当前激活卡已是诛冬，若用户在磁盘手动写入了新的非诛冬第三方密钥，仍为其生成 `user-backup-*` 卡片
+/// - `pre_zhudong_restore` 仅在缺失时写入，确保诛冬 Key A -> Key B 切换不覆盖用户原还原目标
+fn backup_live_before_zhudong_inject(
+    state: &AppState,
+    store: &ZhudongStore,
+    app_type: &AppType,
+    base_url: &str,
+) {
+    if app_type.spec().route_mode && crate::mode::current::is_proxy(app_type) {
+        return;
+    }
+    if state.proxy_service.live_has_proxy_placeholder(app_type) {
+        return;
+    }
+
+    let base_host = host_of_url(base_url);
+    let base_host_ref = base_host.as_deref();
+
+    let current_id = ProviderService::current(state, app_type.clone()).unwrap_or_default();
+    let current_provider = if current_id.is_empty() {
+        None
+    } else {
+        state
+            .db
+            .get_provider_by_id(&current_id, app_type)
+            .ok()
+            .flatten()
+    };
+    let current_is_zhudong = current_provider
+        .as_ref()
+        .is_some_and(is_zhudong_managed_provider);
+
+    let live_backed_up = match app_type {
+        AppType::Claude => backup_claude_live(state, store, base_host_ref),
+        AppType::Codex => backup_codex_live(state, store, base_host_ref),
+        AppType::Gemini => backup_gemini_live(state, store, base_host_ref),
+        AppType::ClaudeDesktop => backup_claude_desktop_live(state, store, base_host_ref),
+        AppType::GrokBuild => backup_grokbuild_live(state, store, base_host_ref),
+        AppType::Agy => backup_agy_live(state, store, base_host_ref),
+        AppType::Hermes => {
+            backup_hermes_live(store);
+            return;
+        }
+        AppType::Kimi => {
+            backup_kimi_live(store);
+            return;
+        }
+        _ => return,
+    };
+
+    // 若 live 文件暂缺，但数据库当前激活着一张非诛冬、非官方的卡片，仍记录其为关闭时的还原目标
+    if !live_backed_up && !current_is_zhudong {
+        if let Some(cur) = current_provider {
+            if !is_official_provider_entry(app_type, &cur.id, &cur) {
+                let _ = store.set_pre_zhudong_restore_if_absent(
+                    app_type.as_str(),
+                    PreZhudongRestoreTarget::Provider {
+                        provider_id: cur.id,
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// 向目标应用幂等注入或更新诛冬供应商，按需激活与启用/退出本地路由。
 pub async fn inject_provider(
     app_handle: &AppHandle,
     state: &AppState,
+    store: &Arc<ZhudongStore>,
     base_url: &str,
     request: ZhudongInjectRequest,
     refresh_ui: bool,
@@ -1052,10 +2006,12 @@ pub async fn inject_provider(
         }
     }
 
-    // 1. 在 blocking 线程池内完成 DB 写入与客户端配置落盘
+    // 1. 在 blocking 线程池内完成所有权校验、切前备份、DB 写入与客户端配置落盘
     let state_clone = state.clone();
+    let store_clone = store.clone();
     let app_type_clone = app_type.clone();
     let provider_id_clone = provider_id.clone();
+    let base_url_owned = base_url.to_string();
     let activate = request.activate;
 
     let (mut activated, rollback_desktop_prev) = tauri::async_runtime::spawn_blocking(
@@ -1064,21 +2020,128 @@ pub async fn inject_provider(
                 .db
                 .provider_exists(&provider_id_clone, &app_type_clone)
                 .map_err(|e| e.to_string())?;
-            let mut rollback_desktop_prev: Option<Provider> = None;
-
-            if exists {
-                let existing_row = state_clone
+            let existing_row = if exists {
+                state_clone
                     .db
                     .read_provider(&app_type_clone, &provider_id_clone)
                     .ok()
                     .flatten()
-                    .and_then(Result::ok);
-                let mut updated_provider = provider;
-                if let Some(ref existing) = existing_row {
-                    updated_provider.created_at = existing.created_at;
-                    updated_provider.sort_index = existing.sort_index;
-                    updated_provider.in_failover_queue = existing.in_failover_queue;
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+
+            // 严格所有权校验：绝不覆盖用户自行配置的同名模型/供应商（例如 CodeBuddy 同名模型冲突）
+            if exists {
+                let not_owned = match existing_row.as_ref() {
+                    Some(row) => !is_zhudong_managed_provider(row),
+                    None => !provider_id_clone.starts_with("zhudong-"),
+                };
+                if not_owned {
+                    return Err(format!(
+                        "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
+                    ));
                 }
+            } else if app_type_clone == AppType::Codebuddy
+                && crate::codebuddy_config::provider_key_exists(&provider_id_clone)
+                    .map_err(|e| e.to_string())?
+            {
+                return Err(format!(
+                    "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
+                ));
+            }
+
+            // 激活前自动备份用户原有本地配置与还原目标（所有权校验通过后再执行，拒绝时不污染状态）
+            if activate {
+                backup_live_before_zhudong_inject(
+                    &state_clone,
+                    &store_clone,
+                    &app_type_clone,
+                    &base_url_owned,
+                );
+            }
+
+            let mut updated_provider = provider;
+            if let Some(ref existing) = existing_row {
+                merge_existing_provider_fields(&app_type_clone, existing, &mut updated_provider);
+            }
+
+            // Kimi 激活：原子替换并切换默认模型，避免 ProviderService::update 的 active-default-model 死锁
+            if app_type_clone == AppType::Kimi && activate {
+                let _native_guard = futures::executor::block_on(
+                    state_clone
+                        .proxy_service
+                        .lock_switch_for_app(app_type_clone.as_str()),
+                );
+                crate::kimi_config::validate_provider(
+                    &provider_id_clone,
+                    &updated_provider.settings_config,
+                )
+                .map_err(|e| e.to_string())?;
+                updated_provider
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .live_config_managed = Some(true);
+                crate::kimi_config::replace_and_switch_and_commit(
+                    &provider_id_clone,
+                    updated_provider.settings_config.clone(),
+                    |committed| {
+                        updated_provider.settings_config = committed;
+                        state_clone
+                            .db
+                            .save_provider(&AppType::Kimi, &updated_provider)
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                return Ok((true, None));
+            }
+
+            // Hermes 激活：直写 custom_providers 与默认模型，避开 ProviderService::switch 误清用户 MCP 的副作用
+            if app_type_clone == AppType::Hermes && activate {
+                crate::hermes_config::set_provider(
+                    &provider_id_clone,
+                    updated_provider.settings_config.clone(),
+                )
+                .map_err(|e| e.to_string())?;
+                crate::hermes_config::apply_zhudong_switch_defaults(
+                    &provider_id_clone,
+                    &updated_provider.settings_config,
+                )
+                .map_err(|e| e.to_string())?;
+                updated_provider
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .live_config_managed = Some(true);
+                state_clone
+                    .db
+                    .save_provider(&AppType::Hermes, &updated_provider)
+                    .map_err(|e| e.to_string())?;
+                return Ok((true, None));
+            }
+
+            // OpenCode 激活既有行：直写 opencode.json(c) V1 节点并标记 live_config_managed，
+            // 避开 ProviderService::switch 重投影 MCP 时误删用户已有 MCP 配置
+            if app_type_clone == AppType::OpenCode && exists && activate {
+                crate::opencode_config::set_provider_with_format(
+                    &provider_id_clone,
+                    updated_provider.settings_config.clone(),
+                    OpenCodeConfigFormat::V1,
+                )
+                .map_err(|e| e.to_string())?;
+                updated_provider
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .live_config_managed = Some(true);
+                state_clone
+                    .db
+                    .save_provider(&AppType::OpenCode, &updated_provider)
+                    .map_err(|e| e.to_string())?;
+                return Ok((true, None));
+            }
+
+            let mut rollback_desktop_prev: Option<Provider> = None;
+
+            if exists {
                 // ClaudeDesktop 直连 -> 代理原地升级：若该供应商当前为直连激活态，
                 // ProviderService::update 会因 switch.desktop_needs_routing 拒绝直连写回；
                 // 此处在切换锁内完成校验并仅写 DB 行，随后由外层 enter_with_route 原子切入代理路由。
@@ -1098,6 +2161,24 @@ pub async fn inject_provider(
                         .db
                         .save_provider(&app_type_clone, &updated_provider)
                         .map_err(|e| e.to_string())?;
+                } else if app_type_clone == AppType::Kimi
+                    && !activate
+                    && !provider_exists_in_live_config(&AppType::Kimi, &provider_id_clone)
+                        .unwrap_or(false)
+                {
+                    crate::kimi_config::validate_provider(
+                        &provider_id_clone,
+                        &updated_provider.settings_config,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    updated_provider
+                        .meta
+                        .get_or_insert_with(Default::default)
+                        .live_config_managed = Some(false);
+                    state_clone
+                        .db
+                        .save_provider(&AppType::Kimi, &updated_provider)
+                        .map_err(|e| e.to_string())?;
                 } else {
                     ProviderService::update(
                         &state_clone,
@@ -1108,16 +2189,97 @@ pub async fn inject_provider(
                     .map_err(|e| e.to_string())?;
                 }
             } else if additive {
+                // 修复 Dsh / Mcode 的 DB-vs-live 失同步：磁盘已留存同名 zhudong-* 节点时原地刷新并补库，
+                // 避免 ProviderService::add 报 already exists
+                let stale_dsh_or_mcode = match app_type_clone {
+                    AppType::Dsh => {
+                        provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                            .unwrap_or(false)
+                            || crate::dsh_config::provider_key_exists(&provider_id_clone)
+                                .unwrap_or(false)
+                    }
+                    AppType::Mcode => {
+                        provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                            .unwrap_or(false)
+                            || crate::mcode_config::provider_key_exists(&provider_id_clone)
+                                .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if stale_dsh_or_mcode {
+                    let _native_guard = futures::executor::block_on(
+                        state_clone
+                            .proxy_service
+                            .lock_switch_for_app(app_type_clone.as_str()),
+                    );
+                    updated_provider
+                        .meta
+                        .get_or_insert_with(Default::default)
+                        .live_config_managed = Some(true);
+                    match app_type_clone {
+                        AppType::Dsh => {
+                            crate::dsh_config::validate_provider(
+                                &provider_id_clone,
+                                &updated_provider.settings_config,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if activate {
+                                crate::dsh_config::save_and_commit(
+                                    &provider_id_clone,
+                                    Some(updated_provider.settings_config.clone()),
+                                    false,
+                                    || {
+                                        state_clone
+                                            .db
+                                            .save_provider(&AppType::Dsh, &updated_provider)
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?;
+                            } else {
+                                state_clone
+                                    .db
+                                    .save_provider(&AppType::Dsh, &updated_provider)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        AppType::Mcode => {
+                            crate::mcode_config::validate_provider(
+                                &provider_id_clone,
+                                &updated_provider.settings_config,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if activate {
+                                crate::mcode_config::set_provider(
+                                    &provider_id_clone,
+                                    updated_provider.settings_config.clone(),
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            state_clone
+                                .db
+                                .save_provider(&AppType::Mcode, &updated_provider)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok((activate, None));
+                }
+
                 let add_to_live =
                     activate && !matches!(app_type_clone, AppType::Hermes | AppType::Kimi);
-                ProviderService::add(&state_clone, app_type_clone.clone(), provider, add_to_live)
-                    .map_err(|e| e.to_string())?;
+                ProviderService::add(
+                    &state_clone,
+                    app_type_clone.clone(),
+                    updated_provider,
+                    add_to_live,
+                )
+                .map_err(|e| e.to_string())?;
             } else {
                 // 若稍后要进入代理路由（例如 Claude Desktop 映射卡），先不直接切换以免直连校验拦截
                 ProviderService::add_without_switching(
                     &state_clone,
                     app_type_clone.clone(),
-                    provider,
+                    updated_provider,
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1132,34 +2294,45 @@ pub async fn inject_provider(
             }
 
             if additive {
-                if matches!(app_type_clone, AppType::Hermes | AppType::Kimi) {
-                    // Hermes / Kimi 激活时必须始终执行 switch，确保顶层默认模型写入 live 配置
-                    ProviderService::switch(
-                        &state_clone,
-                        app_type_clone.clone(),
-                        &provider_id_clone,
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    let in_live =
-                        provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
-                            .unwrap_or(false);
-                    if !in_live {
-                        if matches!(app_type_clone, AppType::Copilot) {
-                            ProviderService::add_to_live_config(
-                                &state_clone,
-                                app_type_clone.clone(),
+                let in_live =
+                    provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                        .unwrap_or(false);
+                if !in_live {
+                    if matches!(app_type_clone, AppType::Copilot) {
+                        ProviderService::add_to_live_config(
+                            &state_clone,
+                            app_type_clone.clone(),
+                            &provider_id_clone,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else if matches!(app_type_clone, AppType::OpenCode) {
+                        if let Some(mut saved) = state_clone
+                            .db
+                            .get_provider_by_id(&provider_id_clone, &AppType::OpenCode)
+                            .map_err(|e| e.to_string())?
+                        {
+                            crate::opencode_config::set_provider_with_format(
                                 &provider_id_clone,
+                                saved.settings_config.clone(),
+                                OpenCodeConfigFormat::V1,
                             )
                             .map_err(|e| e.to_string())?;
-                        } else {
-                            ProviderService::switch(
-                                &state_clone,
-                                app_type_clone.clone(),
-                                &provider_id_clone,
-                            )
-                            .map_err(|e| e.to_string())?;
+                            saved
+                                .meta
+                                .get_or_insert_with(Default::default)
+                                .live_config_managed = Some(true);
+                            state_clone
+                                .db
+                                .save_provider(&AppType::OpenCode, &saved)
+                                .map_err(|e| e.to_string())?;
                         }
+                    } else {
+                        ProviderService::switch(
+                            &state_clone,
+                            app_type_clone.clone(),
+                            &provider_id_clone,
+                        )
+                        .map_err(|e| e.to_string())?;
                     }
                 }
                 Ok((true, rollback_desktop_prev))
@@ -1264,11 +2437,20 @@ fn resolve_or_ensure_official_provider(
 fn validate_non_additive_deactivate(
     state: &AppState,
     app_type: &AppType,
-    base_url: &str,
     requested_id: Option<&str>,
 ) -> Result<(), String> {
     let current_id =
         ProviderService::current(state, app_type.clone()).map_err(|e| e.to_string())?;
+    if current_id.is_empty() {
+        return Err(if requested_id.is_some() {
+            format!(
+                "该密钥当前未在 {} 中启用，无需关闭",
+                app_type.display_name()
+            )
+        } else {
+            format!("{} 当前没有已启用的诛冬配置", app_type.display_name())
+        });
+    }
     if let Some(id) = requested_id {
         if current_id != id {
             return Err(format!(
@@ -1276,33 +2458,27 @@ fn validate_non_additive_deactivate(
                 app_type.display_name()
             ));
         }
-    } else {
-        if current_id.is_empty() {
-            return Err(format!(
-                "{} 当前没有已启用的诛冬配置",
-                app_type.display_name()
-            ));
-        }
-        let base_host = host_of_url(base_url);
-        let current_provider = state
-            .db
-            .get_provider_by_id(&current_id, app_type)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("{} 当前没有已启用的诛冬配置", app_type.display_name()))?;
-        if !is_zhudong_provider(app_type, &current_provider, base_host.as_deref()) {
-            return Err(format!(
-                "{} 当前启用的并非诛冬配置，已取消关闭",
-                app_type.display_name()
-            ));
-        }
+    }
+    let current_provider = state
+        .db
+        .get_provider_by_id(&current_id, app_type)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{} 当前没有已启用的诛冬配置", app_type.display_name()))?;
+    if !is_zhudong_managed_provider(&current_provider) {
+        return Err(format!(
+            "{} 当前启用的并非诛冬托管配置，为保护原有密钥已取消关闭",
+            app_type.display_name()
+        ));
     }
     Ok(())
 }
 
-/// 切回目标应用的官方账号（缺失官方种子时自动补齐，处于本地代理模式且不允许官方接管时先平滑退出代理）
+/// 切回目标应用的官方账号（缺失官方种子时自动补齐，处于本地代理模式且不允许官方接管时先平滑退出代理；
+/// 切换前自动备份磁盘上尚未入库的第三方本地密钥，避免意外丢失）
 pub async fn switch_official(
     app_handle: &AppHandle,
     state: &AppState,
+    store: &Arc<ZhudongStore>,
     app: String,
 ) -> Result<ZhudongInjectResult, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
@@ -1329,14 +2505,19 @@ pub async fn switch_official(
         crate::mode::controller::exit(state, &app_type).await?;
     }
 
-    // 3. 调用上游 ProviderService::switch 写回官方 live 配置
+    // 3. 切回官方前先备份未入库的第三方密钥，再调用上游 ProviderService::switch 写回官方 live 配置
     let state_switch = state.clone();
+    let store_switch = store.clone();
     let app_switch = app_type.clone();
     let id_switch = official_id.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        ProviderService::switch(&state_switch, app_switch, &id_switch)
+        let (base_url, _) = store_switch.base_url_and_unit();
+        backup_live_before_zhudong_inject(&state_switch, &store_switch, &app_switch, &base_url);
+        ProviderService::switch(&state_switch, app_switch.clone(), &id_switch)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let _ = store_switch.clear_pre_zhudong_restore(app_switch.as_str());
+        Ok(())
     })
     .await
     .map_err(|e| format!("切换官方账号任务失败: {e}"))??;
@@ -1359,11 +2540,13 @@ pub async fn switch_official(
     })
 }
 
-/// 一键关闭/停用指定应用中正在启用的诛冬配置（累加式应用从 live 配置移除，切换式应用还原官方配置）
+/// 一键关闭/停用指定应用中正在启用的诛冬配置
+/// （累加式应用从 live 移除并按需还原默认模型；切换式应用优先还原接入诛冬前的原有本地配置，无则切回官方）
 pub async fn deactivate_provider(
     app_handle: &AppHandle,
     state: &AppState,
-    base_url: &str,
+    store: &Arc<ZhudongStore>,
+    _base_url: &str,
     app: String,
     provider_id: Option<String>,
 ) -> Result<ZhudongInjectResult, String> {
@@ -1378,11 +2561,10 @@ pub async fn deactivate_provider(
 
     if app_type.spec().additive {
         let state_clone = state.clone();
+        let store_clone = store.clone();
         let app_type_clone = app_type.clone();
-        let base_url_owned = base_url.to_string();
-        let (target_id, target_name) =
-            tauri::async_runtime::spawn_blocking(move || -> Result<(String, String), String> {
-                let base_host = host_of_url(&base_url_owned);
+        let (target_id, target_name, restored_default) = tauri::async_runtime::spawn_blocking(
+            move || -> Result<(String, String, bool), String> {
                 let providers = ProviderService::list(&state_clone, app_type_clone.clone())
                     .map_err(|e| e.to_string())?;
 
@@ -1390,7 +2572,17 @@ pub async fn deactivate_provider(
                     let existing = providers.get(&id);
                     let in_live =
                         provider_exists_in_live_config(&app_type_clone, &id).unwrap_or(false);
-                    let in_db = existing.is_some()
+                    let db_row = if existing.is_none() {
+                        state_clone
+                            .db
+                            .get_provider_by_id(&id, &app_type_clone)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let effective_provider = existing.or(db_row.as_ref());
+                    let in_db = effective_provider.is_some()
                         || state_clone
                             .db
                             .provider_exists(&id, &app_type_clone)
@@ -1401,7 +2593,20 @@ pub async fn deactivate_provider(
                             app_type_clone.display_name()
                         ));
                     }
-                    let name = existing
+                    // 严格所有权校验：绝不允许停用/删除非诛冬托管的客户配置
+                    let managed = match effective_provider {
+                        Some(p) => is_zhudong_managed_provider(p),
+                        None => id.starts_with("zhudong-"),
+                    };
+                    if !managed {
+                        let label = effective_provider
+                            .map(|p| p.name.as_str())
+                            .unwrap_or(id.as_str());
+                        return Err(format!(
+                            "「{label}」并非由诛冬AI管家托管的配置，为保护原有密钥已取消关闭"
+                        ));
+                    }
+                    let name = effective_provider
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| id.clone());
                     (id, name)
@@ -1409,7 +2614,7 @@ pub async fn deactivate_provider(
                     providers
                         .iter()
                         .find(|(id, p)| {
-                            is_zhudong_provider(&app_type_clone, p, base_host.as_deref())
+                            is_zhudong_managed_provider(p)
                                 && provider_exists_in_live_config(&app_type_clone, id)
                                     .unwrap_or(false)
                         })
@@ -1419,52 +2624,269 @@ pub async fn deactivate_provider(
                         })?
                 };
 
-                ProviderService::remove_from_live_config(&state_clone, app_type_clone, &target_id)
+                let mut restored_default = false;
+                if app_type_clone == AppType::Hermes {
+                    let cur_model = crate::hermes_config::get_model_config()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let saved_model =
+                        match store_clone.get_pre_zhudong_restore(AppType::Hermes.as_str()) {
+                            Some(PreZhudongRestoreTarget::HermesModel {
+                                provider,
+                                default,
+                                base_url,
+                            }) => {
+                                restored_default = true;
+                                Some(crate::hermes_config::HermesModelConfig {
+                                    provider,
+                                    default,
+                                    base_url,
+                                    context_length: cur_model.context_length,
+                                    max_tokens: cur_model.max_tokens,
+                                    extra: cur_model.extra,
+                                })
+                            }
+                            _ => None,
+                        };
+                    crate::hermes_config::remove_provider_and_restore_model(
+                        &target_id,
+                        saved_model.as_ref(),
+                    )
                     .map_err(|e| e.to_string())?;
+                    if let Some(mut p) = state_clone
+                        .db
+                        .get_provider_by_id(&target_id, &AppType::Hermes)
+                        .map_err(|e| e.to_string())?
+                    {
+                        p.meta
+                            .get_or_insert_with(Default::default)
+                            .live_config_managed = Some(false);
+                        state_clone
+                            .db
+                            .save_provider(&AppType::Hermes, &p)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let _ = store_clone.clear_pre_zhudong_restore(AppType::Hermes.as_str());
+                } else if app_type_clone == AppType::Kimi {
+                    let _native_guard = futures::executor::block_on(
+                        state_clone
+                            .proxy_service
+                            .lock_switch_for_app(AppType::Kimi.as_str()),
+                    );
+                    let saved_default =
+                        match store_clone.get_pre_zhudong_restore(AppType::Kimi.as_str()) {
+                            Some(PreZhudongRestoreTarget::KimiDefaultModel { default_model }) => {
+                                restored_default = true;
+                                Some(default_model)
+                            }
+                            _ => None,
+                        };
+                    crate::kimi_config::remove_provider_and_restore_default_and_commit(
+                        &target_id,
+                        saved_default.as_deref(),
+                        || {
+                            if let Some(mut p) = state_clone
+                                .db
+                                .get_provider_by_id(&target_id, &AppType::Kimi)?
+                            {
+                                p.meta
+                                    .get_or_insert_with(Default::default)
+                                    .live_config_managed = Some(false);
+                                state_clone.db.save_provider(&AppType::Kimi, &p)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let _ = store_clone.clear_pre_zhudong_restore(AppType::Kimi.as_str());
+                } else {
+                    ProviderService::remove_from_live_config(
+                        &state_clone,
+                        app_type_clone,
+                        &target_id,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
 
-                Ok((target_id, target_name))
-            })
-            .await
-            .map_err(|e| format!("关闭供应商配置任务失败: {e}"))??;
+                Ok((target_id, target_name, restored_default))
+            },
+        )
+        .await
+        .map_err(|e| format!("关闭供应商配置任务失败: {e}"))??;
 
         notify_provider_switched(app_handle, state, &app_type, "", true).await;
 
         log::info!(
-            "[ZhudongBridge] 已关闭诛冬配置: app={}, id={}",
+            "[ZhudongBridge] 已关闭诛冬配置: app={}, id={}, restored_default={}",
             app_type.as_str(),
-            target_id
+            target_id,
+            restored_default
         );
 
+        let config_summary = if restored_default {
+            format!(
+                "已关闭「{target_name}」，已从 {} 移除并还原原有默认模型（站内密钥保留）",
+                app_type.display_name()
+            )
+        } else {
+            format!(
+                "已关闭「{target_name}」，已从 {} 当前配置中移除（站内密钥保留）",
+                app_type.display_name()
+            )
+        };
         return Ok(ZhudongInjectResult {
             app: app_type.as_str().to_string(),
             provider_id: target_id,
-            provider_name: target_name.clone(),
+            provider_name: target_name,
             activated: false,
             proxy_routed: false,
-            config_summary: format!(
-                "已关闭「{target_name}」，已从 {} 当前配置中移除（站内密钥保留）",
-                app_type.display_name()
-            ),
+            config_summary,
         });
     }
 
-    {
+    let (is_proxy_now, restore_target) = {
         let state_clone = state.clone();
+        let store_clone = store.clone();
         let app_type_clone = app_type.clone();
-        let base_url_owned = base_url.to_string();
-        tauri::async_runtime::spawn_blocking(move || {
-            validate_non_additive_deactivate(
-                &state_clone,
-                &app_type_clone,
-                &base_url_owned,
-                requested_id.as_deref(),
-            )
-        })
+        tauri::async_runtime::spawn_blocking(
+            move || -> Result<(bool, Option<PreZhudongRestoreTarget>), String> {
+                validate_non_additive_deactivate(
+                    &state_clone,
+                    &app_type_clone,
+                    requested_id.as_deref(),
+                )?;
+                let is_proxy_now = app_type_clone.spec().route_mode
+                    && crate::mode::current::is_proxy(&app_type_clone);
+                let restore_target = store_clone.get_pre_zhudong_restore(app_type_clone.as_str());
+                Ok((is_proxy_now, restore_target))
+            },
+        )
         .await
-        .map_err(|e| format!("校验当前激活配置任务失败: {e}"))??;
+        .map_err(|e| format!("校验当前激活配置任务失败: {e}"))??
+    };
+
+    match restore_target {
+        Some(PreZhudongRestoreTarget::DesktopExternal {
+            applied_id,
+            normal_mode,
+            threep_mode,
+        }) if app_type == AppType::ClaudeDesktop => {
+            if is_proxy_now {
+                crate::mode::controller::exit(state, &app_type).await?;
+            }
+            let state_restore = state.clone();
+            let store_restore = store.clone();
+            let applied_id_clone = applied_id.clone();
+            let restored = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+                let ok = crate::claude_desktop_config::restore_external_profile(
+                    &state_restore.db,
+                    &applied_id_clone,
+                    normal_mode.as_deref(),
+                    threep_mode.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                if ok {
+                    let _ =
+                        store_restore.clear_pre_zhudong_restore(AppType::ClaudeDesktop.as_str());
+                }
+                Ok(ok)
+            })
+            .await
+            .map_err(|e| format!("还原 Claude Desktop 外部配置任务失败: {e}"))??;
+
+            if restored {
+                notify_provider_switched(app_handle, state, &app_type, "", true).await;
+                log::info!(
+                    "[ZhudongBridge] 已关闭诛冬并还原 Claude Desktop 外部配置: applied_id={applied_id}"
+                );
+                return Ok(ZhudongInjectResult {
+                    app: app_type.as_str().to_string(),
+                    provider_id: applied_id,
+                    provider_name: "原有 Claude Desktop 外部配置".to_string(),
+                    activated: false,
+                    proxy_routed: false,
+                    config_summary: "已关闭诛冬配置，已为您自动还原原有 Claude Desktop 外部配置"
+                        .to_string(),
+                });
+            }
+        }
+        Some(PreZhudongRestoreTarget::Provider {
+            provider_id: restore_id,
+        }) => {
+            let state_lookup = state.clone();
+            let app_lookup = app_type.clone();
+            let restore_id_lookup = restore_id.clone();
+            let restore_provider = tauri::async_runtime::spawn_blocking(move || {
+                state_lookup
+                    .db
+                    .get_provider_by_id(&restore_id_lookup, &app_lookup)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("查询原本地配置卡片任务失败: {e}"))??;
+
+            if let Some(restore_card) = restore_provider {
+                if !is_zhudong_managed_provider(&restore_card) {
+                    let restore_name = restore_card.name.clone();
+                    let desktop_needs_route = app_type == AppType::ClaudeDesktop
+                        && crate::claude_desktop_config::needs_routing(&restore_card);
+                    let proxy_routed = if desktop_needs_route {
+                        crate::mode::controller::enter_with_route(
+                            state,
+                            &app_type,
+                            false,
+                            Some(&restore_id),
+                        )
+                        .await?;
+                        true
+                    } else {
+                        if is_proxy_now {
+                            crate::mode::controller::exit(state, &app_type).await?;
+                        }
+                        let state_sw = state.clone();
+                        let app_sw = app_type.clone();
+                        let id_sw = restore_id.clone();
+                        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+                            ProviderService::switch(&state_sw, app_sw, &id_sw)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| format!("还原原有本地配置任务失败: {e}"))??;
+                        false
+                    };
+
+                    let store_clear = store.clone();
+                    let app_clear = app_type.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _ = store_clear.clear_pre_zhudong_restore(app_clear.as_str());
+                    })
+                    .await;
+
+                    notify_provider_switched(app_handle, state, &app_type, &restore_id, true).await;
+                    log::info!(
+                        "[ZhudongBridge] 已关闭诛冬并还原原有本地配置: app={}, restore_id={}",
+                        app_type.as_str(),
+                        restore_id
+                    );
+                    return Ok(ZhudongInjectResult {
+                        app: app_type.as_str().to_string(),
+                        provider_id: restore_id,
+                        provider_name: restore_name.clone(),
+                        activated: false,
+                        proxy_routed,
+                        config_summary: format!(
+                            "已关闭诛冬配置，已为您自动还原原有本地配置「{restore_name}」"
+                        ),
+                    });
+                }
+            }
+        }
+        _ => {}
     }
 
-    let official_res = switch_official(app_handle, state, app).await?;
+    let official_res = switch_official(app_handle, state, store, app).await?;
     Ok(ZhudongInjectResult {
         app: official_res.app,
         provider_id: official_res.provider_id,
@@ -1836,19 +3258,13 @@ mod tests {
         let state = AppState::new(db);
 
         // 1. Empty current_id: both Some(id) and None must be rejected
-        assert!(validate_non_additive_deactivate(
-            &state,
-            &AppType::Claude,
-            DEFAULT_BASE_URL,
-            Some("zhudong-tok-99"),
-        )
-        .is_err());
         assert!(
-            validate_non_additive_deactivate(&state, &AppType::Claude, DEFAULT_BASE_URL, None,)
+            validate_non_additive_deactivate(&state, &AppType::Claude, Some("zhudong-tok-99"),)
                 .is_err()
         );
+        assert!(validate_non_additive_deactivate(&state, &AppType::Claude, None).is_err());
 
-        // 2. Active provider is a non-Zhudong third-party provider -> None and mismatched Some both rejected
+        // 2. Active provider is a non-Zhudong third-party provider -> None, mismatched Some, and matching Some all rejected
         let third_party = Provider::with_id(
             "other-third-party".into(),
             "Other Provider".into(),
@@ -1863,15 +3279,41 @@ mod tests {
             .db
             .set_current_provider(&AppType::Claude, "other-third-party")
             .unwrap();
+        assert!(validate_non_additive_deactivate(&state, &AppType::Claude, None).is_err());
         assert!(
-            validate_non_additive_deactivate(&state, &AppType::Claude, DEFAULT_BASE_URL, None,)
+            validate_non_additive_deactivate(&state, &AppType::Claude, Some("zhudong-tok-99"),)
                 .is_err()
         );
         assert!(validate_non_additive_deactivate(
             &state,
             &AppType::Claude,
-            DEFAULT_BASE_URL,
-            Some("zhudong-tok-99"),
+            Some("other-third-party"),
+        )
+        .is_err());
+
+        // 2b. Active provider is a user-backup-* card -> rejected even with matching Some(id)
+        let mut backup_card = Provider::with_id(
+            "user-backup-claude-deadbeef".into(),
+            "原配置备份".into(),
+            json!({ "env": { "ANTHROPIC_BASE_URL": DEFAULT_BASE_URL, "ANTHROPIC_AUTH_TOKEN": "sk-user" } }),
+            Some(DEFAULT_BASE_URL.into()),
+        );
+        backup_card.notes = Some(format!(
+            "{ZHUDONG_GROUP_TAG_PREFIX}default] 由诛冬AI管家自动桥接"
+        ));
+        state
+            .db
+            .save_provider(&AppType::Claude, &backup_card)
+            .unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Claude, "user-backup-claude-deadbeef")
+            .unwrap();
+        assert!(validate_non_additive_deactivate(&state, &AppType::Claude, None).is_err());
+        assert!(validate_non_additive_deactivate(
+            &state,
+            &AppType::Claude,
+            Some("user-backup-claude-deadbeef"),
         )
         .is_err());
 
@@ -1891,23 +3333,293 @@ mod tests {
             .db
             .set_current_provider(&AppType::Claude, &zd_id)
             .unwrap();
-        assert!(
-            validate_non_additive_deactivate(&state, &AppType::Claude, DEFAULT_BASE_URL, None,)
-                .is_ok()
-        );
+        assert!(validate_non_additive_deactivate(&state, &AppType::Claude, None).is_ok());
+        assert!(validate_non_additive_deactivate(&state, &AppType::Claude, Some(&zd_id)).is_ok());
         assert!(validate_non_additive_deactivate(
             &state,
             &AppType::Claude,
-            DEFAULT_BASE_URL,
-            Some(&zd_id),
-        )
-        .is_ok());
-        assert!(validate_non_additive_deactivate(
-            &state,
-            &AppType::Claude,
-            DEFAULT_BASE_URL,
             Some("zhudong-tok-other"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn grokbuild_uses_namespaced_zhudong_profile_table_and_validates() {
+        let mut req = sample_request("grokbuild", "ChatGPT【企业】propmax");
+        req.model = Some("gpt-6.2-astra".into());
+        let (provider, _, _) =
+            build_bridged_provider(&AppType::GrokBuild, DEFAULT_BASE_URL, &req).unwrap();
+        let cfg = provider.settings_config["config"].as_str().unwrap();
+        assert!(cfg.contains("default = \"zhudong-gpt-6.2-astra\""), "{cfg}");
+        assert!(cfg.contains("[model.\"zhudong-gpt-6.2-astra\"]"), "{cfg}");
+        assert!(cfg.contains("model = \"gpt-6.2-astra\""), "{cfg}");
+        crate::grok_config::validate_config_toml(cfg).unwrap();
+        let extracted = crate::grok_config::extract_model_config(cfg).unwrap();
+        assert_eq!(extracted.profile, "zhudong-gpt-6.2-astra");
+        assert_eq!(extracted.model, "gpt-6.2-astra");
+    }
+
+    #[test]
+    fn user_backup_prefix_is_never_classified_as_zhudong() {
+        let mut backup = Provider::with_id(
+            "user-backup-claude-01234567".into(),
+            "原配置备份".into(),
+            json!({ "env": { "ANTHROPIC_BASE_URL": DEFAULT_BASE_URL, "ANTHROPIC_AUTH_TOKEN": "sk-user" } }),
+            Some(DEFAULT_BASE_URL.into()),
+        );
+        backup.notes = Some("[zhudong-group:default] 由诛冬AI管家自动桥接 · test".into());
+        assert!(!is_zhudong_provider(
+            &AppType::Claude,
+            &backup,
+            host_of_url(DEFAULT_BASE_URL).as_deref()
+        ));
+        assert!(!is_zhudong_managed_provider(&backup));
+
+        // CodeBuddy Zhudong-managed card (non-zhudong- ID, recognized via notes)
+        let mut req = sample_request("codebuddy", "deepseek");
+        req.model = Some("deepseek-v4-pro".into());
+        let (cb_provider, _, _) =
+            build_bridged_provider(&AppType::Codebuddy, DEFAULT_BASE_URL, &req).unwrap();
+        assert_eq!(cb_provider.id, "deepseek-v4-pro");
+        assert!(is_zhudong_managed_provider(&cb_provider));
+
+        // Customer's own CodeBuddy card pointing at another host or even same host without notes
+        let customer_cb = Provider::with_id(
+            "deepseek-v4-pro".into(),
+            "My Model".into(),
+            json!({
+                "name": "My Model",
+                "url": format!("{DEFAULT_BASE_URL}/v1/chat/completions"),
+                "apiKey": "sk-customer",
+                "api": "openai-completions"
+            }),
+            None,
+        );
+        assert!(!is_zhudong_managed_provider(&customer_cb));
+    }
+
+    #[test]
+    fn gemini_native_endpoint_respects_native_vs_openai_fallback_apps() {
+        for app in [
+            AppType::Gemini,
+            AppType::Agy,
+            AppType::OpenCode,
+            AppType::OpenClaw,
+            AppType::Pi,
+            AppType::Omp,
+            AppType::Kimi,
+        ] {
+            assert_eq!(
+                endpoint_for_app(DEFAULT_BASE_URL, &app, "gemini_native"),
+                "https://zzz.wbzai.cn",
+                "{app:?} should keep root for gemini_native"
+            );
+        }
+        for app in [
+            AppType::Dsh,
+            AppType::Mcode,
+            AppType::Copilot,
+            AppType::Hermes,
+            AppType::ZCode,
+        ] {
+            assert_eq!(
+                endpoint_for_app(DEFAULT_BASE_URL, &app, "gemini_native"),
+                "https://zzz.wbzai.cn/v1",
+                "{app:?} falls back to OpenAI format and must keep /v1"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_existing_provider_fields_preserves_user_meta() {
+        let mut existing = Provider::with_id(
+            "zhudong-tok-99".into(),
+            "Old".into(),
+            json!({ "env": {} }),
+            None,
+        );
+        existing.created_at = Some(12345);
+        existing.sort_index = Some(4);
+        existing.in_failover_queue = true;
+        existing.meta = Some(ProviderMeta {
+            cost_multiplier: Some("0.5".into()),
+            is_partner: Some(true),
+            partner_promotion_key: Some("promo-key".into()),
+            live_config_managed: Some(true),
+            common_config_enabled: Some(false),
+            api_format: Some("openai_chat".into()),
+            ..Default::default()
+        });
+
+        let mut req = sample_request("claude", "Claude Code官方纯血max-可外接");
+        req.api_format = Some("anthropic".into());
+        let (mut updated, _, _) =
+            build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).unwrap();
+        merge_existing_provider_fields(&AppType::Claude, &existing, &mut updated);
+
+        assert_eq!(updated.created_at, Some(12345));
+        assert_eq!(updated.sort_index, Some(4));
+        assert!(updated.in_failover_queue);
+        let meta = updated.meta.as_ref().unwrap();
+        assert_eq!(meta.cost_multiplier.as_deref(), Some("0.5"));
+        assert_eq!(meta.is_partner, Some(true));
+        assert_eq!(meta.partner_promotion_key.as_deref(), Some("promo-key"));
+        assert_eq!(meta.live_config_managed, Some(true));
+        assert_eq!(meta.common_config_enabled, Some(false));
+        assert_eq!(meta.api_format.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn backup_live_saves_third_party_claude_codex_gemini_grok_and_skips_placeholders() {
+        let _home = crate::test_support::TestHome::new();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZhudongStore::with_backend(dir.path().join("zhudong.json"), None);
+
+        // 1. Claude live with third-party key + unrelated user hooks -> only floor/exclusive backed up
+        let claude_path = crate::config::get_claude_settings_path();
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_path,
+            serde_json::to_string_pretty(&json!({
+                "hooks": { "Stop": ["echo hi"] },
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://relay.customer.example",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-customer-claude-123",
+                    "ANTHROPIC_MODEL": "claude-sonnet-4-6"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Claude, DEFAULT_BASE_URL);
+        let Some(PreZhudongRestoreTarget::Provider { provider_id }) =
+            store.get_pre_zhudong_restore("claude")
+        else {
+            panic!("expected Claude restore target");
+        };
+        assert!(provider_id.starts_with(USER_BACKUP_ID_PREFIX));
+        let saved = state
+            .db
+            .get_provider_by_id(&provider_id, &AppType::Claude)
+            .unwrap()
+            .expect("Claude backup card saved");
+        assert!(saved.settings_config.get("hooks").is_none());
+        assert_eq!(
+            saved.settings_config["env"]["ANTHROPIC_AUTH_TOKEN"],
+            "sk-customer-claude-123"
+        );
+
+        // Repeat call is idempotent and does not duplicate cards
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Claude, DEFAULT_BASE_URL);
+        assert_eq!(
+            state
+                .db
+                .get_provider_rows(&AppType::Claude)
+                .unwrap()
+                .readable
+                .len(),
+            1
+        );
+
+        // 2. Proxy placeholder in Claude live is never backed up
+        std::fs::write(
+            &claude_path,
+            serde_json::to_string_pretty(&json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:15721",
+                    "ANTHROPIC_AUTH_TOKEN": PROXY_TOKEN_PLACEHOLDER
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Claude, DEFAULT_BASE_URL);
+        assert_eq!(
+            state
+                .db
+                .get_provider_rows(&AppType::Claude)
+                .unwrap()
+                .readable
+                .len(),
+            1
+        );
+
+        // 3. Codex live with third-party provider + API key -> backed up and passes preflight
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            crate::codex_config::get_codex_auth_path(),
+            serde_json::to_string_pretty(&json!({ "OPENAI_API_KEY": "sk-customer-codex-456" }))
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::codex_config::get_codex_config_path(),
+            "model_provider = \"custom\"\nmodel = \"gpt-5\"\n\n[model_providers.custom]\nname = \"Relay\"\nbase_url = \"https://codex.customer.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+        )
+        .unwrap();
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Codex, DEFAULT_BASE_URL);
+        let Some(PreZhudongRestoreTarget::Provider {
+            provider_id: codex_backup_id,
+        }) = store.get_pre_zhudong_restore("codex")
+        else {
+            panic!("expected Codex restore target");
+        };
+        assert!(codex_backup_id.starts_with(USER_BACKUP_ID_PREFIX));
+
+        // 4. Gemini live .env -> backed up
+        let gemini_env = crate::gemini_config::get_gemini_env_path();
+        std::fs::create_dir_all(gemini_env.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gemini_env,
+            "GEMINI_API_KEY=sk-customer-gemini-789\nGOOGLE_GEMINI_BASE_URL=https://gemini.customer.example\nGEMINI_SANDBOX=true\n",
+        )
+        .unwrap();
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Gemini, DEFAULT_BASE_URL);
+        let Some(PreZhudongRestoreTarget::Provider {
+            provider_id: gemini_backup_id,
+        }) = store.get_pre_zhudong_restore("gemini")
+        else {
+            panic!("expected Gemini restore target");
+        };
+        let saved_gemini = state
+            .db
+            .get_provider_by_id(&gemini_backup_id, &AppType::Gemini)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved_gemini.settings_config["env"]["GEMINI_API_KEY"],
+            "sk-customer-gemini-789"
+        );
+        assert!(saved_gemini.settings_config["env"]
+            .get("GEMINI_SANDBOX")
+            .is_none());
+
+        // 5. GrokBuild live config.toml -> MCP stripped and backed up
+        let grok_cfg = crate::grok_config::get_grok_config_path();
+        std::fs::create_dir_all(grok_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &grok_cfg,
+            "[models]\ndefault = \"my-grok\"\n\n[model.\"my-grok\"]\nmodel = \"grok-4\"\nbase_url = \"https://grok.customer.example/v1\"\nname = \"Customer Grok\"\napi_key = \"sk-customer-grok\"\napi_backend = \"responses\"\ncontext_window = 500000\n\n[mcp_servers.demo]\ncommand = \"echo\"\n",
+        )
+        .unwrap();
+        backup_live_before_zhudong_inject(&state, &store, &AppType::GrokBuild, DEFAULT_BASE_URL);
+        let Some(PreZhudongRestoreTarget::Provider {
+            provider_id: grok_backup_id,
+        }) = store.get_pre_zhudong_restore("grokbuild")
+        else {
+            panic!("expected GrokBuild restore target");
+        };
+        let saved_grok = state
+            .db
+            .get_provider_by_id(&grok_backup_id, &AppType::GrokBuild)
+            .unwrap()
+            .unwrap();
+        let saved_grok_toml = saved_grok.settings_config["config"].as_str().unwrap();
+        assert!(!saved_grok_toml.contains("mcp_servers"));
+        crate::grok_config::validate_config_toml(saved_grok_toml).unwrap();
     }
 }

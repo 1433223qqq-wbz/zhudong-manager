@@ -982,6 +982,61 @@ pub fn apply_switch_defaults(
     Ok(outcome)
 }
 
+/// Apply the top-level `model:` defaults when switching to a Zhudong provider,
+/// clearing any legacy top-level `model.base_url` override so it does not conflict
+/// with the Zhudong entry in `custom_providers:`.
+pub(crate) fn apply_zhudong_switch_defaults(
+    provider_id: &str,
+    settings_config: &serde_json::Value,
+) -> Result<HermesWriteOutcome, AppError> {
+    let first_model_id = settings_config
+        .get("models")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|m| m.get("id"))
+        .and_then(|id| id.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let current = get_model_config()?.unwrap_or_default();
+    let merged = HermesModelConfig {
+        default: first_model_id.or(current.default.clone()),
+        provider: Some(provider_id.to_string()),
+        base_url: None,
+        ..current
+    };
+    let outcome = set_model_config(&merged)?;
+    let wanted = declared_title_generation_model(settings_config);
+    if let Err(e) = sync_title_generation_model(wanted, None) {
+        log::warn!("Failed to sync Hermes auxiliary.title_generation.model: {e}");
+    }
+    Ok(outcome)
+}
+
+/// Remove a custom provider and restore the saved top-level `model:` block
+/// (or clear a dangling `model.provider` pointing at the removed provider).
+pub(crate) fn remove_provider_and_restore_model(
+    name: &str,
+    restore: Option<&HermesModelConfig>,
+) -> Result<HermesWriteOutcome, AppError> {
+    let mut outcome = remove_provider(name)?;
+    if let Some(mut cur) = get_model_config()? {
+        if cur.provider.as_deref() == Some(name) {
+            let model_outcome = match restore {
+                Some(saved) if saved.provider.as_deref() != Some(name) => set_model_config(saved)?,
+                _ => {
+                    cur.provider = None;
+                    set_model_config(&cur)?
+                }
+            };
+            if outcome.backup_path.is_none() {
+                outcome = model_outcome;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
 /// The `title_generation_model` a provider card declares, if any.
 fn declared_title_generation_model(provider: &serde_json::Value) -> Option<&str> {
     provider
@@ -2626,6 +2681,81 @@ user_profile_enabled: false
             let home = crate::config::test_home_override().unwrap();
             assert_eq!(get_hermes_dir(), home.join(".hermes"));
             assert!(get_hermes_config_path().starts_with(&home));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn apply_zhudong_switch_defaults_clears_conflicting_base_url() {
+        with_test_home(|| {
+            let initial = HermesModelConfig {
+                default: Some("customer-model".to_string()),
+                provider: Some("customer-provider".to_string()),
+                base_url: Some("https://customer-override.example.com/v1".to_string()),
+                context_length: Some(131072),
+                max_tokens: Some(8192),
+                extra: HashMap::new(),
+            };
+            set_model_config(&initial).unwrap();
+
+            let settings = serde_json::json!({
+                "base_url": "https://zhudong.example.com/v1",
+                "api_key": "sk-zhudong",
+                "models": [{ "id": "zhudong-model" }]
+            });
+            apply_zhudong_switch_defaults("zhudong-tok-1", &settings).unwrap();
+
+            let model = get_model_config().unwrap().unwrap();
+            assert_eq!(model.default.as_deref(), Some("zhudong-model"));
+            assert_eq!(model.provider.as_deref(), Some("zhudong-tok-1"));
+            assert_eq!(model.base_url, None);
+            assert_eq!(model.context_length, Some(131072));
+            assert_eq!(model.max_tokens, Some(8192));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn remove_provider_and_restore_model_restores_saved_or_clears_dangling_provider() {
+        with_test_home(|| {
+            let saved_customer = HermesModelConfig {
+                default: Some("customer-model".to_string()),
+                provider: Some("openrouter".to_string()),
+                base_url: Some("https://openrouter.ai/api/v1".to_string()),
+                context_length: Some(200000),
+                max_tokens: None,
+                extra: HashMap::new(),
+            };
+            set_model_config(&saved_customer).unwrap();
+
+            let zhudong = serde_json::json!({
+                "base_url": "https://zhudong.example.com/v1",
+                "api_key": "sk-zhudong",
+                "models": [{ "id": "zhudong-model" }]
+            });
+            set_provider("zhudong-tok-1", zhudong.clone()).unwrap();
+            apply_zhudong_switch_defaults("zhudong-tok-1", &zhudong).unwrap();
+
+            // Restoring customer's saved model config removes provider and restores model section.
+            remove_provider_and_restore_model("zhudong-tok-1", Some(&saved_customer)).unwrap();
+            assert!(get_provider("zhudong-tok-1").unwrap().is_none());
+            let restored = get_model_config().unwrap().unwrap();
+            assert_eq!(restored.default.as_deref(), Some("customer-model"));
+            assert_eq!(restored.provider.as_deref(), Some("openrouter"));
+            assert_eq!(
+                restored.base_url.as_deref(),
+                Some("https://openrouter.ai/api/v1")
+            );
+            assert_eq!(restored.context_length, Some(200000));
+
+            // Without a restore snapshot, clears dangling provider instead of leaving zhudong-tok-1.
+            set_provider("zhudong-tok-1", zhudong.clone()).unwrap();
+            apply_zhudong_switch_defaults("zhudong-tok-1", &zhudong).unwrap();
+            remove_provider_and_restore_model("zhudong-tok-1", None).unwrap();
+            assert!(get_provider("zhudong-tok-1").unwrap().is_none());
+            let cleared = get_model_config().unwrap().unwrap();
+            assert_eq!(cleared.provider, None);
+            assert_eq!(cleared.default.as_deref(), Some("zhudong-model"));
         });
     }
 }

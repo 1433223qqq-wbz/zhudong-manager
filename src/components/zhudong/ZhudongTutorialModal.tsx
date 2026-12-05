@@ -123,8 +123,7 @@ export function ZhudongTutorialModal({
                 诛冬AI管家 3 分钟客户上手视频教程
               </DialogTitle>
               <DialogDescription className="mt-0.5 text-caption">
-                覆盖下载安装、账号登录、充值探测、一键装
-                CLI、建密钥接入、全家桶配置与今日/七日账单核对
+                覆盖下载安装、账号登录、充值探测、安装客户端、建密钥接入、全家桶配置与今日/七日账单核对
               </DialogDescription>
             </div>
           </div>

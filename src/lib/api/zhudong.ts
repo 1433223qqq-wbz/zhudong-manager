@@ -241,8 +241,16 @@ export interface ZhudongInjectResult {
 
 export type ZhudongDesktopInstallerAppId =
   | "workbuddy"
-  | "claude-desktop"
-  | "opencode";
+  | "dsh"
+  | "opencode"
+  | "claude-desktop";
+
+export interface ZhudongDesktopClientsStatus {
+  workbuddy: boolean;
+  dsh: boolean;
+  opencode: boolean;
+  claudeDesktop: boolean;
+}
 
 export interface ZhudongAppLaunchResult {
   app: string;
@@ -446,6 +454,12 @@ export const zhudongApi = {
     return await invoke<ZhudongInstallerResult>(
       "zhudong_download_and_launch_installer",
       { app },
+    );
+  },
+
+  async detectDesktopClients(): Promise<ZhudongDesktopClientsStatus> {
+    return await invoke<ZhudongDesktopClientsStatus>(
+      "zhudong_detect_desktop_clients",
     );
   },
 
