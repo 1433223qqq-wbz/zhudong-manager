@@ -26,6 +26,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { settingsApi } from "@/lib/api/settings";
 import { zhudongApi, type ZhudongSessionSnapshot } from "@/lib/api/zhudong";
 import {
   useZhudongLoginWithAccessToken,
@@ -34,8 +35,10 @@ import {
   useZhudongSiteStatus,
 } from "@/hooks/useZhudong";
 import {
+  ZHUDONG_CONSOLE_URL,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_SITE_ORIGIN,
+  ZHUDONG_TOKEN_URL,
 } from "@/config/zhudongCatalog";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { cn } from "@/lib/utils";
@@ -165,6 +168,31 @@ export function ZhudongLoginGate({
       unlisten?.();
     };
   }, [open]);
+
+  const handleOpenBrowserTokenFallback = async () => {
+    const personalUrl = `${ZHUDONG_CONSOLE_URL}/personal`;
+    try {
+      await settingsApi.openExternal(personalUrl);
+      setTab("token");
+      toast.info(
+        "已在系统浏览器打开官网个人设置：登录后点击「生成系统访问令牌」并粘贴到下方即可完成登录",
+      );
+    } catch (error) {
+      toast.error("打开系统浏览器失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
+  const handleOpenBrowserTokenPage = async (url: string, label: string) => {
+    try {
+      await settingsApi.openExternal(url);
+    } catch (error) {
+      toast.error(`打开${label}失败`, {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
 
   const handleOpenWebLogin = async (path: "/sign-in" | "/sign-up") => {
     if (isAuthSubmitting) return;
@@ -503,6 +531,19 @@ export function ZhudongLoginGate({
                       <UserPlus className="h-4 w-4" />
                       还没有账号？前往注册（新用户赠 ¥1 体验额度）
                     </Button>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/80 bg-subtle/60 px-3 py-2 text-[12px] text-fg-2">
+                      <span>弹窗内人机验证慢或失败？</span>
+                      <button
+                        type="button"
+                        disabled={isAuthSubmitting}
+                        onClick={() => void handleOpenBrowserTokenFallback()}
+                        className="inline-flex items-center gap-1 font-medium text-action-text hover:underline disabled:opacity-50"
+                      >
+                        用系统浏览器登录并粘贴令牌
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -513,14 +554,30 @@ export function ZhudongLoginGate({
                   onSubmit={(e) => void handleAccessTokenLogin(e)}
                   className="space-y-4"
                 >
-                  <div className="space-y-1">
-                    <h3 className="m-0 text-[16px] font-semibold text-fg-1">
-                      系统访问令牌登录
-                    </h3>
-                    <p className="m-0 text-caption leading-relaxed text-fg-2">
-                      适合进阶用户或运维环境：前往控制台「个人设置 →
-                      系统访问令牌」生成令牌粘贴到下方即可。
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h3 className="m-0 text-[16px] font-semibold text-fg-1">
+                        系统访问令牌登录
+                      </h3>
+                      <p className="m-0 text-caption leading-relaxed text-fg-2">
+                        在系统浏览器登录官网「个人设置 →
+                        系统访问令牌」生成令牌粘贴到下方即可，完全不受弹窗人机验证影响。
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="neutral"
+                      size="compact"
+                      onClick={() =>
+                        void handleOpenBrowserTokenPage(
+                          `${ZHUDONG_CONSOLE_URL}/personal`,
+                          "官网个人设置",
+                        )
+                      }
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      去浏览器获取令牌
+                    </Button>
                   </div>
 
                   <div className="space-y-3">
@@ -574,15 +631,31 @@ export function ZhudongLoginGate({
                   onSubmit={(e) => void handleApiKeyLogin(e)}
                   className="space-y-4"
                 >
-                  <div className="space-y-1">
-                    <h3 className="m-0 text-[16px] font-semibold text-fg-1">
-                      单 Key 免登极速模式
-                    </h3>
-                    <p className="m-0 text-caption leading-relaxed text-fg-2">
-                      已有 <span className="font-mono">sk-...</span>{" "}
-                      密钥？无需登录网站账号，粘贴后立即一键配置所有编程工具、本地路由、MCP
-                      与 Skills。
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h3 className="m-0 text-[16px] font-semibold text-fg-1">
+                        单 Key 免登极速模式
+                      </h3>
+                      <p className="m-0 text-caption leading-relaxed text-fg-2">
+                        已有 <span className="font-mono">sk-...</span>{" "}
+                        密钥？无需登录网站账号，粘贴后立即一键配置所有客户端、本地路由、MCP
+                        与 Skills。
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="neutral"
+                      size="compact"
+                      onClick={() =>
+                        void handleOpenBrowserTokenPage(
+                          ZHUDONG_TOKEN_URL,
+                          "官网密钥页",
+                        )
+                      }
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      打开官网密钥页
+                    </Button>
                   </div>
 
                   <div className="space-y-3">

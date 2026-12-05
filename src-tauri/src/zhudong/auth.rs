@@ -1,6 +1,7 @@
 //! 诛冬AI管家三模式认证服务（安全网页登录接力 / Access Token / 免登 API Key）。
 //!
-//! - 严禁绕过 Turnstile 或任何反机器人验证；网页登录通过独立隐身 Tauri WebView 窗口由用户自然完成
+//! - 严禁绕过 Turnstile 或任何反机器人验证；网页登录通过独立隔离的常规 Tauri WebView 窗口由用户自然完成
+//! - 登录成功后自动清理 WebView 站点浏览数据，兼顾 Cloudflare Turnstile 兼容性与多账号切换隔离
 //! - 严禁在日志中输出明文 Cookie、Access Token 或 API Key
 
 use std::collections::{BTreeMap, HashSet};
@@ -34,8 +35,25 @@ const WEB_TOKEN_REFRESH_LEEWAY_SECS: i64 = 60;
 const REFRESH_COOKIE_NAME: &str = "new_api_refresh";
 const LEGACY_SESSION_COOKIE_NAME: &str = "session";
 
-/// 校验安全登录 WebView 允许跳转的 URL 白名单：仅允许 `https://` 且目标主机在受信任登录/人机校验域内。
+/// 校验安全登录 WebView 允许跳转的 URL 白名单：
+/// - 放行 Turnstile / 浏览器内部框架所需的 `about:blank`、`about:srcdoc` 及受信任源的 `blob:https://...`
+/// - 其余仅允许 `https://` 且目标主机在受信任登录/人机校验域内
 pub(crate) fn is_allowed_login_nav_url(url: &url::Url, allowed_host: &str) -> bool {
+    match url.scheme() {
+        "about" => {
+            return matches!(url.path(), "blank" | "srcdoc");
+        }
+        "blob" => {
+            return url::Url::parse(url.path()).is_ok_and(|inner| {
+                inner.scheme() == "https" && is_allowed_login_https_url(&inner, allowed_host)
+            });
+        }
+        "https" => is_allowed_login_https_url(url, allowed_host),
+        _ => false,
+    }
+}
+
+fn is_allowed_login_https_url(url: &url::Url, allowed_host: &str) -> bool {
     if url.scheme() != "https" {
         return false;
     }
@@ -56,7 +74,15 @@ pub(crate) fn is_allowed_login_nav_url(url: &url::Url, allowed_host: &str) -> bo
     if host == "wbzai.cn" || host.ends_with(".wbzai.cn") {
         return true;
     }
-    if host == "challenges.cloudflare.com" || host.ends_with(".cloudflare.com") {
+    if host == "cloudflare.com"
+        || host.ends_with(".cloudflare.com")
+        || host == "cloudflareinsights.com"
+        || host.ends_with(".cloudflareinsights.com")
+        || host == "cloudflare.net"
+        || host.ends_with(".cloudflare.net")
+        || host == "turnstile.com"
+        || host.ends_with(".turnstile.com")
+    {
         return true;
     }
     matches!(
@@ -110,6 +136,18 @@ pub(crate) fn extract_cookie_value<'a>(
         if k.trim().eq_ignore_ascii_case(name) {
             let val = v.trim();
             (!val.is_empty()).then_some(val)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn extract_cookie_from_header(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            let val = v.trim();
+            (!val.is_empty()).then(|| val.to_string())
         } else {
             None
         }
@@ -541,20 +579,49 @@ pub fn emit_auth_changed(app: &AppHandle, snapshot: &ZhudongSessionSnapshot) {
 fn cancel_login_poll_and_close_window(app: &AppHandle, state: &ZhudongState) {
     state.login_poll_generation.fetch_add(1, Ordering::SeqCst);
     if let Some(webview) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
+        let _ = webview.clear_all_browsing_data();
         let _ = webview.close();
     }
 }
 
-/// 打开或聚焦独立隐身网页安全登录弹窗，并启动 1200ms 后台会话接力监听（最长 10 分钟）。
+/// 打开或聚焦独立网页安全登录弹窗，并启动 1200ms 后台会话接力监听（最长 15 分钟）。
+///
+/// 使用独立隔离的非无痕浏览器数据目录，避免 Windows WebView2 InPrivate 严格跟踪防护拦截
+/// Cloudflare Turnstile 第三方存储与 `cf_clearance` 校验。
 pub async fn open_login_window(
     app: AppHandle,
     state: &ZhudongState,
     path: Option<String>,
 ) -> Result<ZhudongLoginWindowResult, String> {
     let store = state.store.clone();
-    let (stored_base, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
+    #[cfg(not(target_os = "macos"))]
+    let raw_profile_dir = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|dir| dir.join("zhudong-login-profile"));
+
+    let (stored_base, previous_refresh_cookie, _login_profile_dir) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let (base, _) = store.base_url_and_unit();
+            let prev_refresh = if store.snapshot().authenticated {
+                store
+                    .load_secrets()
+                    .ok()
+                    .and_then(|s| s.web_cookie)
+                    .and_then(|hdr| extract_cookie_from_header(&hdr, REFRESH_COOKIE_NAME))
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let profile_dir = raw_profile_dir.filter(|dir| std::fs::create_dir_all(dir).is_ok());
+            #[cfg(target_os = "macos")]
+            let profile_dir: Option<std::path::PathBuf> = None;
+            (base, prev_refresh, profile_dir)
+        })
         .await
         .map_err(|e| format!("读取站点配置失败: {e}"))?;
+
     let base_url = normalize_base_url(Some(&stored_base))?;
     let target_url = validate_same_origin_path(&base_url, path.as_deref())?;
     let target_url_str = target_url.to_string();
@@ -584,10 +651,16 @@ pub async fn open_login_window(
                 .min_inner_size(640.0, 520.0)
                 .center()
                 .resizable(true)
-                .incognito(true)
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| is_allowed_login_nav_url(url, &allowed_host))
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+
+        #[cfg(not(target_os = "macos"))]
+        let builder = if let Some(profile_dir) = _login_profile_dir {
+            builder.data_directory(profile_dir)
+        } else {
+            builder
+        };
 
         builder
             .build()
@@ -595,7 +668,7 @@ pub async fn open_login_window(
     }
 
     log::info!(
-        "[ZhudongAuth] 已打开隐身网页登录窗口: {}",
+        "[ZhudongAuth] 已打开网页安全登录窗口: {}",
         crate::url_for_log(&target_url_str)
     );
 
@@ -605,7 +678,7 @@ pub async fn open_login_window(
     let poll_base_url = base_url.clone();
 
     tauri::async_runtime::spawn(async move {
-        poll_login_window(poll_app, poll_base_url, generation).await;
+        poll_login_window(poll_app, poll_base_url, generation, previous_refresh_cookie).await;
     });
 
     Ok(ZhudongLoginWindowResult {
@@ -623,12 +696,20 @@ struct PollAuthSuccess {
     bearer_unsupported: bool,
 }
 
-async fn poll_login_window(app: AppHandle, base_url: String, generation: u64) {
+async fn poll_login_window(
+    app: AppHandle,
+    base_url: String,
+    generation: u64,
+    previous_refresh_cookie: Option<String>,
+) {
     let Ok(origin_url) = url::Url::parse(&base_url) else {
         return;
     };
-    // 记录已明确被服务端拒绝（401）或已消费的 new_api_refresh 值，绝不重复回放触发刷新轮换吊销
+    // 记录已明确被服务端拒绝（401）、已消费或属于旧账号的 new_api_refresh 值，防止切换账号时误复用旧会话
     let mut rejected_refresh_values: HashSet<String> = HashSet::new();
+    if let Some(prev) = previous_refresh_cookie {
+        rejected_refresh_values.insert(prev);
+    }
     let mut last_probed_legacy_cookie = String::new();
     let mut refresh_endpoint_unsupported = false;
 
@@ -878,6 +959,10 @@ async fn poll_login_window(app: AppHandle, base_url: String, generation: u64) {
                 );
                 emit_auth_changed(&app, &snapshot);
                 let _ = app.emit(WEB_LOGIN_COMPLETED_EVENT, &snapshot);
+                // 先瞬间隐藏窗口提升体验，再清理 WebView2 残留登录 Cookie，避免下次切换账号自动回登旧号
+                let _ = webview.hide();
+                let _ = webview.clear_all_browsing_data();
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 let _ = webview.close();
                 return;
             }
@@ -1298,12 +1383,19 @@ mod tests {
     #[test]
     fn login_nav_allowlist_permits_trusted_https_hosts_and_blocks_others() {
         for ok in [
+            "about:blank",
+            "about:srcdoc",
+            "blob:https://challenges.cloudflare.com/abc-123",
+            "blob:https://zzz.wbzai.cn/frame-1",
             "https://zzz.wbzai.cn/sign-in",
             "https://sub.wbzai.cn/oauth",
             "https://wbzai.cn/",
             "https://custom.example.com/login",
             "https://challenges.cloudflare.com/turnstile/v0",
             "https://cdn.cloudflare.com/script.js",
+            "https://static.cloudflareinsights.com/beacon.min.js",
+            "https://edge.cloudflare.net/challenge",
+            "https://verify.turnstile.com/widget",
             "https://github.com/login/oauth/authorize",
             "https://api.github.com/user",
             "https://linux.do/session",
@@ -1320,6 +1412,9 @@ mod tests {
         }
 
         for bad in [
+            "about:settings",
+            "blob:https://evil.example.com/phish",
+            "blob:http://zzz.wbzai.cn/frame",
             "http://zzz.wbzai.cn/sign-in",
             "file:///etc/passwd",
             "javascript:alert(1)",
@@ -1377,5 +1472,18 @@ mod tests {
 
         let empty_val = vec![("new_api_refresh".to_string(), "   ".to_string())];
         assert_eq!(extract_cookie_value(&empty_val, REFRESH_COOKIE_NAME), None);
+
+        assert_eq!(
+            extract_cookie_from_header(
+                "cf_clearance=abc; new_api_refresh=tok_123; foo=bar",
+                REFRESH_COOKIE_NAME
+            )
+            .as_deref(),
+            Some("tok_123")
+        );
+        assert_eq!(
+            extract_cookie_from_header("cf_clearance=abc", REFRESH_COOKIE_NAME),
+            None
+        );
     }
 }
