@@ -29,7 +29,11 @@ import {
 import { toast } from "@/lib/toast";
 import { settingsApi } from "@/lib/api/settings";
 import type { AppId } from "@/lib/api/types";
-import { formatCny, getSessionBalanceCny } from "@/lib/api/zhudong";
+import {
+  formatCny,
+  getSessionBalanceCny,
+  type ZhudongDesktopInstallerAppId,
+} from "@/lib/api/zhudong";
 import { ZHUDONG_APP_MAP } from "@/config/zhudongCatalog";
 import { useUpdate } from "@/contexts/UpdateContext";
 import { getCurrentVersion } from "@/lib/updater";
@@ -147,7 +151,10 @@ const DESKTOP_INSTALLER_LABELS = {
   toggleMoreToolsHide: "收起开发者工具（终端命令版）",
   moreToolsHint: "普通用户只需安装上方桌面客户端，无需关注下方命令行工具",
   workbuddyDesc: "腾讯官方桌面端 AI 办公与代码助手，支持多模型自由切换",
-  dshDesc: "DeepSeek 官方桌面客户端，开箱即用支持诛冬低倍率线路",
+  dshCardName: "DeepSeek 官方桌面端",
+  dshDesc: "DeepSeek 官方原版桌面客户端，开箱即用支持诛冬低倍率线路",
+  dshDesktopDesc:
+    "开源插件化 DSH 桌面增强版（DSH NEXT），自带插件市场、多 Profile 与恢复模式，国内高速直连下载",
   codexDesc:
     "OpenAI 官方桌面端（内置 Codex 编程工作台），安装后自动读取诛冬配置",
   kimiDesc:
@@ -157,6 +164,8 @@ const DESKTOP_INSTALLER_LABELS = {
   dshHint:
     "支持下载 DeepSeek 官方桌面图形安装包（可自选安装位置并创建桌面快捷方式）",
   dshTooltip: "下载并启动 DeepSeek 官方桌面安装向导",
+  dshDesktopTooltip:
+    "下载并启动 DSH Desktop（DSH NEXT）官方图形安装向导（国内魔搭 CDN 高速直连，可自选安装位置）",
   codexHint:
     "支持下载 OpenAI 官方 Codex 桌面客户端安装包（图形化向导一键安装，无需命令行）",
   codexTooltip:
@@ -185,15 +194,7 @@ function ZhudongAppsPageWithInstallers({
   const [openingApp, setOpeningApp] = useState<string | null>(null);
 
   const handleRestartAndOpen = useCallback(
-    async (
-      app:
-        | "workbuddy"
-        | "dsh"
-        | "codex"
-        | "kimi"
-        | "opencode"
-        | "claude-desktop",
-    ) => {
+    async (app: ZhudongDesktopInstallerAppId) => {
       if (openingApp) return;
       setOpeningApp(app);
       try {

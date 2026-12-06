@@ -225,13 +225,16 @@ interface DesktopInstallerLabels {
   toggleMoreToolsHide: string;
   moreToolsHint: string;
   workbuddyDesc: string;
+  dshCardName: string;
   dshDesc: string;
+  dshDesktopDesc: string;
   codexDesc: string;
   kimiDesc: string;
   opencodeDesc: string;
   claudeDesktopDesc: string;
   dshHint: string;
   dshTooltip: string;
+  dshDesktopTooltip: string;
   codexHint: string;
   codexTooltip: string;
   kimiHint: string;
@@ -262,13 +265,17 @@ const DEFAULT_DESKTOP_INSTALLER_LABELS: DesktopInstallerLabels = {
   toggleMoreToolsHide: "Hide developer command-line tools",
   moreToolsHint: "Most users only need the desktop clients above.",
   workbuddyDesc: "WorkBuddy official desktop assistant",
+  dshCardName: "DeepSeek",
   dshDesc: "DeepSeek official desktop client",
+  dshDesktopDesc:
+    "Open-source plugin-based DSH Desktop (DSH NEXT) with plugin market and profiles",
   codexDesc: "OpenAI official desktop app with built-in Codex workspace",
   kimiDesc: "Moonshot AI official Kimi Code desktop client",
   opencodeDesc: "OpenCode open-source desktop client",
   claudeDesktopDesc: "Claude official desktop workspace",
   dshHint: "Download the DeepSeek official desktop installer",
   dshTooltip: "Download and launch DeepSeek desktop installer",
+  dshDesktopTooltip: "Download and launch DSH Desktop (DSH NEXT) installer",
   codexHint: "Download the OpenAI Codex official desktop installer",
   codexTooltip: "Download and launch OpenAI Codex desktop installer",
   kimiHint: "Download the Kimi Code official desktop installer",
@@ -705,6 +712,12 @@ export function AppsPage({
   const dshInstallerProgress = showDesktopInstallers
     ? desktopInstaller?.progressByApp.get("dsh")
     : undefined;
+  const dshDesktopInstallerBusy =
+    showDesktopInstallers &&
+    Boolean(desktopInstaller?.busyApps.has("dsh-desktop"));
+  const dshDesktopInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("dsh-desktop")
+    : undefined;
   const codexInstallerBusy =
     showDesktopInstallers && Boolean(desktopInstaller?.busyApps.has("codex"));
   const codexInstallerProgress = showDesktopInstallers
@@ -838,6 +851,7 @@ export function AppsPage({
   const desktopClientCards: readonly {
     id: ZhudongDesktopInstallerAppId;
     app: AppId;
+    badge?: AppGlyphBadge;
     name: string;
     desc: string;
     tooltip: string;
@@ -866,7 +880,7 @@ export function AppsPage({
         {
           id: "dsh",
           app: "dsh",
-          name: "DeepSeek",
+          name: installerLabels.dshCardName,
           desc: installerLabels.dshDesc,
           tooltip: installerLabels.dshTooltip,
           featured: true,
@@ -875,6 +889,20 @@ export function AppsPage({
             : Boolean(desktopInstaller?.desktopClients?.dsh),
           busy: dshInstallerBusy,
           progress: dshInstallerProgress,
+        },
+        {
+          id: "dsh-desktop",
+          app: "dsh",
+          badge: "desktop",
+          name: "DSH Desktop",
+          desc: installerLabels.dshDesktopDesc,
+          tooltip: installerLabels.dshDesktopTooltip,
+          featured: true,
+          installed: desktopInstaller?.isDetectingDesktopClients
+            ? null
+            : Boolean(desktopInstaller?.desktopClients?.dshDesktop),
+          busy: dshDesktopInstallerBusy,
+          progress: dshDesktopInstallerProgress,
         },
         {
           id: "codex",
@@ -1360,7 +1388,11 @@ export function AppsPage({
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex min-w-0 items-start gap-3">
                           <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-subtle/70">
-                            <AppGlyph app={card.app} size={22} />
+                            <AppGlyph
+                              app={card.app}
+                              badge={card.badge}
+                              size={22}
+                            />
                           </span>
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">

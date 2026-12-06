@@ -242,14 +242,18 @@ export interface ZhudongInjectResult {
 export type ZhudongDesktopInstallerAppId =
   | "workbuddy"
   | "dsh"
+  | "dsh-desktop"
   | "codex"
   | "kimi"
   | "opencode"
   | "claude-desktop";
 
+export type ZhudongLaunchAppId = AppId | ZhudongDesktopInstallerAppId;
+
 export interface ZhudongDesktopClientsStatus {
   workbuddy: boolean;
   dsh: boolean;
+  dshDesktop: boolean;
   codex: boolean;
   kimi: boolean;
   opencode: boolean;
@@ -449,7 +453,9 @@ export const zhudongApi = {
     });
   },
 
-  async restartAndOpenApp(app: AppId): Promise<ZhudongAppLaunchResult> {
+  async restartAndOpenApp(
+    app: ZhudongLaunchAppId,
+  ): Promise<ZhudongAppLaunchResult> {
     return await invoke<ZhudongAppLaunchResult>(
       "zhudong_restart_and_open_app",
       { app },

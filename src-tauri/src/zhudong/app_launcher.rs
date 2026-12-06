@@ -32,6 +32,9 @@ const KIMI_UPDATE_BASE_URLS: [&str; 2] = [
     "https://code.kimi.com/kimi-code/desktop/",
     "https://github.com/MoonshotAI/kimi-code/releases/latest/download/",
 ];
+const DSH_DESKTOP_WEB_DOWNLOAD_BASE: &str = "https://www.dshdesktop.cn/api/downloads/";
+const DSH_DESKTOP_GITHUB_LATEST_API: &str =
+    "https://api.github.com/repos/anywhere-labs/dsh-desktop/releases/latest";
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -154,7 +157,7 @@ fn cli_launch_spec(app_id: &str) -> Option<CliLaunchSpec> {
 pub fn restart_and_open_app(app_id: &str) -> Result<ZhudongAppLaunchResult, String> {
     let normalized = app_id.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "workbuddy" | "claude-desktop" => {
+        "workbuddy" | "dsh-desktop" | "claude-desktop" => {
             restart_and_open_desktop_app(&normalized)?.ok_or_else(|| {
                 let name = desktop_display_name(&normalized);
                 format!("未检测到本机安装的 {name}，请先点击「下载官方安装包」安装后再打开")
@@ -190,6 +193,7 @@ fn desktop_display_name(app_id: &str) -> &'static str {
     match app_id {
         "workbuddy" => "WorkBuddy",
         "dsh" => "DeepSeek 桌面端",
+        "dsh-desktop" => "DSH Desktop",
         "codex" => "Codex 桌面端",
         "kimi" => "Kimi Code 桌面端",
         "claude-desktop" => "Claude Desktop",
@@ -394,6 +398,14 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
             allow_cli_fallback: true,
             check_start_apps_msix: false,
         }),
+        "dsh-desktop" => Some(WindowsDesktopAppSpec {
+            app_id: "dsh-desktop",
+            display_name: "DSH Desktop",
+            process_name: "DSH NEXT",
+            exe_name: "DSH NEXT.exe",
+            allow_cli_fallback: false,
+            check_start_apps_msix: false,
+        }),
         "codex" => Some(WindowsDesktopAppSpec {
             app_id: "codex",
             display_name: "Codex 桌面端",
@@ -557,6 +569,34 @@ if ($procs.Count -gt 0) {\n\
             .map(|p| resolve_workbuddy_launcher_exe(&p));
         return (true, path);
     }
+    if spec.app_id == "dsh-desktop" {
+        // DSH Desktop 开源桌面客户端包含 DSH NEXT（主推）、DSH Desktop（稳定版）与 DSH Desktop Beta 三个通道。
+        let script = "\
+$ProgressPreference = 'SilentlyContinue'\n\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+$procs = @()\n\
+$procs += @(Get-Process -Name 'DSH NEXT' -ErrorAction SilentlyContinue)\n\
+$procs += @(Get-Process -Name 'DSH Desktop' -ErrorAction SilentlyContinue)\n\
+$procs += @(Get-Process -Name 'DSH Desktop Beta' -ErrorAction SilentlyContinue)\n\
+if ($procs.Count -gt 0) {\n\
+  Write-Output '__RUNNING__'\n\
+  $p = $procs | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path\n\
+  if ($p) { Write-Output $p }\n\
+}";
+        let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) else {
+            return (false, None);
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        if lines.next() != Some("__RUNNING__") {
+            return (false, None);
+        }
+        let path = lines.next().map(PathBuf::from).filter(|p| p.is_file());
+        return (true, path);
+    }
     if spec.app_id != "codex" {
         return probe_windows_running_process(spec.process_name);
     }
@@ -593,6 +633,12 @@ fn kill_windows_desktop_processes(spec: &WindowsDesktopAppSpec) {
         // 同时结束 WorkBuddy-app.exe（5.x 真实主进程及其 daemon 进程树）与 WorkBuddy.exe，确保重启后重新读取 models.json。
         kill_windows_process_tree("WorkBuddy-app");
         kill_windows_process_tree("WorkBuddy");
+        return;
+    }
+    if spec.app_id == "dsh-desktop" {
+        kill_windows_process_tree("DSH NEXT");
+        kill_windows_process_tree("DSH Desktop");
+        kill_windows_process_tree("DSH Desktop Beta");
         return;
     }
     if spec.app_id != "codex" {
@@ -719,6 +765,30 @@ fn find_standard_windows_desktop_exe(app_id: &str) -> Option<PathBuf> {
                 );
             }
         }
+        "dsh-desktop" => {
+            if let Some(ref local) = local_app_data {
+                for (dir, exe) in [
+                    ("dsh-desktop-next", "DSH NEXT.exe"),
+                    ("DSH NEXT", "DSH NEXT.exe"),
+                    ("dsh-desktop", "DSH Desktop.exe"),
+                    ("DSH Desktop", "DSH Desktop.exe"),
+                    ("dsh-desktop-beta", "DSH Desktop Beta.exe"),
+                    ("DSH Desktop Beta", "DSH Desktop Beta.exe"),
+                ] {
+                    direct_candidates.push(local.join("Programs").join(dir).join(exe));
+                    direct_candidates.push(local.join(dir).join(exe));
+                }
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("DSH NEXT").join("DSH NEXT.exe"));
+                direct_candidates.push(pf.join("DSH Desktop").join("DSH Desktop.exe"));
+                direct_candidates.push(pf.join("DSH Desktop Beta").join("DSH Desktop Beta.exe"));
+            }
+            if let Some(ref pf86) = program_files_x86 {
+                direct_candidates.push(pf86.join("DSH NEXT").join("DSH NEXT.exe"));
+                direct_candidates.push(pf86.join("DSH Desktop").join("DSH Desktop.exe"));
+            }
+        }
         "claude-desktop" => {
             if let Some(ref local) = local_app_data {
                 direct_candidates.push(local.join("AnthropicClaude").join("claude.exe"));
@@ -839,9 +909,15 @@ fn is_plausible_desktop_exe_name(file_name: &str, expected_exe_name: &str) -> bo
         || lower == format!("{expected_stem} desktop.exe")
         || lower == format!("{expected_stem}-desktop.exe")
         || (expected_lower == "deepseek harness.exe"
+            && matches!(lower.as_str(), "deepseek-harness.exe" | "deepseek.exe"))
+        || (expected_lower == "dsh next.exe"
             && matches!(
                 lower.as_str(),
-                "deepseek-harness.exe" | "dsh-desktop.exe" | "deepseek.exe"
+                "dsh desktop.exe"
+                    | "dsh desktop beta.exe"
+                    | "dsh-desktop-next.exe"
+                    | "dsh-desktop.exe"
+                    | "dsh-desktop-beta.exe"
             ))
         || (expected_lower == "kimi code.exe"
             && matches!(lower.as_str(), "kimicode.exe" | "kimi-code.exe"))
@@ -855,32 +931,37 @@ fn discover_windows_desktop_via_powershell(
         "workbuddy" => (
             "$dn -like '*WorkBuddy*'",
             "@('WorkBuddy*.lnk')",
-            "WorkBuddy.exe",
+            "@('WorkBuddy.exe')",
         ),
         "dsh" => (
             "($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')",
             "@('DeepSeek*.lnk')",
-            "DeepSeek Harness.exe",
+            "@('DeepSeek Harness.exe')",
+        ),
+        "dsh-desktop" => (
+            "($dn -like '*DSH NEXT*' -or $dn -like '*DSH Desktop*')",
+            "@('DSH NEXT*.lnk', 'DSH Desktop*.lnk')",
+            "@('DSH NEXT.exe', 'DSH Desktop.exe', 'DSH Desktop Beta.exe')",
         ),
         "codex" => (
             "($dn -like '*OpenAI Codex*' -or $dn -eq 'Codex' -or $dn -like 'Codex Desktop*')",
             "@('Codex*.lnk')",
-            "Codex.exe",
+            "@('Codex.exe')",
         ),
         "kimi" => (
             "($dn -like '*Kimi Code*' -or $dn -like 'KimiCode*')",
             "@('Kimi Code*.lnk', 'KimiCode*.lnk')",
-            "Kimi Code.exe",
+            "@('Kimi Code.exe')",
         ),
         "claude-desktop" => (
             "($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')",
             "@('Claude.lnk', 'Claude Desktop*.lnk')",
-            "Claude.exe",
+            "@('Claude.exe')",
         ),
         "opencode" => (
             "($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')",
             "@('OpenCode.lnk', 'OpenCode Desktop*.lnk')",
-            "OpenCode.exe",
+            "@('OpenCode.exe')",
         ),
         _ => return None,
     };
@@ -907,7 +988,7 @@ fn discover_windows_desktop_via_powershell(
         "$ProgressPreference = 'SilentlyContinue'\n\
          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
          $ErrorActionPreference = 'SilentlyContinue'\n\
-         $exeName = '{exe_name}'\n\
+         $exeNames = {exe_name}\n\
          $regPaths = @(\n\
            'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
            'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
@@ -920,12 +1001,14 @@ fn discover_windows_desktop_via_powershell(
              if ({display_filter}) {{\n\
                $loc = ([string]$item.InstallLocation).Trim().Trim('\"')\n\
                if ($loc) {{\n\
-                 $cand = Join-Path $loc $exeName\n\
-                 if (Test-Path -LiteralPath $cand -PathType Leaf) {{ Write-Output ('EXE:' + $cand) }}\n\
-                 $appDirs = Get-ChildItem -LiteralPath $loc -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending\n\
-                 foreach ($ad in $appDirs) {{\n\
-                   $subCand = Join-Path $ad.FullName $exeName\n\
-                   if (Test-Path -LiteralPath $subCand -PathType Leaf) {{ Write-Output ('EXE:' + $subCand); break }}\n\
+                 foreach ($en in $exeNames) {{\n\
+                   $cand = Join-Path $loc $en\n\
+                   if (Test-Path -LiteralPath $cand -PathType Leaf) {{ Write-Output ('EXE:' + $cand) }}\n\
+                   $appDirs = Get-ChildItem -LiteralPath $loc -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending\n\
+                   foreach ($ad in $appDirs) {{\n\
+                     $subCand = Join-Path $ad.FullName $en\n\
+                     if (Test-Path -LiteralPath $subCand -PathType Leaf) {{ Write-Output ('EXE:' + $subCand); break }}\n\
+                   }}\n\
                  }}\n\
                }}\n\
                if ($item.DisplayIcon) {{\n\
@@ -1096,6 +1179,12 @@ fn macos_desktop_spec(app_id: &str) -> Option<MacosDesktopAppSpec> {
             bundle_id: Some("com.deepseek.dsh"),
             allow_cli_fallback: true,
         }),
+        "dsh-desktop" => Some(MacosDesktopAppSpec {
+            display_name: "DSH Desktop",
+            app_name: "DSH NEXT",
+            bundle_id: Some("ai.deepseek.dsh.desktop.next"),
+            allow_cli_fallback: false,
+        }),
         "codex" => Some(MacosDesktopAppSpec {
             display_name: "Codex 桌面端",
             app_name: "Codex",
@@ -1166,6 +1255,36 @@ fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
                 .is_ok_and(|content| content.contains("com.openai.codex"))
             {
                 return Some(candidate);
+            }
+        }
+    }
+
+    // DSH Desktop 包含 DSH NEXT（主推）、DSH Desktop（稳定版）与 DSH Desktop Beta 三个发行通道。
+    if spec.bundle_id == Some("ai.deepseek.dsh.desktop.next") {
+        for alt_name in ["DSH Desktop", "DSH Desktop Beta"] {
+            let sys = PathBuf::from(format!("/Applications/{alt_name}.app"));
+            if sys.is_dir() {
+                return Some(sys);
+            }
+            if !home.as_os_str().is_empty() {
+                let user = home.join("Applications").join(format!("{alt_name}.app"));
+                if user.is_dir() {
+                    return Some(user);
+                }
+            }
+        }
+        for alt_bundle_id in ["ai.deepseek.dsh.desktop", "ai.deepseek.dsh.desktop.beta"] {
+            let mut cmd = Command::new("/usr/bin/mdfind");
+            cmd.arg(format!("kMDItemCFBundleIdentifier == '{alt_bundle_id}'"));
+            if let Some(out) = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
+                .filter(|out| out.status.success())
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+                    let path = PathBuf::from(line);
+                    if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
+                        return Some(path);
+                    }
+                }
             }
         }
     }
@@ -1307,7 +1426,7 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
 fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
     match app_id {
         "opencode" | "dsh" | "codex" | "kimi" => Ok(None),
-        "workbuddy" | "claude-desktop" => Err(format!(
+        "workbuddy" | "dsh-desktop" | "claude-desktop" => Err(format!(
             "Linux 暂不支持自动重启打开 {}，请手动启动桌面客户端",
             desktop_display_name(app_id)
         )),
@@ -1315,7 +1434,7 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
     }
 }
 
-/// 快速只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / Codex / Kimi Code / OpenCode / Claude Desktop）。
+/// 快速只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / DSH Desktop / Codex / Kimi Code / OpenCode / Claude Desktop）。
 ///
 /// 绝不终止运行中进程，也不因仅存在配置目录而误报已安装。
 #[cfg(target_os = "windows")]
@@ -1323,6 +1442,7 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
     let mut status = ZhudongDesktopClientsStatus {
         workbuddy: find_standard_windows_desktop_exe("workbuddy").is_some(),
         dsh: find_standard_windows_desktop_exe("dsh").is_some(),
+        dsh_desktop: find_standard_windows_desktop_exe("dsh-desktop").is_some(),
         codex: find_standard_windows_desktop_exe("codex").is_some(),
         kimi: find_standard_windows_desktop_exe("kimi").is_some(),
         opencode: find_standard_windows_desktop_exe("opencode").is_some(),
@@ -1331,6 +1451,7 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
 
     if status.workbuddy
         && status.dsh
+        && status.dsh_desktop
         && status.codex
         && status.kimi
         && status.opencode
@@ -1348,12 +1469,15 @@ $ProgressPreference = 'SilentlyContinue'\n\
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
 $ErrorActionPreference = 'SilentlyContinue'\n\
 $found = @{}\n\
-$procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'codex' = 'Codex'; 'kimi' = 'Kimi Code'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
+$procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'dsh-desktop' = 'DSH NEXT'; 'codex' = 'Codex'; 'kimi' = 'Kimi Code'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
 foreach ($k in $procMap.Keys) {\n\
   if (@(Get-Process -Name $procMap[$k] -ErrorAction SilentlyContinue).Count -gt 0) { $found[$k] = $true }\n\
 }\n\
 if (-not $found['workbuddy']) {\n\
   if (@(Get-Process -Name 'WorkBuddy-app' -ErrorAction SilentlyContinue).Count -gt 0) { $found['workbuddy'] = $true }\n\
+}\n\
+if (-not $found['dsh-desktop']) {\n\
+  if (@(Get-Process -Name 'DSH Desktop' -ErrorAction SilentlyContinue).Count -gt 0 -or @(Get-Process -Name 'DSH Desktop Beta' -ErrorAction SilentlyContinue).Count -gt 0) { $found['dsh-desktop'] = $true }\n\
 }\n\
 if (-not $found['codex']) {\n\
   if (@(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' }).Count -gt 0) { $found['codex'] = $true }\n\
@@ -1369,6 +1493,7 @@ foreach ($rp in $regPaths) {\n\
     if (-not $dn) { continue }\n\
     if (-not $found['workbuddy'] -and ($dn -like '*WorkBuddy*')) { $found['workbuddy'] = $true }\n\
     if (-not $found['dsh'] -and ($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')) { $found['dsh'] = $true }\n\
+    if (-not $found['dsh-desktop'] -and ($dn -like '*DSH NEXT*' -or $dn -like '*DSH Desktop*')) { $found['dsh-desktop'] = $true }\n\
     if (-not $found['codex'] -and ($dn -like '*OpenAI Codex*' -or $dn -eq 'Codex' -or $dn -like 'Codex Desktop*')) { $found['codex'] = $true }\n\
     if (-not $found['kimi'] -and ($dn -like '*Kimi Code*' -or $dn -like 'KimiCode*')) { $found['kimi'] = $true }\n\
     if (-not $found['opencode'] -and ($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')) { $found['opencode'] = $true }\n\
@@ -1403,6 +1528,7 @@ $ws = New-Object -ComObject WScript.Shell\n\
 $lnkRules = @(\n\
   @{ id = 'workbuddy'; pats = @('WorkBuddy*.lnk'); exe = 'WorkBuddy.exe' },\n\
   @{ id = 'dsh'; pats = @('DeepSeek*.lnk'); exe = 'DeepSeek Harness.exe' },\n\
+  @{ id = 'dsh-desktop'; pats = @('DSH NEXT*.lnk', 'DSH Desktop*.lnk'); exe = 'DSH NEXT.exe' },\n\
   @{ id = 'codex'; pats = @('Codex*.lnk'); exe = 'Codex.exe' },\n\
   @{ id = 'kimi'; pats = @('Kimi Code*.lnk', 'KimiCode*.lnk'); exe = 'Kimi Code.exe' },\n\
   @{ id = 'opencode'; pats = @('OpenCode.lnk', 'OpenCode Desktop*.lnk'); exe = 'OpenCode.exe' },\n\
@@ -1434,6 +1560,7 @@ foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
                 match found_id.trim() {
                     "workbuddy" => status.workbuddy = true,
                     "dsh" => status.dsh = true,
+                    "dsh-desktop" => status.dsh_desktop = true,
                     "codex" => status.codex = true,
                     "kimi" => status.kimi = true,
                     "opencode" => status.opencode = true,
@@ -1451,6 +1578,9 @@ foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
                     }
                     "dsh" if is_plausible_desktop_exe(path, "DeepSeek Harness.exe") => {
                         status.dsh = true;
+                    }
+                    "dsh-desktop" if is_plausible_desktop_exe(path, "DSH NEXT.exe") => {
+                        status.dsh_desktop = true;
                     }
                     "codex" if is_plausible_desktop_exe(path, "Codex.exe") => {
                         status.codex = true;
@@ -1480,11 +1610,18 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
         let Some(spec) = macos_desktop_spec(app_id) else {
             return false;
         };
-        find_macos_app_bundle(&spec).is_some() || macos_is_app_running(spec.app_name)
+        if find_macos_app_bundle(&spec).is_some() || macos_is_app_running(spec.app_name) {
+            return true;
+        }
+        if app_id == "dsh-desktop" {
+            return macos_is_app_running("DSH Desktop") || macos_is_app_running("DSH Desktop Beta");
+        }
+        false
     };
     ZhudongDesktopClientsStatus {
         workbuddy: probe("workbuddy"),
         dsh: probe("dsh"),
+        dsh_desktop: probe("dsh-desktop"),
         codex: probe("codex"),
         kimi: probe("kimi"),
         opencode: probe("opencode"),
@@ -1497,9 +1634,14 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
 pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
     let opencode_desktop = Path::new("/usr/bin/opencode-desktop").is_file()
         || Path::new("/usr/local/bin/opencode-desktop").is_file();
+    let dsh_desktop = Path::new("/usr/bin/dsh-desktop-next").is_file()
+        || Path::new("/usr/local/bin/dsh-desktop-next").is_file()
+        || Path::new("/usr/bin/dsh-desktop").is_file()
+        || Path::new("/usr/local/bin/dsh-desktop").is_file();
     ZhudongDesktopClientsStatus {
         workbuddy: false,
         dsh: false,
+        dsh_desktop,
         codex: false,
         kimi: false,
         opencode: opencode_desktop,
@@ -1617,6 +1759,22 @@ struct KimiLatestMeta {
     files: Vec<KimiLatestFile>,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseMeta {
+    #[serde(default)]
+    tag_name: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
 fn emit_installer_progress(
     app: &AppHandle,
     app_id: &str,
@@ -1658,7 +1816,7 @@ async fn download_and_launch_installer_inner(
 ) -> Result<ZhudongInstallerResult, String> {
     if !matches!(
         app_id,
-        "workbuddy" | "dsh" | "codex" | "kimi" | "claude-desktop" | "opencode"
+        "workbuddy" | "dsh" | "dsh-desktop" | "codex" | "kimi" | "claude-desktop" | "opencode"
     ) {
         return Err(
             "该工具暂未提供官方桌面安装包，请前往客户端安装中心展开更多开发者工具安装".to_string(),
@@ -1675,6 +1833,7 @@ async fn download_and_launch_installer_inner(
 
     let spec = match app_id {
         "workbuddy" => resolve_workbuddy_installer().await?,
+        "dsh-desktop" => resolve_dsh_desktop_installer().await?,
         "kimi" => resolve_kimi_installer().await?,
         "dsh" => {
             let s = static_installer_spec("dsh", std::env::consts::OS, std::env::consts::ARCH)?;
@@ -2043,6 +2202,332 @@ async fn resolve_kimi_installer() -> Result<ResolvedInstallerSpec, String> {
             last_error
         }
     ))
+}
+
+/// 严格校验 DSH Desktop 下载地址：仅允许 `https://` 且域名必须为
+/// `dshdesktop.cn` / `*.dshdesktop.cn`、`modelscope.cn` / `*.modelscope.cn` 或 GitHub 官方发布域名。
+fn validate_dsh_desktop_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("DSH Desktop 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("DSH Desktop 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("DSH Desktop 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("DSH Desktop 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "dshdesktop.cn"
+        || host.ends_with(".dshdesktop.cn")
+        || host == "modelscope.cn"
+        || host.ends_with(".modelscope.cn")
+        || host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com";
+    if !allowed {
+        return Err(format!("拒绝从非官方域名下载 DSH Desktop 安装包: {host}"));
+    }
+    Ok(parsed)
+}
+
+fn dsh_desktop_web_download_url(os: &str, arch: &str) -> Result<String, String> {
+    match (os, arch) {
+        ("windows", _) => Ok(format!(
+            "{DSH_DESKTOP_WEB_DOWNLOAD_BASE}windows?fromweb=1&channel=next"
+        )),
+        ("macos", "aarch64") => Ok(format!(
+            "{DSH_DESKTOP_WEB_DOWNLOAD_BASE}mac?fromweb=1&channel=next&arch=arm64"
+        )),
+        ("macos", _) => Ok(format!(
+            "{DSH_DESKTOP_WEB_DOWNLOAD_BASE}mac?fromweb=1&channel=next&arch=x64"
+        )),
+        _ => Err(
+            "Linux 请前往 https://github.com/anywhere-labs/dsh-desktop/releases 下载 .deb 或 .AppImage 安装包"
+                .to_string(),
+        ),
+    }
+}
+
+fn infer_dsh_desktop_version_from_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    for prefix in [
+        "DSH-NEXT-",
+        "DSH-Desktop-Beta-",
+        "DSH-Desktop-",
+        "DSH%20Desktop-",
+        "DSH Desktop-",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            for marker in [
+                "-x64-Setup.",
+                "-arm64-Setup.",
+                "-arm64.dmg",
+                "-x64.dmg",
+                "-universal.dmg",
+            ] {
+                if let Some(idx) = rest.find(marker) {
+                    let ver = rest[..idx].trim();
+                    if !ver.is_empty() {
+                        return Some(ver.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_dsh_desktop_spec_from_url(
+    raw_url: &str,
+    os: &str,
+    arch: &str,
+) -> Result<ResolvedInstallerSpec, String> {
+    let parsed = validate_dsh_desktop_download_url(raw_url)?;
+    let last_segment = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default();
+    let version = infer_dsh_desktop_version_from_name(last_segment);
+    let safe_ver = sanitize_version_for_filename(version.as_deref());
+    let ext = infer_installer_extension(&parsed, os);
+    let filename = match (os, arch) {
+        ("windows", _) => format!("DSH-Desktop-{safe_ver}-x64-Setup.{ext}"),
+        ("macos", "aarch64") => format!("DSH-Desktop-{safe_ver}-arm64.{ext}"),
+        ("macos", _) => format!("DSH-Desktop-{safe_ver}-x64.{ext}"),
+        _ => format!("DSH-Desktop-{safe_ver}.{ext}"),
+    };
+    Ok(ResolvedInstallerSpec {
+        display_name: "DSH Desktop",
+        version,
+        url: parsed.to_string(),
+        filename,
+        expected_sha256: None,
+    })
+}
+
+fn parse_sha256sums_for_file(body: &str, target_filename: &str) -> Option<String> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let clean_name = name.trim_start_matches('*');
+        if clean_name == target_filename
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_dsh_desktop_github_release(
+    body: &str,
+    os: &str,
+    arch: &str,
+) -> Result<(ResolvedInstallerSpec, String, Option<String>), String> {
+    let meta: GitHubReleaseMeta =
+        serde_json::from_str(body).map_err(|e| format!("解析 DSH Desktop 发布信息失败: {e}"))?;
+    let picked = match (os, arch) {
+        ("windows", "aarch64") => meta
+            .assets
+            .iter()
+            .find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with("-arm64-setup.exe")
+            })
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-x64-setup.exe"))
+            })
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            }),
+        ("windows", _) => meta
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with("-x64-setup.exe"))
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            }),
+        ("macos", "aarch64") => meta
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with("-arm64.dmg"))
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-universal.dmg"))
+            })
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            }),
+        ("macos", _) => meta
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with("-x64.dmg"))
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-universal.dmg"))
+            })
+            .or_else(|| {
+                meta.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            }),
+        _ => None,
+    }
+    .ok_or_else(|| "未在官方发布清单中找到匹配当前系统的 DSH Desktop 安装包".to_string())?;
+
+    let parsed_url = validate_dsh_desktop_download_url(&picked.browser_download_url)?;
+    let version = meta
+        .tag_name
+        .as_deref()
+        .map(|t| t.trim().trim_start_matches('v').to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| infer_dsh_desktop_version_from_name(&picked.name));
+    let safe_ver = sanitize_version_for_filename(version.as_deref());
+    let ext = infer_installer_extension(&parsed_url, os);
+    let filename = match (os, arch) {
+        ("windows", _) => format!("DSH-Desktop-{safe_ver}-x64-Setup.{ext}"),
+        ("macos", "aarch64") => format!("DSH-Desktop-{safe_ver}-arm64.{ext}"),
+        ("macos", _) => format!("DSH-Desktop-{safe_ver}-x64.{ext}"),
+        _ => format!("DSH-Desktop-{safe_ver}.{ext}"),
+    };
+    let sha256sums_url = meta
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .and_then(|a| validate_dsh_desktop_download_url(&a.browser_download_url).ok())
+        .map(|u| u.to_string());
+
+    Ok((
+        ResolvedInstallerSpec {
+            display_name: "DSH Desktop",
+            version,
+            url: parsed_url.to_string(),
+            filename,
+            expected_sha256: None,
+        },
+        picked.name.clone(),
+        sha256sums_url,
+    ))
+}
+
+async fn resolve_dsh_desktop_installer() -> Result<ResolvedInstallerSpec, String> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let web_url = dsh_desktop_web_download_url(os, arch)?;
+    let ua = format!("ZhudongManager/{}", env!("CARGO_PKG_VERSION"));
+    let mut last_error = String::new();
+
+    // 1. 优先使用官网 www.dshdesktop.cn 官方下载分发接口（国内直连魔搭 ModelScope CDN，速度快）
+    let no_redirect_builder = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(&ua)
+        .timeout(METADATA_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Ok(no_redirect_client) =
+        crate::proxy::http_client::build_for_url(no_redirect_builder, &web_url)
+    {
+        match no_redirect_client
+            .get(&web_url)
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_redirection() => {
+                if let Some(location) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let resolved = url::Url::parse(&web_url)
+                        .and_then(|base| base.join(location.trim()))
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| location.trim().to_string());
+                    match parse_dsh_desktop_spec_from_url(&resolved, os, arch) {
+                        Ok(spec) => return Ok(spec),
+                        Err(err) => {
+                            log::warn!("[app_launcher] 校验 DSH Desktop 官网跳转地址失败: {err}");
+                            last_error = err;
+                        }
+                    }
+                } else {
+                    last_error = "DSH Desktop 官网未返回安装包跳转地址".to_string();
+                }
+            }
+            Ok(resp) => {
+                last_error = format!("DSH Desktop 官网下载接口返回异常状态: {}", resp.status());
+            }
+            Err(err) => {
+                log::warn!("[app_launcher] 请求 DSH Desktop 官网下载接口失败: {err}");
+                last_error = format!("请求 DSH Desktop 官网失败: {err}");
+            }
+        }
+    }
+
+    // 2. 自动回退 GitHub Releases 官方最新稳定版（anywhere-labs/dsh-desktop）
+    let client = crate::proxy::http_client::get();
+    let resp = client
+        .get(DSH_DESKTOP_GITHUB_LATEST_API)
+        .timeout(METADATA_TIMEOUT)
+        .header(reqwest::header::USER_AGENT, &ua)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|err| {
+            format!("获取 DSH Desktop 官方安装包地址失败（官网: {last_error}；GitHub: {err}）")
+        })?
+        .error_for_status()
+        .map_err(|err| {
+            format!("获取 DSH Desktop 官方安装包地址失败（官网: {last_error}；GitHub: {err}）")
+        })?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|err| format!("读取 DSH Desktop 发布清单失败: {err}"))?;
+    let (mut spec, asset_name, sha256sums_url) = parse_dsh_desktop_github_release(&body, os, arch)?;
+
+    if let Some(sums_url) = sha256sums_url {
+        if let Ok(sums_client) = build_installer_download_client(&sums_url) {
+            if let Ok(sums_resp) = sums_client
+                .get(&sums_url)
+                .timeout(METADATA_TIMEOUT)
+                .header(ACCEPT_ENCODING, "identity")
+                .send()
+                .await
+            {
+                if let Ok(ok_resp) = sums_resp.error_for_status() {
+                    if let Ok(sums_text) = ok_resp.text().await {
+                        spec.expected_sha256 = parse_sha256sums_for_file(&sums_text, &asset_name);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(spec)
 }
 
 fn sanitize_version_for_filename(version: Option<&str>) -> String {
@@ -3206,6 +3691,23 @@ files:\n\
         ));
         assert_eq!(cli_launch_spec("dsh").unwrap().cli_cmd, "dsh web");
         assert_eq!(desktop_display_name("dsh"), "DeepSeek 桌面端");
+        assert_eq!(desktop_display_name("dsh-desktop"), "DSH Desktop");
+        assert!(is_plausible_desktop_exe_name(
+            "DSH NEXT.exe",
+            "DSH NEXT.exe"
+        ));
+        assert!(is_plausible_desktop_exe_name(
+            "DSH Desktop.exe",
+            "DSH NEXT.exe"
+        ));
+        assert!(is_plausible_desktop_exe_name(
+            "DSH Desktop Beta.exe",
+            "DSH NEXT.exe"
+        ));
+        assert!(!is_plausible_desktop_exe_name(
+            "dsh-desktop.exe",
+            "DeepSeek Harness.exe"
+        ));
         assert!(!is_plausible_desktop_exe_name(
             "wb-switch-rust.exe",
             "WorkBuddy.exe"
@@ -3222,5 +3724,94 @@ files:\n\
             "unins000.exe",
             "WorkBuddy.exe"
         ));
+    }
+
+    #[test]
+    fn dsh_desktop_download_url_allowlist_and_release_parsers_work() {
+        for ok_url in [
+            "https://www.dshdesktop.cn/api/downloads/windows?fromweb=1&channel=next",
+            "https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/DSH-NEXT-2.0.24-next-x64-Setup.exe",
+            "https://cdn-lfs-cn-1.modelscope.cn/prod/lfs-objects/80/47/abc?filename=DSH-NEXT.exe",
+            "https://github.com/anywhere-labs/dsh-desktop/releases/download/v2.0.24-next/DSH-NEXT-2.0.24-next-x64-Setup.exe",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+        ] {
+            assert!(
+                validate_dsh_desktop_download_url(ok_url).is_ok(),
+                "expected allowed URL: {ok_url}"
+            );
+        }
+        for bad_url in [
+            "http://www.dshdesktop.cn/api/downloads/windows",
+            "https://dshdesktop.cn.evil.org/setup.exe",
+            "https://modelscope.cn.attacker.com/setup.exe",
+            "https://127.0.0.1/setup.exe",
+            "https://user:pass@github.com/anywhere-labs/dsh-desktop/releases/latest",
+        ] {
+            assert!(
+                validate_dsh_desktop_download_url(bad_url).is_err(),
+                "expected rejected URL: {bad_url}"
+            );
+        }
+
+        assert!(dsh_desktop_web_download_url("windows", "x86_64")
+            .unwrap()
+            .contains("windows?fromweb=1&channel=next"));
+        assert!(dsh_desktop_web_download_url("macos", "aarch64")
+            .unwrap()
+            .contains("arch=arm64"));
+        assert!(dsh_desktop_web_download_url("macos", "x86_64")
+            .unwrap()
+            .contains("arch=x64"));
+        assert!(dsh_desktop_web_download_url("linux", "x86_64").is_err());
+
+        let ms_spec = parse_dsh_desktop_spec_from_url(
+            "https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/DSH-NEXT-2.0.24-next-x64-Setup.exe",
+            "windows",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(ms_spec.version.as_deref(), Some("2.0.24-next"));
+        assert_eq!(ms_spec.filename, "DSH-Desktop-2.0.24-next-x64-Setup.exe");
+
+        let release_json = r#"{
+            "tag_name": "v2.0.24-next",
+            "assets": [
+                {
+                    "name": "DSH-NEXT-2.0.24-next-x64-Setup.exe",
+                    "browser_download_url": "https://github.com/anywhere-labs/dsh-desktop/releases/download/v2.0.24-next/DSH-NEXT-2.0.24-next-x64-Setup.exe"
+                },
+                {
+                    "name": "DSH-NEXT-2.0.24-next-arm64.dmg",
+                    "browser_download_url": "https://github.com/anywhere-labs/dsh-desktop/releases/download/v2.0.24-next/DSH-NEXT-2.0.24-next-arm64.dmg"
+                },
+                {
+                    "name": "DSH-NEXT-2.0.24-next-x64.dmg",
+                    "browser_download_url": "https://github.com/anywhere-labs/dsh-desktop/releases/download/v2.0.24-next/DSH-NEXT-2.0.24-next-x64.dmg"
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/anywhere-labs/dsh-desktop/releases/download/v2.0.24-next/SHA256SUMS.txt"
+                }
+            ]
+        }"#;
+        let (win_spec, win_asset, sums_url) =
+            parse_dsh_desktop_github_release(release_json, "windows", "x86_64").unwrap();
+        assert_eq!(win_spec.version.as_deref(), Some("2.0.24-next"));
+        assert_eq!(win_asset, "DSH-NEXT-2.0.24-next-x64-Setup.exe");
+        assert!(sums_url.is_some());
+
+        let (mac_arm_spec, _, _) =
+            parse_dsh_desktop_github_release(release_json, "macos", "aarch64").unwrap();
+        assert!(mac_arm_spec.url.ends_with("-arm64.dmg"));
+        let (mac_x64_spec, _, _) =
+            parse_dsh_desktop_github_release(release_json, "macos", "x86_64").unwrap();
+        assert!(mac_x64_spec.url.ends_with("-x64.dmg"));
+
+        let sums_body = "8047a82ea030da0616f69dcc2223394e1194033a3503ab45f15fd6abc8179803  DSH-NEXT-2.0.24-next-x64-Setup.exe\n";
+        assert_eq!(
+            parse_sha256sums_for_file(sums_body, "DSH-NEXT-2.0.24-next-x64-Setup.exe").as_deref(),
+            Some("8047a82ea030da0616f69dcc2223394e1194033a3503ab45f15fd6abc8179803")
+        );
+        assert_eq!(parse_sha256sums_for_file(sums_body, "missing.exe"), None);
     }
 }

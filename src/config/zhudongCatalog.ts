@@ -34,8 +34,12 @@ export const ZHUDONG_TUTORIAL_CHAPTERS: readonly ZhudongTutorialChapter[] = [
 
 export type ZhudongShellMode = "zhudong" | "expert";
 
+export type ZhudongManagedAppId = AppId | "dsh-desktop";
+
 export interface ZhudongAppSpec {
-  id: AppId;
+  id: ZhudongManagedAppId;
+  /** 底层配置同步目标应用 ID（默认等于 id；如 dsh-desktop 与 dsh 共用 DSH 配置引擎） */
+  configAppId?: AppId;
   name: string;
   shortName: string;
   tagline: string;
@@ -55,9 +59,16 @@ export interface ZhudongAppSpec {
   supportsTerminalLaunch: boolean;
   isDesktopClient?: boolean;
   desktopInstallerId?: ZhudongDesktopInstallerAppId;
+  glyphBadge?: "terminal" | "desktop";
   featured?: boolean;
   toolName?: ToolName;
   configPathHint: string;
+}
+
+export function getZhudongConfigAppId(
+  app: Pick<ZhudongAppSpec, "id" | "configAppId">,
+): AppId {
+  return app.configAppId ?? (app.id as AppId);
 }
 
 export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
@@ -93,12 +104,13 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
   },
   {
     id: "dsh",
-    name: "DeepSeek 桌面端",
+    name: "DeepSeek 官方桌面端",
     shortName: "DeepSeek",
-    tagline: "DeepSeek 官方桌面客户端，常驻 0.12x 低倍率或官 Key 峰谷优惠",
+    tagline: "DeepSeek 官方原版桌面客户端，常驻 0.12x 低倍率或官 Key 峰谷优惠",
     protocol: "OpenAI 兼容",
     endpoint: ZHUDONG_OPENAI_BASE,
-    endpointNote: "推荐绑定 deepseek 或 deepseek官key 分组",
+    endpointNote:
+      "推荐绑定 deepseek 或 deepseek官key 分组，配置与 DSH Desktop 实时互通",
     recommendedGroups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
     defaultModel: "deepseek-v4-pro",
     suggestedModels: ["deepseek-v4-pro", "deepseek-v4.1-flash"],
@@ -110,6 +122,29 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     featured: true,
     toolName: "dsh",
     configPathHint: "~/.dsh/profiles",
+  },
+  {
+    id: "dsh-desktop",
+    configAppId: "dsh",
+    name: "DSH Desktop",
+    shortName: "DSH Desktop",
+    tagline:
+      "开源插件化 DSH 桌面增强版（DSH NEXT），自带插件市场、多 Profile 与恢复模式，国内高速直连下载",
+    protocol: "OpenAI 兼容",
+    endpoint: ZHUDONG_OPENAI_BASE,
+    endpointNote:
+      "自动写入 ~/.dsh（含自定义 Profile 与独立数据目录），配置后点「重启并打开」立即生效",
+    recommendedGroups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    defaultModel: "deepseek-v4-pro",
+    suggestedModels: ["deepseek-v4-pro", "deepseek-v4.1-flash"],
+    supportsOfficialSwitch: false,
+    supportsLocalProxy: false,
+    supportsTerminalLaunch: false,
+    isDesktopClient: true,
+    desktopInstallerId: "dsh-desktop",
+    glyphBadge: "desktop",
+    featured: true,
+    configPathHint: "~/.dsh/profiles/desktop",
   },
   {
     id: "opencode",
@@ -356,8 +391,9 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
   },
 ] as const;
 
-export const ZHUDONG_APP_MAP: Partial<Record<AppId, ZhudongAppSpec>> =
-  Object.fromEntries(ZHUDONG_APPS.map((app) => [app.id, app]));
+export const ZHUDONG_APP_MAP: Partial<
+  Record<ZhudongManagedAppId, ZhudongAppSpec>
+> = Object.fromEntries(ZHUDONG_APPS.map((app) => [app.id, app]));
 
 export interface FallbackGroupCatalogItem {
   name: string;

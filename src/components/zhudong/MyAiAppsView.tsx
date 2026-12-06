@@ -41,6 +41,7 @@ import {
 } from "@/lib/api/zhudong";
 import {
   getGroupRatioBadge,
+  getZhudongConfigAppId,
   ZHUDONG_APPS,
   ZHUDONG_DOCS_URL,
   ZHUDONG_FALLBACK_GROUPS,
@@ -48,6 +49,7 @@ import {
   ZHUDONG_QQ_GROUP,
   ZHUDONG_SITE_ORIGIN,
   type ZhudongAppSpec,
+  type ZhudongManagedAppId,
 } from "@/config/zhudongCatalog";
 import {
   useZhudongAppsSyncStatus,
@@ -110,12 +112,16 @@ interface MyAiAppsViewProps {
   onNavigateTools: () => void;
 }
 
-const FLAGSHIP_APP_IDS: AppId[] = ZHUDONG_APPS.map((a) => a.id);
+const FLAGSHIP_APP_IDS: ZhudongManagedAppId[] = ZHUDONG_APPS.map((a) => a.id);
+const FLAGSHIP_CONFIG_APP_IDS: AppId[] = Array.from(
+  new Set(ZHUDONG_APPS.map((a) => getZhudongConfigAppId(a))),
+);
 
-// 未安装软件时的优先顺序（优先 6 款官方桌面客户端：WorkBuddy、DeepSeek、Codex、Kimi Code、OpenCode、Claude Desktop）
-const DOMESTIC_POPULAR_ORDER: readonly AppId[] = [
+// 未安装软件时的优先顺序（优先 7 款官方桌面客户端：WorkBuddy、DeepSeek、DSH Desktop、Codex、Kimi Code、OpenCode、Claude Desktop）
+const DOMESTIC_POPULAR_ORDER: readonly ZhudongManagedAppId[] = [
   "workbuddy",
   "dsh",
+  "dsh-desktop",
   "codex",
   "kimi",
   "opencode",
@@ -128,17 +134,18 @@ const DOMESTIC_POPULAR_ORDER: readonly AppId[] = [
   "omp",
 ];
 
-function getDomesticPriorityRank(appId: AppId): number {
+function getDomesticPriorityRank(appId: ZhudongManagedAppId): number {
   const idx = DOMESTIC_POPULAR_ORDER.indexOf(appId);
   return idx === -1 ? DOMESTIC_POPULAR_ORDER.length : idx;
 }
 
 function getDesktopInstallerId(
-  appId: AppId,
+  appId: ZhudongManagedAppId,
 ): ZhudongDesktopInstallerAppId | null {
   if (
     appId === "workbuddy" ||
     appId === "dsh" ||
+    appId === "dsh-desktop" ||
     appId === "codex" ||
     appId === "kimi" ||
     appId === "opencode" ||
@@ -219,12 +226,14 @@ export function MyAiAppsView({
   onNavigateWallet,
   onNavigateTools,
 }: MyAiAppsViewProps) {
-  const [selectedAppId, setSelectedAppId] = useState<AppId>(() => {
-    const candidate = focusRequest?.app ?? initialAppId;
-    return candidate && FLAGSHIP_APP_IDS.includes(candidate)
-      ? candidate
-      : "workbuddy";
-  });
+  const [selectedAppId, setSelectedAppId] = useState<ZhudongManagedAppId>(
+    () => {
+      const candidate = focusRequest?.app ?? initialAppId;
+      return candidate && FLAGSHIP_APP_IDS.includes(candidate)
+        ? candidate
+        : "workbuddy";
+    },
+  );
   const userManuallySelectedAppRef = useRef(
     Boolean(focusRequest?.app || initialAppId),
   );
@@ -270,12 +279,13 @@ export function MyAiAppsView({
     onFocusHandledRef.current?.();
   }, [focusRequest]);
 
-  useTrayAppPageSeen(selectedAppId);
-
   const selectedApp = useMemo(
     () => ZHUDONG_APPS.find((a) => a.id === selectedAppId) ?? ZHUDONG_APPS[0],
     [selectedAppId],
   );
+  const selectedConfigAppId = getZhudongConfigAppId(selectedApp);
+
+  useTrayAppPageSeen(selectedConfigAppId);
 
   const sessionQuery = useZhudongSession();
   const session = sessionQuery.data;
@@ -292,7 +302,7 @@ export function MyAiAppsView({
     size: 100,
     enabled: isAuthenticated,
   });
-  const syncStatusQuery = useZhudongAppsSyncStatus(FLAGSHIP_APP_IDS);
+  const syncStatusQuery = useZhudongAppsSyncStatus(FLAGSHIP_CONFIG_APP_IDS);
   const pricingQuery = useZhudongPricing(true);
 
   const createTokenMutation = useZhudongCreateToken();
@@ -316,7 +326,7 @@ export function MyAiAppsView({
     handleCancelUpgrade,
   } = useToolManagement(undefined, { autoCheckVersions: false });
 
-  const { checkProvider, isChecking } = useStreamCheck(selectedAppId);
+  const { checkProvider, isChecking } = useStreamCheck(selectedConfigAppId);
 
   const [selectedModels, setSelectedModels] = useState<Record<string, string>>(
     {},
@@ -337,15 +347,11 @@ export function MyAiAppsView({
 
   // Batch inject modal state
   const [batchOpen, setBatchOpen] = useState(false);
-  const [batchSelectedApps, setBatchSelectedApps] = useState<AppId[]>([
-    "workbuddy",
-    "dsh",
-    "codex",
-    "opencode",
-    "claude-desktop",
-  ]);
+  const [batchSelectedApps, setBatchSelectedApps] = useState<
+    ZhudongManagedAppId[]
+  >(["workbuddy", "dsh", "dsh-desktop", "codex", "opencode", "claude-desktop"]);
   const [batchTokenByApp, setBatchTokenByApp] = useState<
-    Partial<Record<AppId, number>>
+    Partial<Record<ZhudongManagedAppId, number>>
   >({});
 
   const [deleteTarget, setDeleteTarget] = useState<ZhudongToken | null>(null);
@@ -356,7 +362,8 @@ export function MyAiAppsView({
     () => new Set(),
   );
   const [quickCreating, setQuickCreating] = useState(false);
-  const [restartingAppId, setRestartingAppId] = useState<AppId | null>(null);
+  const [restartingAppId, setRestartingAppId] =
+    useState<ZhudongManagedAppId | null>(null);
   const [probingGateway, setProbingGateway] = useState(false);
 
   const userTouchedProxyAppsRef = useRef<Set<AppId>>(new Set());
@@ -406,7 +413,9 @@ export function MyAiAppsView({
     retry: false,
   });
 
-  const desktopInstalledByApp = useMemo<Partial<Record<AppId, boolean>>>(
+  const desktopInstalledByApp = useMemo<
+    Partial<Record<ZhudongManagedAppId, boolean>>
+  >(
     () => ({
       "claude-desktop": Boolean(
         desktopClientsQuery.data?.claudeDesktop ||
@@ -417,6 +426,7 @@ export function MyAiAppsView({
           workbuddyStatusQuery.data?.exists,
       ),
       dsh: Boolean(desktopClientsQuery.data?.dsh),
+      "dsh-desktop": Boolean(desktopClientsQuery.data?.dshDesktop),
       codex: Boolean(desktopClientsQuery.data?.codex),
       kimi: Boolean(desktopClientsQuery.data?.kimi),
       opencode: Boolean(desktopClientsQuery.data?.opencode),
@@ -426,6 +436,7 @@ export function MyAiAppsView({
       desktopClientsQuery.data?.claudeDesktop,
       desktopClientsQuery.data?.codex,
       desktopClientsQuery.data?.dsh,
+      desktopClientsQuery.data?.dshDesktop,
       desktopClientsQuery.data?.kimi,
       desktopClientsQuery.data?.opencode,
       desktopClientsQuery.data?.workbuddy,
@@ -452,8 +463,8 @@ export function MyAiAppsView({
       const bInstalled = isInstalledApp(b) ? 0 : 1;
       if (aInstalled !== bInstalled) return aInstalled - bInstalled;
 
-      const aActive = syncByApp.get(a.id)?.isActive ? 0 : 1;
-      const bActive = syncByApp.get(b.id)?.isActive ? 0 : 1;
+      const aActive = syncByApp.get(getZhudongConfigAppId(a))?.isActive ? 0 : 1;
+      const bActive = syncByApp.get(getZhudongConfigAppId(b))?.isActive ? 0 : 1;
       if (aActive !== bActive) return aActive - bActive;
 
       return getDomesticPriorityRank(a.id) - getDomesticPriorityRank(b.id);
@@ -485,7 +496,7 @@ export function MyAiAppsView({
     workbuddyStatusQuery.isLoading,
   ]);
 
-  const currentAppSync = syncByApp.get(selectedAppId);
+  const currentAppSync = syncByApp.get(selectedConfigAppId);
 
   const hasLivePricing = pricingQuery.data?.source === "live";
   const hasLiveGroupFilter =
@@ -707,7 +718,7 @@ export function MyAiAppsView({
   const getExpectedProviderIdForToken = (token: ZhudongToken): string => {
     return token.id > 0
       ? `zhudong-tok-${token.id}`
-      : `zhudong-quick-${selectedApp.id}`;
+      : `zhudong-quick-${selectedConfigAppId}`;
   };
 
   const isTokenActiveInCurrentApp = (token: ZhudongToken): boolean => {
@@ -752,10 +763,10 @@ export function MyAiAppsView({
         sortedTokens.map((token) =>
           token.id > 0
             ? `zhudong-tok-${token.id}`
-            : `zhudong-quick-${selectedApp.id}`,
+            : `zhudong-quick-${selectedConfigAppId}`,
         ),
       ),
-    [sortedTokens, selectedApp.id],
+    [sortedTokens, selectedConfigAppId],
   );
 
   const hasUnmatchedActiveZhudongProvider = (() => {
@@ -781,7 +792,7 @@ export function MyAiAppsView({
           ? !hasDisplayedActiveToken
           : hasUnmatchedActiveZhudongProvider)));
 
-  const currentAppActionPrefix = `${selectedApp.id}:`;
+  const currentAppActionPrefix = `${selectedConfigAppId}:`;
   const hasPendingInjectCurrentApp = Array.from(injectingKeys).some((key) =>
     key.startsWith(currentAppActionPrefix),
   );
@@ -872,7 +883,7 @@ export function MyAiAppsView({
 
   const supportsLocalProxy =
     currentAppSync?.supportsLocalProxy ?? selectedApp.supportsLocalProxy;
-  const appModeQuery = useAppMode(selectedAppId, supportsLocalProxy);
+  const appModeQuery = useAppMode(selectedConfigAppId, supportsLocalProxy);
   const backendProxyEnabled =
     supportsLocalProxy && !appModeQuery.isPlaceholderData
       ? appModeQuery.data?.mode === "route" ||
@@ -887,25 +898,25 @@ export function MyAiAppsView({
     ) {
       return;
     }
-    if (userTouchedProxyAppsRef.current.has(selectedAppId)) {
+    if (userTouchedProxyAppsRef.current.has(selectedConfigAppId)) {
       return;
     }
     const isRouted =
       appModeQuery.data.mode === "route" || appModeQuery.data.mode === "stack";
     setProxyModeByApp((prev) =>
-      prev[selectedAppId] === isRouted
+      prev[selectedConfigAppId] === isRouted
         ? prev
-        : { ...prev, [selectedAppId]: isRouted },
+        : { ...prev, [selectedConfigAppId]: isRouted },
     );
   }, [
-    selectedAppId,
+    selectedConfigAppId,
     supportsLocalProxy,
     appModeQuery.data,
     appModeQuery.isPlaceholderData,
   ]);
 
   const localProxyEnabled =
-    proxyModeByApp[selectedAppId] ?? backendProxyEnabled;
+    proxyModeByApp[selectedConfigAppId] ?? backendProxyEnabled;
 
   const handleCopyEndpoint = async () => {
     try {
@@ -995,6 +1006,7 @@ export function MyAiAppsView({
       return;
     }
     const targetApp = selectedApp;
+    const targetConfigAppId = getZhudongConfigAppId(targetApp);
     setQuickCreating(true);
     try {
       const created = await createTokenMutation.mutateAsync({
@@ -1007,17 +1019,17 @@ export function MyAiAppsView({
       const model =
         getModelOptionsFor(targetApp, group)[0] ?? targetApp.defaultModel;
       const result = await injectMutation.mutateAsync({
-        app: targetApp.id,
+        app: targetConfigAppId,
         tokenId: created.id > 0 ? created.id : null,
         apiKey: created.key,
         tokenName: created.name,
         group,
         model,
-        apiFormat: deriveApiFormat(targetApp.id, model),
+        apiFormat: deriveApiFormat(targetConfigAppId, model),
         activate: true,
         enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
       });
-      userTouchedProxyAppsRef.current.delete(targetApp.id);
+      userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
         result.configSummary ||
           `已自动创建「${primaryRecommendedGroup}」密钥并启用到 ${targetApp.name}`,
@@ -1033,7 +1045,8 @@ export function MyAiAppsView({
 
   const handleInjectToken = async (token: ZhudongToken, model: string) => {
     const targetApp = selectedApp;
-    const prefix = `${targetApp.id}:`;
+    const targetConfigAppId = getZhudongConfigAppId(targetApp);
+    const prefix = `${targetConfigAppId}:`;
     if (
       Array.from(injectingKeysRef.current).some((k) => k.startsWith(prefix)) ||
       Array.from(deactivatingKeysRef.current).some((k) =>
@@ -1043,7 +1056,7 @@ export function MyAiAppsView({
     ) {
       return;
     }
-    const keyId = `${targetApp.id}:tok-${token.id}`;
+    const keyId = `${targetConfigAppId}:tok-${token.id}`;
     injectingKeysRef.current.add(keyId);
     setInjectingKeys((prev) => {
       const next = new Set(prev);
@@ -1052,17 +1065,17 @@ export function MyAiAppsView({
     });
     try {
       const result = await injectMutation.mutateAsync({
-        app: targetApp.id,
+        app: targetConfigAppId,
         tokenId: token.id > 0 ? token.id : null,
         apiKey: token.key,
         tokenName: token.name,
         group: token.group || "default",
         model,
-        apiFormat: deriveApiFormat(targetApp.id, model),
+        apiFormat: deriveApiFormat(targetConfigAppId, model),
         activate: true,
         enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
       });
-      userTouchedProxyAppsRef.current.delete(targetApp.id);
+      userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
         result.configSummary ||
           `已将「${token.name}」同步并启用至 ${targetApp.name}`,
@@ -1084,7 +1097,8 @@ export function MyAiAppsView({
 
   const handleDeactivateToken = async (token?: ZhudongToken) => {
     const targetApp = selectedApp;
-    const prefix = `${targetApp.id}:`;
+    const targetConfigAppId = getZhudongConfigAppId(targetApp);
+    const prefix = `${targetConfigAppId}:`;
     if (
       Array.from(injectingKeysRef.current).some((k) => k.startsWith(prefix)) ||
       Array.from(deactivatingKeysRef.current).some((k) =>
@@ -1095,8 +1109,8 @@ export function MyAiAppsView({
       return;
     }
     const keyId = token
-      ? `${targetApp.id}:tok-${token.id}`
-      : `${targetApp.id}:__active__`;
+      ? `${targetConfigAppId}:tok-${token.id}`
+      : `${targetConfigAppId}:__active__`;
     deactivatingKeysRef.current.add(keyId);
     setDeactivatingKeys((prev) => {
       const next = new Set(prev);
@@ -1105,14 +1119,14 @@ export function MyAiAppsView({
     });
     try {
       const result = await deactivateMutation.mutateAsync({
-        app: targetApp.id,
+        app: targetConfigAppId,
         providerId: token
           ? token.id > 0
             ? `zhudong-tok-${token.id}`
-            : `zhudong-quick-${targetApp.id}`
+            : `zhudong-quick-${targetConfigAppId}`
           : undefined,
       });
-      userTouchedProxyAppsRef.current.delete(targetApp.id);
+      userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
         result.configSummary ||
           (targetApp.supportsOfficialSwitch
@@ -1136,9 +1150,11 @@ export function MyAiAppsView({
 
   const handleSwitchOfficial = async () => {
     const targetApp = selectedApp;
+    const targetConfigAppId = getZhudongConfigAppId(targetApp);
     try {
-      const result = await switchOfficialMutation.mutateAsync(targetApp.id);
-      userTouchedProxyAppsRef.current.delete(targetApp.id);
+      const result =
+        await switchOfficialMutation.mutateAsync(targetConfigAppId);
+      userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
         result.configSummary || `${targetApp.name} 已还原至官方账号配置`,
       );
@@ -1154,7 +1170,7 @@ export function MyAiAppsView({
     const enabledIds = new Set(enabledTokens.map((t) => t.id));
     setBatchTokenByApp((prev) => {
       let changed = false;
-      const next: Partial<Record<AppId, number>> = { ...prev };
+      const next: Partial<Record<ZhudongManagedAppId, number>> = { ...prev };
       for (const app of ZHUDONG_APPS) {
         const existing = next[app.id];
         if (existing === undefined || !enabledIds.has(existing)) {
@@ -1190,7 +1206,7 @@ export function MyAiAppsView({
       onOpenLogin();
       return;
     }
-    const defaults: Partial<Record<AppId, number>> = {};
+    const defaults: Partial<Record<ZhudongManagedAppId, number>> = {};
     for (const app of ZHUDONG_APPS) {
       const recGroups =
         hasLiveGroupFilter && availableGroups.length > 0
@@ -1210,7 +1226,9 @@ export function MyAiAppsView({
     setBatchOpen(true);
   };
 
-  const getBatchTokenForApp = (appId: AppId): ZhudongToken | undefined => {
+  const getBatchTokenForApp = (
+    appId: ZhudongManagedAppId,
+  ): ZhudongToken | undefined => {
     const chosenId = batchTokenByApp[appId];
     return enabledTokens.find((t) => t.id === chosenId) ?? enabledTokens[0];
   };
@@ -1231,17 +1249,21 @@ export function MyAiAppsView({
       return;
     }
     const requests: ZhudongInjectRequest[] = [];
+    const seenConfigApps = new Set<AppId>();
     for (const appId of batchSelectedApps) {
       const appSpec = ZHUDONG_APPS.find((a) => a.id === appId);
       if (!appSpec) continue;
+      const configAppId = getZhudongConfigAppId(appSpec);
+      if (seenConfigApps.has(configAppId)) continue;
       const tok = getBatchTokenForApp(appId);
       if (!tok) continue;
+      seenConfigApps.add(configAppId);
       const group = tok.group || "default";
       const batchModel = getBatchModelForApp(appSpec, tok);
-      const apiFormat = deriveApiFormat(appId, batchModel);
+      const apiFormat = deriveApiFormat(configAppId, batchModel);
       const needsProxy = batchNeedsProxyRoute(appSpec, batchModel, apiFormat);
       requests.push({
-        app: appId,
+        app: configAppId,
         tokenId: tok.id > 0 ? tok.id : null,
         apiKey: tok.key,
         tokenName: tok.name,
@@ -1302,7 +1324,7 @@ export function MyAiAppsView({
     if (
       currentAppSync?.activeProviderId &&
       !currentAppSync.isOfficialActive &&
-      !STREAM_CHECK_UNSUPPORTED_APPS.has(selectedAppId)
+      !STREAM_CHECK_UNSUPPORTED_APPS.has(selectedConfigAppId)
     ) {
       await checkProvider(
         currentAppSync.activeProviderId,
@@ -1441,7 +1463,7 @@ export function MyAiAppsView({
             <div className="flex items-center justify-between">
               <span className="text-caption font-medium text-fg-2">
                 选择要管理的 AI 客户端（已安装优先，推荐 WorkBuddy、DeepSeek、
-                Codex 等官方桌面端）
+                DSH Desktop、Codex 等官方桌面端）
               </span>
               <button
                 type="button"
@@ -1457,7 +1479,7 @@ export function MyAiAppsView({
             >
               {sortedApps.map((app) => {
                 const isSelected = app.id === selectedAppId;
-                const sync = syncByApp.get(app.id);
+                const sync = syncByApp.get(getZhudongConfigAppId(app));
                 const toolVer = app.toolName
                   ? toolVersionByName.get(app.toolName)
                   : undefined;
@@ -1488,7 +1510,8 @@ export function MyAiAppsView({
                     )}
                   >
                     <AppGlyph
-                      app={app.id}
+                      app={getZhudongConfigAppId(app)}
+                      badge={app.glyphBadge}
                       size={20}
                       badgeClassName="bg-surface"
                     />
@@ -1569,7 +1592,8 @@ export function MyAiAppsView({
               <div className="flex min-w-0 items-start gap-3.5">
                 <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border bg-surface shadow-v7-sm">
                   <AppGlyph
-                    app={selectedApp.id}
+                    app={selectedConfigAppId}
+                    badge={selectedApp.glyphBadge}
                     size={26}
                     badgeClassName="bg-surface"
                   />
@@ -1740,7 +1764,9 @@ export function MyAiAppsView({
                     onClick={() => void handleDeactivateToken()}
                     className="text-danger-text hover:bg-danger-soft"
                   >
-                    {deactivatingKeys.has(`${selectedApp.id}:__active__`) ? (
+                    {deactivatingKeys.has(
+                      `${selectedConfigAppId}:__active__`,
+                    ) ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <PowerOff className="h-3.5 w-3.5" />
@@ -1890,10 +1916,10 @@ export function MyAiAppsView({
                     disabled={!isAuthenticated || anyActionPendingCurrentApp}
                     checked={localProxyEnabled}
                     onCheckedChange={(checked) => {
-                      userTouchedProxyAppsRef.current.add(selectedAppId);
+                      userTouchedProxyAppsRef.current.add(selectedConfigAppId);
                       setProxyModeByApp((prev) => ({
                         ...prev,
-                        [selectedAppId]: checked,
+                        [selectedConfigAppId]: checked,
                       }));
                       if (currentAppSync?.isActive) {
                         toast.info("已切换路由选项，点击下方「更新」即可生效");
@@ -2094,7 +2120,7 @@ export function MyAiAppsView({
                           !usableGroupNameSet.has(token.group),
                       );
                       const isActive = isTokenActiveInCurrentApp(token);
-                      const cardKey = `${selectedApp.id}:tok-${token.id}`;
+                      const cardKey = `${selectedConfigAppId}:tok-${token.id}`;
                       const modelOptions = getModelOptionsFor(
                         selectedApp,
                         token.group,
@@ -2581,7 +2607,8 @@ export function MyAiAppsView({
                       }}
                     />
                     <AppGlyph
-                      app={app.id}
+                      app={getZhudongConfigAppId(app)}
+                      badge={app.glyphBadge}
                       size={18}
                       badgeClassName="bg-surface"
                     />
@@ -2591,6 +2618,9 @@ export function MyAiAppsView({
                       </div>
                       <div className="font-mono text-[11px] text-fg-3">
                         默认模型：{batchModel}
+                        {app.id === "dsh-desktop"
+                          ? "（与 DeepSeek 桌面端共享配置）"
+                          : ""}
                       </div>
                     </div>
                   </label>

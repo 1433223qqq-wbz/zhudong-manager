@@ -27,32 +27,124 @@ pub(crate) fn data_dir() -> PathBuf {
 
 /// Profiles CC Switch writes, in this order. Web and Desktop are prepared before first launch.
 const TARGET_PROFILES: [&str; 4] = ["web", "desktop", "headless", "acp"];
+/// Profiles reserved for embedding or runtime internals that stay native-owned.
+const RESERVED_PROFILES: [&str; 3] = ["sdk", "sdk-minimal", "node_modules"];
 /// Providers and MCP are shown from the first of these that exists.
 const DISPLAY_PROFILES: [&str; 2] = ["web", "desktop"];
 
 pub(crate) fn profile_dir(name: &str) -> PathBuf {
-    data_dir().join("profiles").join(name)
+    profile_dir_in(&data_dir(), name)
 }
 
 pub(crate) fn profile_path(name: &str) -> PathBuf {
-    profile_dir(name).join("cordis.patch.yml")
+    profile_path_in(&data_dir(), name)
+}
+
+fn profile_dir_in(home: &Path, name: &str) -> PathBuf {
+    home.join("profiles").join(name)
+}
+
+fn profile_path_in(home: &Path, name: &str) -> PathBuf {
+    profile_dir_in(home, name).join("cordis.patch.yml")
+}
+
+/// Read the active profile name from DSH Desktop / DSH NEXT's `desktop-next.json`, if present.
+fn read_desktop_next_active_profile(home: &Path) -> Option<String> {
+    let text = fs::read_to_string(home.join("desktop-next.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let name = value.get("active").and_then(Value::as_str)?.trim();
+    if is_valid_custom_profile_name(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_valid_custom_profile_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 64
+        || RESERVED_PROFILES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+        || name.starts_with('.')
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Discover custom profiles created in DSH Desktop / DSH NEXT (`profiles/<name>/package.json`
+/// with a `dsh` manifest section, or the active profile recorded in `desktop-next.json`).
+fn discover_custom_desktop_profiles(home: &Path) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let active = read_desktop_next_active_profile(home);
+
+    let profiles_root = home.join("profiles");
+    if let Ok(entries) = fs::read_dir(&profiles_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if TARGET_PROFILES.contains(&name.as_str()) || !is_valid_custom_profile_name(&name) {
+                continue;
+            }
+            let manifest_path = path.join("package.json");
+            let is_dsh_profile = manifest_path.is_file()
+                && fs::read_to_string(&manifest_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .is_some_and(|json| json.get("dsh").is_some_and(Value::is_object));
+            if is_dsh_profile || active.as_deref() == Some(name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+
+    if let Some(active_name) = active {
+        if !TARGET_PROFILES.contains(&active_name.as_str())
+            && !names.contains(&active_name)
+            && profile_dir_in(home, &active_name).is_dir()
+        {
+            names.push(active_name);
+        }
+    }
+
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Always prepare Web and Desktop: DSH's initProfile preserves an existing patch and supplies
-/// the remaining files on first launch. Optional runtime profiles are only written if present.
+/// the remaining files on first launch. Optional runtime profiles and DSH Desktop custom profiles
+/// are written whenever initialized.
 ///
 /// A profile directory reached through a link is the same file as its target (symlink, Windows
 /// junction, 8.3 short name or case-only alias). Listing both spellings made
 /// [`edit_files_and_commit`] take the same `<file>.lock` twice, so every provider and MCP write
 /// failed with a bogus concurrency conflict (#9100). One file is listed once.
 pub(crate) fn target_paths() -> Vec<PathBuf> {
+    target_paths_in(&data_dir(), &DISPLAY_PROFILES)
+}
+
+fn target_paths_in(home: &Path, always_prepare: &[&str]) -> Vec<PathBuf> {
     let mut seen: Vec<PathBuf> = Vec::new();
-    TARGET_PROFILES
+    let mut candidates: Vec<PathBuf> = TARGET_PROFILES
         .iter()
         .filter_map(|name| {
-            let path = profile_path(name);
-            (DISPLAY_PROFILES.contains(name) || path.exists()).then_some(path)
+            let path = profile_path_in(home, name);
+            (always_prepare.contains(name) || path.exists()).then_some(path)
         })
+        .collect();
+    for custom in discover_custom_desktop_profiles(home) {
+        candidates.push(profile_path_in(home, &custom));
+    }
+    candidates
+        .into_iter()
         .filter(|path| {
             let identity = path_identity(path);
             if seen.contains(&identity) {
@@ -898,6 +990,10 @@ fn restore_headless_credentials(
 
 /// Add, edit or remove one provider in every target profile together with its credential, as
 /// one change ([`edit_files_and_commit`]).
+///
+/// After the primary `$DSH_HOME` commit succeeds, best-effort mirror the change into any
+/// additional existing DSH Desktop / DSH NEXT / DSH Desktop Beta data directories so users
+/// running custom data directories or Beta editions receive the exact same provider config.
 pub(crate) fn save_and_commit<T>(
     id: &str,
     config: Option<Value>,
@@ -907,14 +1003,142 @@ pub(crate) fn save_and_commit<T>(
     if config.is_some() {
         ensure_providers_not_shadowed(&home_patch_path())?;
     }
-    save_paths_and_commit(
+    let mirror_config = config.clone();
+    let result = save_paths_and_commit(
         &target_paths(),
         &credentials_path(),
         id,
         config,
         create,
         commit,
-    )
+    )?;
+    #[cfg(not(test))]
+    mirror_provider_to_extra_desktop_homes(id, mirror_config.as_ref());
+    #[cfg(test)]
+    let _ = mirror_config;
+    Ok(result)
+}
+
+#[cfg(not(test))]
+fn read_json_abs_path(path: &Path, key: &str) -> Option<PathBuf> {
+    let text = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let raw = value.get(key).and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(raw);
+    candidate.is_absolute().then_some(candidate)
+}
+
+#[cfg(not(test))]
+fn extra_dsh_desktop_homes(primary_home: &Path) -> Vec<PathBuf> {
+    if crate::config::test_home_override().is_some() {
+        return Vec::new();
+    }
+
+    let mut raw_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(app_data) = dirs::config_dir() {
+        // DSH NEXT custom data directory (`<appData>/DSH NEXT/home/desktop-next-location.json`)
+        if let Some(next_home) = read_json_abs_path(
+            &app_data
+                .join("DSH NEXT")
+                .join("home")
+                .join("desktop-next-location.json"),
+            "home",
+        ) {
+            raw_candidates.push(next_home);
+        }
+        // DSH Desktop Stable custom data directory (`<appData>/DSH Desktop/data-directory/state.json`)
+        if let Some(stable_home) = read_json_abs_path(
+            &app_data
+                .join("DSH Desktop")
+                .join("data-directory")
+                .join("state.json"),
+            "activeHome",
+        ) {
+            raw_candidates.push(stable_home);
+        }
+        // DSH Desktop Beta custom data directory (`<appData>/DSH Desktop Beta/home/desktop-next-location.json`)
+        if let Some(beta_home) = read_json_abs_path(
+            &app_data
+                .join("DSH Desktop Beta")
+                .join("home")
+                .join("desktop-next-location.json"),
+            "home",
+        ) {
+            raw_candidates.push(beta_home);
+        }
+    }
+
+    if let Some(env_next) = std::env::var_os("DSH_DESKTOP_NEXT_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        raw_candidates.push(env_next);
+    }
+
+    let user_home = get_home_dir();
+    if !user_home.as_os_str().is_empty() {
+        raw_candidates.push(user_home.join(".dsh-beta"));
+    }
+
+    let primary_canon =
+        fs::canonicalize(primary_home).unwrap_or_else(|_| primary_home.to_path_buf());
+    let mut seen: Vec<PathBuf> = vec![primary_canon];
+    let mut result: Vec<PathBuf> = Vec::new();
+
+    for candidate in raw_candidates {
+        if !candidate.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if seen.contains(&canon) {
+            continue;
+        }
+        seen.push(canon);
+        result.push(candidate);
+    }
+
+    result
+}
+
+#[cfg(not(test))]
+fn mirror_provider_to_extra_desktop_homes(id: &str, config: Option<&Value>) {
+    let primary_home = data_dir();
+    let extra_homes = extra_dsh_desktop_homes(&primary_home);
+    if extra_homes.is_empty() {
+        return;
+    }
+    mirror_provider_to_homes(&extra_homes, id, config);
+}
+
+fn mirror_provider_to_homes(homes: &[PathBuf], id: &str, config: Option<&Value>) {
+    for home in homes {
+        if !home.is_dir() {
+            continue;
+        }
+        if config.is_some() {
+            if let Err(err) = ensure_providers_not_shadowed(&home.join("cordis.patch.yml")) {
+                log::warn!(
+                    "[dsh_config] 跳过镜像到额外 DSH Desktop 目录 {} (被 home patch 覆盖): {err}",
+                    home.display()
+                );
+                continue;
+            }
+        }
+        let paths = target_paths_in(home, &["desktop"]);
+        let creds = home.join(".credentials.yaml");
+        if let Err(err) =
+            save_paths_and_commit(&paths, &creds, id, config.cloned(), false, || Ok(()))
+        {
+            log::warn!(
+                "[dsh_config] 镜像供应商 '{id}' 到额外 DSH Desktop 目录 {} 失败: {err}",
+                home.display()
+            );
+        }
+    }
 }
 
 fn save_paths_and_commit<T>(
@@ -3126,5 +3350,67 @@ mod tests {
         assert_eq!(document["refs"]["DEEPSEEK_API_KEY"], Yaml::from("sk-test"));
         assert!(!document["records"]["deepseek-account-platform/device"].is_null());
         assert_eq!(remove_account_grant().unwrap(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn dsh_desktop_custom_profiles_and_extra_homes_are_synced_without_touching_user_keys() {
+        let home = DshHome::new();
+        let root = home.dir.path();
+        init_profiles(root, &["web", "desktop", "sdk"]);
+
+        // DSH Desktop / DSH NEXT custom profile with manifest and user's own third-party provider
+        let custom_dir = root.join("profiles/coding");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(
+            custom_dir.join("package.json"),
+            r#"{"name":"coding","private":true,"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-web-bundle"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            custom_dir.join("cordis.patch.yml"),
+            "- id: llm-pi-ai\n  config:\n    providers:\n      user-own:\n        displayName: User Own\n        api: openai-completions\n        baseURL: https://user.example/v1\n        apiKeyEnv: USER_OWN_KEY\n        models:\n          - id: user-model\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("desktop-next.json"),
+            r#"{"version":1,"active":"coding"}"#,
+        )
+        .unwrap();
+
+        set_provider("zhudong-tok-7", editor_config()).unwrap();
+        for name in ["web", "desktop", "coding"] {
+            let text = profile_text(root, name).unwrap();
+            assert!(
+                text.contains("apiKeyEnv: CC_SWITCH_DSH_ZHUDONG_TOK_7"),
+                "profile {name} missing zhudong provider: {text}"
+            );
+        }
+        // User's own provider in custom profile stays intact, sdk profile stays untouched
+        let custom_text = profile_text(root, "coding").unwrap();
+        assert!(custom_text.contains("user-own"));
+        assert!(custom_text.contains("USER_OWN_KEY"));
+        assert_eq!(profile_text(root, "sdk").unwrap(), FACTORY_PROFILE);
+
+        // Extra DSH Desktop / Beta home mirroring preserves existing customer keys and removes cleanly
+        let extra = tempfile::tempdir().unwrap();
+        init_profiles(extra.path(), &["desktop"]);
+        fs::write(
+            extra.path().join("profiles/desktop/cordis.patch.yml"),
+            "- id: llm-pi-ai\n  config:\n    providers:\n      beta-user:\n        displayName: Beta User\n        api: openai-completions\n        baseURL: https://beta-user.example/v1\n        apiKeyEnv: BETA_USER_KEY\n        models:\n          - id: beta-model\n",
+        )
+        .unwrap();
+        let cfg = editor_config();
+        mirror_provider_to_homes(&[extra.path().to_path_buf()], "zhudong-tok-7", Some(&cfg));
+        let extra_text = profile_text(extra.path(), "desktop").unwrap();
+        assert!(extra_text.contains("zhudong-tok-7"));
+        assert!(extra_text.contains("beta-user"));
+        let extra_creds = fs::read_to_string(extra.path().join(".credentials.yaml")).unwrap();
+        assert!(extra_creds.contains("CC_SWITCH_DSH_ZHUDONG_TOK_7"));
+
+        mirror_provider_to_homes(&[extra.path().to_path_buf()], "zhudong-tok-7", None);
+        let extra_after = profile_text(extra.path(), "desktop").unwrap();
+        assert!(!extra_after.contains("zhudong-tok-7"));
+        assert!(extra_after.contains("beta-user"));
     }
 }

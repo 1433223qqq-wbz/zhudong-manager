@@ -15,6 +15,7 @@ import {
   type ZhudongDesktopInstallerAppId,
   type ZhudongInjectRequest,
   type ZhudongInstallerProgressPayload,
+  type ZhudongLaunchAppId,
   type ZhudongLogsQuery,
   type ZhudongSessionSnapshot,
   type ZhudongSiteProbeResult,
@@ -643,6 +644,6 @@ export function useZhudongDesktopInstaller(enabled = true) {
 
 export function useZhudongRestartAndOpenApp() {
   return useMutation({
-    mutationFn: (app: AppId) => zhudongApi.restartAndOpenApp(app),
+    mutationFn: (app: ZhudongLaunchAppId) => zhudongApi.restartAndOpenApp(app),
   });
 }
