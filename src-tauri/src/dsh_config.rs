@@ -32,10 +32,6 @@ const RESERVED_PROFILES: [&str; 3] = ["sdk", "sdk-minimal", "node_modules"];
 /// Providers and MCP are shown from the first of these that exists.
 const DISPLAY_PROFILES: [&str; 2] = ["web", "desktop"];
 
-pub(crate) fn profile_dir(name: &str) -> PathBuf {
-    profile_dir_in(&data_dir(), name)
-}
-
 pub(crate) fn profile_path(name: &str) -> PathBuf {
     profile_path_in(&data_dir(), name)
 }
