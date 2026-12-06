@@ -28,10 +28,14 @@ const WORKBUDDY_UPDATE_ENDPOINTS: [&str; 2] = [
     "https://www.workbuddy.cn/v2/update",
     "https://www.codebuddy.cn/v2/update",
 ];
+const KIMI_UPDATE_BASE_URLS: [&str; 2] = [
+    "https://code.kimi.com/kimi-code/desktop/",
+    "https://github.com/MoonshotAI/kimi-code/releases/latest/download/",
+];
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const MIN_INSTALLER_BYTES: u64 = 1_000_000;
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -144,7 +148,7 @@ fn cli_launch_spec(app_id: &str) -> Option<CliLaunchSpec> {
 /// 重启并打开受支持的 12 款 AI 客户端。
 ///
 /// - 纯桌面端应用（`workbuddy`、`claude-desktop`）：若正在运行则先平滑关闭再启动；未安装时返回明确提示。
-/// - 桌面端优先应用（`dsh`、`opencode`）：优先检测并重启官方桌面客户端；若未安装桌面端但本机已安装对应组件，
+/// - 桌面端优先应用（`dsh`、`opencode`、`codex`、`kimi`）：优先检测并重启官方桌面客户端；若未安装桌面端但本机已安装对应组件，
 ///   则自动回退启动（其中 `dsh` 启动 `dsh web` 图形界面）；若均未安装则提示先下载官方安装包。
 /// - 其余工具：检测本机安装后自动启动并前置内置运行时 PATH（绝不误杀 node.exe）。
 pub fn restart_and_open_app(app_id: &str) -> Result<ZhudongAppLaunchResult, String> {
@@ -156,7 +160,7 @@ pub fn restart_and_open_app(app_id: &str) -> Result<ZhudongAppLaunchResult, Stri
                 format!("未检测到本机安装的 {name}，请先点击「下载官方安装包」安装后再打开")
             })
         }
-        "dsh" | "opencode" => {
+        "dsh" | "opencode" | "codex" | "kimi" => {
             if let Some(desktop_result) = restart_and_open_desktop_app(&normalized)? {
                 return Ok(desktop_result);
             }
@@ -186,6 +190,8 @@ fn desktop_display_name(app_id: &str) -> &'static str {
     match app_id {
         "workbuddy" => "WorkBuddy",
         "dsh" => "DeepSeek 桌面端",
+        "codex" => "Codex 桌面端",
+        "kimi" => "Kimi Code 桌面端",
         "claude-desktop" => "Claude Desktop",
         "opencode" => "OpenCode 桌面端",
         _ => "桌面客户端",
@@ -388,6 +394,22 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
             allow_cli_fallback: true,
             check_start_apps_msix: false,
         }),
+        "codex" => Some(WindowsDesktopAppSpec {
+            app_id: "codex",
+            display_name: "Codex 桌面端",
+            process_name: "Codex",
+            exe_name: "Codex.exe",
+            allow_cli_fallback: true,
+            check_start_apps_msix: true,
+        }),
+        "kimi" => Some(WindowsDesktopAppSpec {
+            app_id: "kimi",
+            display_name: "Kimi Code 桌面端",
+            process_name: "Kimi Code",
+            exe_name: "Kimi Code.exe",
+            allow_cli_fallback: true,
+            check_start_apps_msix: false,
+        }),
         "claude-desktop" => Some(WindowsDesktopAppSpec {
             app_id: "claude-desktop",
             display_name: "Claude Desktop",
@@ -488,6 +510,55 @@ fn kill_windows_process_tree(process_name: &str) {
         .creation_flags(CREATE_NO_WINDOW);
     let _ = run_helper_command_with_timeout(cmd, Duration::from_secs(5));
     std::thread::sleep(Duration::from_millis(700));
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_desktop_running(spec: &WindowsDesktopAppSpec) -> (bool, Option<PathBuf>) {
+    if spec.app_id != "codex" {
+        return probe_windows_running_process(spec.process_name);
+    }
+    // OpenAI.Codex MSIX 主窗口进程名为 ChatGPT.exe（路径含 OpenAI.Codex），旧版或独立版为 Codex.exe。
+    let script = "\
+$ProgressPreference = 'SilentlyContinue'\n\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+$procs = @()\n\
+$procs += @(Get-Process -Name 'Codex' -ErrorAction SilentlyContinue)\n\
+$procs += @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' })\n\
+if ($procs.Count -gt 0) {\n\
+  Write-Output '__RUNNING__'\n\
+  $p = $procs | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path\n\
+  if ($p) { Write-Output $p }\n\
+}";
+    let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) else {
+        return (false, None);
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    if lines.next() != Some("__RUNNING__") {
+        return (false, None);
+    }
+    let path = lines.next().map(PathBuf::from).filter(|p| p.is_file());
+    (true, path)
+}
+
+#[cfg(target_os = "windows")]
+fn kill_windows_desktop_processes(spec: &WindowsDesktopAppSpec) {
+    if spec.app_id != "codex" {
+        kill_windows_process_tree(spec.process_name);
+        return;
+    }
+    // 仅终止 Codex.exe 及路径归属 OpenAI.Codex 的 ChatGPT.exe 进程，避免误杀其他无关应用。
+    kill_windows_process_tree("Codex");
+    let script = "\
+$ProgressPreference = 'SilentlyContinue'\n\
+$ErrorActionPreference = 'SilentlyContinue'\n\
+$targets = @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' })\n\
+foreach ($p in $targets) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }";
+    let _ = run_powershell_encoded(script, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(600));
 }
 
 #[cfg(target_os = "windows")]
@@ -615,6 +686,46 @@ fn find_standard_windows_desktop_exe(app_id: &str) -> Option<PathBuf> {
                 direct_candidates.push(pf.join("Claude").join("Claude.exe"));
             }
         }
+        "codex" => {
+            if let Some(ref local) = local_app_data {
+                direct_candidates.push(local.join("Programs").join("Codex").join("Codex.exe"));
+                direct_candidates.push(local.join("Codex").join("Codex.exe"));
+                squirrel_bases.push((local.join("Codex"), "Codex.exe"));
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("Codex").join("Codex.exe"));
+            }
+        }
+        "kimi" => {
+            if let Some(ref local) = local_app_data {
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("Kimi Code")
+                        .join("Kimi Code.exe"),
+                );
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("kimi-code-desktop")
+                        .join("Kimi Code.exe"),
+                );
+                direct_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("kimi-code")
+                        .join("Kimi Code.exe"),
+                );
+                direct_candidates.push(local.join("Kimi Code").join("Kimi Code.exe"));
+                squirrel_bases.push((local.join("Kimi Code"), "Kimi Code.exe"));
+            }
+            if let Some(ref pf) = program_files {
+                direct_candidates.push(pf.join("Kimi Code").join("Kimi Code.exe"));
+            }
+            if let Some(ref pf86) = program_files_x86 {
+                direct_candidates.push(pf86.join("Kimi Code").join("Kimi Code.exe"));
+            }
+        }
         "opencode" => {
             if let Some(ref local) = local_app_data {
                 direct_candidates
@@ -683,6 +794,8 @@ fn is_plausible_desktop_exe_name(file_name: &str, expected_exe_name: &str) -> bo
                 lower.as_str(),
                 "deepseek-harness.exe" | "dsh-desktop.exe" | "deepseek.exe"
             ))
+        || (expected_lower == "kimi code.exe"
+            && matches!(lower.as_str(), "kimicode.exe" | "kimi-code.exe"))
 }
 
 #[cfg(target_os = "windows")]
@@ -700,6 +813,16 @@ fn discover_windows_desktop_via_powershell(
             "@('DeepSeek*.lnk')",
             "DeepSeek Harness.exe",
         ),
+        "codex" => (
+            "($dn -like '*OpenAI Codex*' -or $dn -eq 'Codex' -or $dn -like 'Codex Desktop*')",
+            "@('Codex*.lnk')",
+            "Codex.exe",
+        ),
+        "kimi" => (
+            "($dn -like '*Kimi Code*' -or $dn -like 'KimiCode*')",
+            "@('Kimi Code*.lnk', 'KimiCode*.lnk')",
+            "Kimi Code.exe",
+        ),
         "claude-desktop" => (
             "($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')",
             "@('Claude.lnk', 'Claude Desktop*.lnk')",
@@ -713,13 +836,22 @@ fn discover_windows_desktop_via_powershell(
         _ => return None,
     };
 
-    let msix_block = if spec.check_start_apps_msix {
+    let msix_block = if !spec.check_start_apps_msix {
+        ""
+    } else if spec.app_id == "codex" {
+        "try {\n\
+           $appId = Get-StartApps | Where-Object { $_.AppID -like 'OpenAI.Codex_*!App' -or $_.AppID -like 'OpenAI.Codex_*' } | Sort-Object { if ($_.AppID -like '*!App') { 0 } else { 1 } } | Select-Object -First 1 -ExpandProperty AppID\n\
+           if (-not $appId) {\n\
+             $pkg = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+             if ($pkg -and $pkg.PackageFamilyName) { $appId = $pkg.PackageFamilyName + '!App' }\n\
+           }\n\
+           if ($appId) { Write-Output ('APPID:' + $appId) }\n\
+         } catch {}\n"
+    } else {
         "try {\n\
            $appId = Get-StartApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
            if ($appId) { Write-Output ('APPID:' + $appId) }\n\
          } catch {}\n"
-    } else {
-        ""
     };
 
     let script = format!(
@@ -845,9 +977,9 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
         return Ok(None);
     };
 
-    let (was_running, captured_path) = probe_windows_running_process(spec.process_name);
+    let (was_running, captured_path) = probe_windows_desktop_running(&spec);
     let restarted = if was_running {
-        kill_windows_process_tree(spec.process_name);
+        kill_windows_desktop_processes(&spec);
         true
     } else {
         false
@@ -915,6 +1047,18 @@ fn macos_desktop_spec(app_id: &str) -> Option<MacosDesktopAppSpec> {
             bundle_id: Some("com.deepseek.dsh"),
             allow_cli_fallback: true,
         }),
+        "codex" => Some(MacosDesktopAppSpec {
+            display_name: "Codex 桌面端",
+            app_name: "Codex",
+            bundle_id: Some("com.openai.codex"),
+            allow_cli_fallback: true,
+        }),
+        "kimi" => Some(MacosDesktopAppSpec {
+            display_name: "Kimi Code 桌面端",
+            app_name: "Kimi Code",
+            bundle_id: Some("com.kimi.code.desktop"),
+            allow_cli_fallback: true,
+        }),
         "claude-desktop" => Some(MacosDesktopAppSpec {
             display_name: "Claude Desktop",
             app_name: "Claude",
@@ -957,6 +1101,23 @@ fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
             .join(format!("{}.app", spec.app_name));
         if user_bundle.is_dir() {
             return Some(user_bundle);
+        }
+    }
+
+    // OpenAI 官方 Codex.dmg 新版内部包名为 ChatGPT.app（CFBundleIdentifier = com.openai.codex），
+    // 在 Spotlight 索引尚未完成前直接校验 Info.plist 以实现秒级检测。
+    if spec.bundle_id == Some("com.openai.codex") {
+        let mut alt_bundles = vec![PathBuf::from("/Applications/ChatGPT.app")];
+        if !home.as_os_str().is_empty() {
+            alt_bundles.push(home.join("Applications").join("ChatGPT.app"));
+        }
+        for candidate in alt_bundles {
+            let plist = candidate.join("Contents").join("Info.plist");
+            if std::fs::read_to_string(&plist)
+                .is_ok_and(|content| content.contains("com.openai.codex"))
+            {
+                return Some(candidate);
+            }
         }
     }
 
@@ -1003,7 +1164,14 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
     };
 
     let bundle_path = find_macos_app_bundle(&spec);
-    let was_running = macos_is_app_running(spec.app_name);
+    let effective_app_name = bundle_path
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(spec.app_name);
+    let was_running = macos_is_app_running(effective_app_name)
+        || (effective_app_name != spec.app_name && macos_is_app_running(spec.app_name));
 
     if bundle_path.is_none() && !was_running {
         if spec.allow_cli_fallback {
@@ -1019,14 +1187,14 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
         let mut quit_cmd = Command::new("/usr/bin/osascript");
         quit_cmd.args([
             "-e",
-            &format!("tell application \"{}\" to quit", spec.app_name),
+            &format!("tell application \"{}\" to quit", effective_app_name),
         ]);
         let _ = run_helper_command_with_timeout(quit_cmd, Duration::from_secs(4));
         std::thread::sleep(Duration::from_millis(800));
 
-        if macos_is_app_running(spec.app_name) {
+        if macos_is_app_running(effective_app_name) {
             let mut kill_cmd = Command::new("/usr/bin/pkill");
-            kill_cmd.args(["-x", spec.app_name]);
+            kill_cmd.args(["-x", effective_app_name]);
             let _ = run_helper_command_with_timeout(kill_cmd, Duration::from_secs(3));
             std::thread::sleep(Duration::from_millis(400));
         }
@@ -1089,7 +1257,7 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
     match app_id {
-        "opencode" | "dsh" => Ok(None),
+        "opencode" | "dsh" | "codex" | "kimi" => Ok(None),
         "workbuddy" | "claude-desktop" => Err(format!(
             "Linux 暂不支持自动重启打开 {}，请手动启动桌面客户端",
             desktop_display_name(app_id)
@@ -1098,7 +1266,7 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
     }
 }
 
-/// 快速只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / OpenCode / Claude Desktop）。
+/// 快速只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / Codex / Kimi Code / OpenCode / Claude Desktop）。
 ///
 /// 绝不终止运行中进程，也不因仅存在配置目录而误报已安装。
 #[cfg(target_os = "windows")]
@@ -1106,11 +1274,19 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
     let mut status = ZhudongDesktopClientsStatus {
         workbuddy: find_standard_windows_desktop_exe("workbuddy").is_some(),
         dsh: find_standard_windows_desktop_exe("dsh").is_some(),
+        codex: find_standard_windows_desktop_exe("codex").is_some(),
+        kimi: find_standard_windows_desktop_exe("kimi").is_some(),
         opencode: find_standard_windows_desktop_exe("opencode").is_some(),
         claude_desktop: find_standard_windows_desktop_exe("claude-desktop").is_some(),
     };
 
-    if status.workbuddy && status.dsh && status.opencode && status.claude_desktop {
+    if status.workbuddy
+        && status.dsh
+        && status.codex
+        && status.kimi
+        && status.opencode
+        && status.claude_desktop
+    {
         return status;
     }
     if crate::config::test_home_override().is_some() {
@@ -1123,9 +1299,12 @@ $ProgressPreference = 'SilentlyContinue'\n\
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
 $ErrorActionPreference = 'SilentlyContinue'\n\
 $found = @{}\n\
-$procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
+$procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'codex' = 'Codex'; 'kimi' = 'Kimi Code'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
 foreach ($k in $procMap.Keys) {\n\
   if (@(Get-Process -Name $procMap[$k] -ErrorAction SilentlyContinue).Count -gt 0) { $found[$k] = $true }\n\
+}\n\
+if (-not $found['codex']) {\n\
+  if (@(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' }).Count -gt 0) { $found['codex'] = $true }\n\
 }\n\
 $regPaths = @(\n\
   'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
@@ -1138,14 +1317,28 @@ foreach ($rp in $regPaths) {\n\
     if (-not $dn) { continue }\n\
     if (-not $found['workbuddy'] -and ($dn -like '*WorkBuddy*')) { $found['workbuddy'] = $true }\n\
     if (-not $found['dsh'] -and ($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')) { $found['dsh'] = $true }\n\
+    if (-not $found['codex'] -and ($dn -like '*OpenAI Codex*' -or $dn -eq 'Codex' -or $dn -like 'Codex Desktop*')) { $found['codex'] = $true }\n\
+    if (-not $found['kimi'] -and ($dn -like '*Kimi Code*' -or $dn -like 'KimiCode*')) { $found['kimi'] = $true }\n\
     if (-not $found['opencode'] -and ($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')) { $found['opencode'] = $true }\n\
     if (-not $found['claude-desktop'] -and ($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')) { $found['claude-desktop'] = $true }\n\
   }\n\
 }\n\
-if (-not $found['claude-desktop']) {\n\
+if (-not $found['claude-desktop'] -or -not $found['codex']) {\n\
   try {\n\
-    $appId = Get-StartApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
-    if ($appId) { $found['claude-desktop'] = $true }\n\
+    $startApps = @(Get-StartApps)\n\
+    if (-not $found['claude-desktop']) {\n\
+      $claudeAppId = $startApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
+      if ($claudeAppId) { $found['claude-desktop'] = $true }\n\
+    }\n\
+    if (-not $found['codex']) {\n\
+      $codexAppId = $startApps | Where-Object { $_.AppID -like 'OpenAI.Codex_*!App' -or $_.AppID -like 'OpenAI.Codex_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
+      if ($codexAppId) { $found['codex'] = $true }\n\
+    }\n\
+  } catch {}\n\
+}\n\
+if (-not $found['codex']) {\n\
+  try {\n\
+    if (@(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue).Count -gt 0) { $found['codex'] = $true }\n\
   } catch {}\n\
 }\n\
 $roots = @(\n\
@@ -1158,6 +1351,8 @@ $ws = New-Object -ComObject WScript.Shell\n\
 $lnkRules = @(\n\
   @{ id = 'workbuddy'; pats = @('WorkBuddy*.lnk'); exe = 'WorkBuddy.exe' },\n\
   @{ id = 'dsh'; pats = @('DeepSeek*.lnk'); exe = 'DeepSeek Harness.exe' },\n\
+  @{ id = 'codex'; pats = @('Codex*.lnk'); exe = 'Codex.exe' },\n\
+  @{ id = 'kimi'; pats = @('Kimi Code*.lnk', 'KimiCode*.lnk'); exe = 'Kimi Code.exe' },\n\
   @{ id = 'opencode'; pats = @('OpenCode.lnk', 'OpenCode Desktop*.lnk'); exe = 'OpenCode.exe' },\n\
   @{ id = 'claude-desktop'; pats = @('Claude.lnk', 'Claude Desktop*.lnk'); exe = 'Claude.exe' }\n\
 )\n\
@@ -1187,6 +1382,8 @@ foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
                 match found_id.trim() {
                     "workbuddy" => status.workbuddy = true,
                     "dsh" => status.dsh = true,
+                    "codex" => status.codex = true,
+                    "kimi" => status.kimi = true,
                     "opencode" => status.opencode = true,
                     "claude-desktop" => status.claude_desktop = true,
                     _ => {}
@@ -1202,6 +1399,12 @@ foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
                     }
                     "dsh" if is_plausible_desktop_exe(path, "DeepSeek Harness.exe") => {
                         status.dsh = true;
+                    }
+                    "codex" if is_plausible_desktop_exe(path, "Codex.exe") => {
+                        status.codex = true;
+                    }
+                    "kimi" if is_plausible_desktop_exe(path, "Kimi Code.exe") => {
+                        status.kimi = true;
                     }
                     "opencode" if is_plausible_desktop_exe(path, "OpenCode.exe") => {
                         status.opencode = true;
@@ -1230,6 +1433,8 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
     ZhudongDesktopClientsStatus {
         workbuddy: probe("workbuddy"),
         dsh: probe("dsh"),
+        codex: probe("codex"),
+        kimi: probe("kimi"),
         opencode: probe("opencode"),
         claude_desktop: probe("claude-desktop"),
     }
@@ -1243,6 +1448,8 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
     ZhudongDesktopClientsStatus {
         workbuddy: false,
         dsh: false,
+        codex: false,
+        kimi: false,
         opencode: opencode_desktop,
         claude_desktop: false,
     }
@@ -1342,6 +1549,22 @@ struct WorkBuddyUpdateMeta {
     sha256hash: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct KimiLatestFile {
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct KimiLatestMeta {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    files: Vec<KimiLatestFile>,
+}
+
 fn emit_installer_progress(
     app: &AppHandle,
     app_id: &str,
@@ -1381,7 +1604,10 @@ async fn download_and_launch_installer_inner(
     app: &AppHandle,
     app_id: &str,
 ) -> Result<ZhudongInstallerResult, String> {
-    if !matches!(app_id, "workbuddy" | "dsh" | "claude-desktop" | "opencode") {
+    if !matches!(
+        app_id,
+        "workbuddy" | "dsh" | "codex" | "kimi" | "claude-desktop" | "opencode"
+    ) {
         return Err(
             "该工具暂未提供官方桌面安装包，请前往客户端安装中心展开更多开发者工具安装".to_string(),
         );
@@ -1397,9 +1623,15 @@ async fn download_and_launch_installer_inner(
 
     let spec = match app_id {
         "workbuddy" => resolve_workbuddy_installer().await?,
+        "kimi" => resolve_kimi_installer().await?,
         "dsh" => {
             let s = static_installer_spec("dsh", std::env::consts::OS, std::env::consts::ARCH)?;
             validate_dsh_download_url(&s.url)?;
+            s
+        }
+        "codex" => {
+            let s = static_installer_spec("codex", std::env::consts::OS, std::env::consts::ARCH)?;
+            validate_codex_download_url(&s.url)?;
             s
         }
         _ => static_installer_spec(app_id, std::env::consts::OS, std::env::consts::ARCH)?,
@@ -1453,10 +1685,19 @@ async fn download_and_launch_installer_inner(
         .await
         .map_err(|e| format!("启动安装向导任务失败: {e}"))??;
 
-    let message = format!(
-        "已启动 {} 安装向导，请在弹出的窗口中自选安装位置完成安装",
-        spec.display_name
-    );
+    let is_msix = spec.filename.to_ascii_lowercase().ends_with(".msix")
+        || spec.filename.to_ascii_lowercase().ends_with(".msixbundle");
+    let message = if is_msix {
+        format!(
+            "已启动 {} 官方安装向导，请在弹出窗口点击「安装」完成安装（安装后在开始菜单或桌面显示为 ChatGPT / Codex）",
+            spec.display_name
+        )
+    } else {
+        format!(
+            "已启动 {} 安装向导，请在弹出的窗口中自选安装位置完成安装",
+            spec.display_name
+        )
+    };
     emit_installer_progress(app, app_id, "done", message.clone(), Some(100));
 
     Ok(ZhudongInstallerResult {
@@ -1534,6 +1775,224 @@ fn validate_dsh_download_url(raw_url: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
+/// 严格校验 OpenAI Codex 桌面端下载地址：仅允许 `https://` 且域名必须为
+/// `oaistatic.com` / `*.oaistatic.com`、`openai.com` / `*.openai.com` 或 `chatgpt.com` / `*.chatgpt.com`。
+fn validate_codex_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Codex 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Codex 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Codex 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("Codex 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "oaistatic.com"
+        || host.ends_with(".oaistatic.com")
+        || host == "openai.com"
+        || host.ends_with(".openai.com")
+        || host == "chatgpt.com"
+        || host.ends_with(".chatgpt.com");
+    if !allowed {
+        return Err(format!("拒绝从非官方域名下载 Codex 安装包: {host}"));
+    }
+    Ok(parsed)
+}
+
+/// 严格校验 Kimi Code 桌面端下载地址：仅允许 `https://` 且域名必须为
+/// `kimi.com` / `*.kimi.com`、`kimi.ai` / `*.kimi.ai` 或 GitHub 官方发布域名。
+fn validate_kimi_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Kimi Code 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Kimi Code 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Kimi Code 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("Kimi Code 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "kimi.com"
+        || host.ends_with(".kimi.com")
+        || host == "kimi.ai"
+        || host.ends_with(".kimi.ai")
+        || host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com";
+    if !allowed {
+        return Err(format!("拒绝从非官方域名下载 Kimi Code 安装包: {host}"));
+    }
+    Ok(parsed)
+}
+
+fn kimi_latest_yaml_filename(os: &str) -> Result<&'static str, String> {
+    match os {
+        "windows" => Ok("latest.yml"),
+        "macos" => Ok("latest-mac.yml"),
+        _ => Err(
+            "Linux 请前往 https://github.com/MoonshotAI/kimi-code/releases 下载对应格式安装包"
+                .to_string(),
+        ),
+    }
+}
+
+fn parse_kimi_latest_yaml(
+    body: &str,
+    base_url: &str,
+    os: &str,
+    arch: &str,
+) -> Result<ResolvedInstallerSpec, String> {
+    let meta: KimiLatestMeta =
+        serde_yaml::from_str(body).map_err(|e| format!("解析 Kimi Code 更新清单失败: {e}"))?;
+    let mut candidates: Vec<&str> = meta
+        .files
+        .iter()
+        .map(|f| f.url.trim())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if let Some(p) = meta
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !candidates.contains(s))
+    {
+        candidates.push(p);
+    }
+
+    let picked = match (os, arch) {
+        ("windows", _) => candidates
+            .iter()
+            .copied()
+            .find(|u| u.to_ascii_lowercase().ends_with(".exe")),
+        ("macos", "aarch64") => candidates
+            .iter()
+            .copied()
+            .find(|u| {
+                let lower = u.to_ascii_lowercase();
+                lower.ends_with(".dmg") && lower.contains("arm64")
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|u| u.to_ascii_lowercase().ends_with(".dmg"))
+            }),
+        ("macos", _) => candidates
+            .iter()
+            .copied()
+            .find(|u| {
+                let lower = u.to_ascii_lowercase();
+                lower.ends_with(".dmg") && (lower.contains("x64") || lower.contains("x86_64"))
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|u| u.to_ascii_lowercase().ends_with(".dmg"))
+            }),
+        _ => None,
+    }
+    .ok_or_else(|| "未在官方更新清单中找到匹配当前系统的 Kimi Code 安装包".to_string())?;
+
+    let full_url = if picked.starts_with("https://") || picked.starts_with("http://") {
+        picked.to_string()
+    } else {
+        let base =
+            url::Url::parse(base_url).map_err(|e| format!("Kimi Code 更新基地址无效: {e}"))?;
+        base.join(picked)
+            .map_err(|e| format!("拼接 Kimi Code 下载地址失败: {e}"))?
+            .to_string()
+    };
+    let parsed_url = validate_kimi_download_url(&full_url)?;
+
+    let version = meta
+        .version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let safe_ver = sanitize_version_for_filename(version.as_deref());
+    let ext = infer_installer_extension(&parsed_url, os);
+    let filename = match (os, arch) {
+        ("windows", _) => format!("KimiCode-Desktop-Setup-{safe_ver}.{ext}"),
+        ("macos", "aarch64") => format!("KimiCode-Desktop-{safe_ver}-arm64.{ext}"),
+        ("macos", _) => format!("KimiCode-Desktop-{safe_ver}-x64.{ext}"),
+        _ => format!("KimiCode-Desktop-{safe_ver}.{ext}"),
+    };
+
+    Ok(ResolvedInstallerSpec {
+        display_name: "Kimi Code 桌面端",
+        version,
+        url: parsed_url.to_string(),
+        filename,
+        expected_sha256: None,
+    })
+}
+
+async fn resolve_kimi_installer() -> Result<ResolvedInstallerSpec, String> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let yaml_file = kimi_latest_yaml_filename(os)?;
+    let client = crate::proxy::http_client::get();
+    let mut last_error = String::new();
+
+    for base in KIMI_UPDATE_BASE_URLS {
+        let query_url = format!("{base}{yaml_file}");
+        let resp = match client
+            .get(&query_url)
+            .timeout(METADATA_TIMEOUT)
+            .header(ACCEPT, "text/yaml, text/plain, */*")
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                log::warn!("[app_launcher] 请求 Kimi Code 更新源 {query_url} 失败: {err}");
+                last_error = format!("请求官方更新接口失败: {err}");
+                continue;
+            }
+        };
+
+        let resp = match resp.error_for_status() {
+            Ok(resp) => resp,
+            Err(err) => {
+                log::warn!("[app_launcher] Kimi Code 更新源 {query_url} 返回异常状态: {err}");
+                last_error = format!("官方更新接口状态异常: {err}");
+                continue;
+            }
+        };
+
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(err) => {
+                last_error = format!("读取官方更新响应失败: {err}");
+                continue;
+            }
+        };
+
+        match parse_kimi_latest_yaml(&body, base, os, arch) {
+            Ok(spec) => return Ok(spec),
+            Err(err) => {
+                last_error = err;
+                continue;
+            }
+        }
+    }
+
+    Err(format!(
+        "获取 Kimi Code 官方安装包地址失败: {}",
+        if last_error.is_empty() {
+            "请检查网络连接后重试".to_string()
+        } else {
+            last_error
+        }
+    ))
+}
+
 fn sanitize_version_for_filename(version: Option<&str>) -> String {
     let cleaned: String = version
         .unwrap_or_default()
@@ -1561,6 +2020,10 @@ fn infer_installer_extension(url: &url::Url, os: &str) -> &'static str {
         "exe"
     } else if last_segment.ends_with(".msi") {
         "msi"
+    } else if last_segment.ends_with(".msix") {
+        "msix"
+    } else if last_segment.ends_with(".msixbundle") {
+        "msixbundle"
     } else if last_segment.ends_with(".dmg") {
         "dmg"
     } else if last_segment.ends_with(".zip") {
@@ -1715,6 +2178,38 @@ fn static_installer_spec(
                     .to_string(),
             ),
         },
+        "codex" => match (os, arch) {
+            ("windows", "aarch64") => Ok(ResolvedInstallerSpec {
+                display_name: "Codex 桌面端",
+                version: None,
+                url: "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-arm64.msix"
+                    .to_string(),
+                filename: "Codex-Desktop-arm64.msix".to_string(),
+                expected_sha256: None,
+            }),
+            ("windows", _) => Ok(ResolvedInstallerSpec {
+                display_name: "Codex 桌面端",
+                version: None,
+                url: "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix".to_string(),
+                filename: "Codex-Desktop-x64.msix".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", "aarch64") => Ok(ResolvedInstallerSpec {
+                display_name: "Codex 桌面端",
+                version: None,
+                url: "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg".to_string(),
+                filename: "Codex-Desktop-arm64.dmg".to_string(),
+                expected_sha256: None,
+            }),
+            ("macos", _) => Err(
+                "OpenAI Codex 官方桌面端仅支持 Apple Silicon (M 系列) Mac；Intel Mac 可在客户端安装中心展开下方开发者工具安装命令行版"
+                    .to_string(),
+            ),
+            _ => Err(
+                "OpenAI Codex 暂未提供 Linux 官方桌面安装包，可在客户端安装中心展开下方开发者工具安装命令行版"
+                    .to_string(),
+            ),
+        },
         "claude-desktop" => match (os, arch) {
             ("windows", "aarch64") => Ok(ResolvedInstallerSpec {
                 display_name: "Claude Desktop",
@@ -1810,6 +2305,7 @@ fn build_installer_download_client(url: &str) -> Result<reqwest::Client, String>
 
     let builder = reqwest::Client::builder()
         .https_only(true)
+        .user_agent(format!("ZhudongManager/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
         .redirect(redirect_policy)
@@ -2419,8 +2915,91 @@ mod tests {
         assert_eq!(oc_mac_arm.filename, "OpenCode-Desktop-arm64.dmg");
         assert!(static_installer_spec("opencode", "linux", "x86_64").is_err());
 
+        let codex_win_x64 = static_installer_spec("codex", "windows", "x86_64").unwrap();
+        assert_eq!(codex_win_x64.filename, "Codex-Desktop-x64.msix");
+        assert_eq!(
+            codex_win_x64.url,
+            "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
+        );
+        assert!(validate_codex_download_url(&codex_win_x64.url).is_ok());
+
+        let codex_win_arm64 = static_installer_spec("codex", "windows", "aarch64").unwrap();
+        assert_eq!(codex_win_arm64.filename, "Codex-Desktop-arm64.msix");
+        assert!(validate_codex_download_url(&codex_win_arm64.url).is_ok());
+
+        let codex_mac_arm = static_installer_spec("codex", "macos", "aarch64").unwrap();
+        assert_eq!(codex_mac_arm.filename, "Codex-Desktop-arm64.dmg");
+        assert_eq!(
+            codex_mac_arm.url,
+            "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg"
+        );
+        assert!(validate_codex_download_url(&codex_mac_arm.url).is_ok());
+        assert!(static_installer_spec("codex", "macos", "x86_64").is_err());
+        assert!(static_installer_spec("codex", "linux", "x86_64").is_err());
+
+        assert!(validate_codex_download_url(
+            "http://persistent.oaistatic.com/codex-app-prod/Codex.dmg"
+        )
+        .is_err());
+        assert!(validate_codex_download_url("https://oaistatic.com.evil.org/Codex.dmg").is_err());
+        assert_eq!(desktop_display_name("codex"), "Codex 桌面端");
+        assert_eq!(desktop_display_name("kimi"), "Kimi Code 桌面端");
+
+        let kimi_win_yaml = "\
+version: 1.6.0\n\
+files:\n\
+  - url: binaries/1.6.0/KimiCode-1.6.0-win-x64.exe\n\
+    size: 152686536\n\
+path: binaries/1.6.0/KimiCode-1.6.0-win-x64.exe\n";
+        let kimi_win = parse_kimi_latest_yaml(
+            kimi_win_yaml,
+            "https://code.kimi.com/kimi-code/desktop/",
+            "windows",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(kimi_win.version.as_deref(), Some("1.6.0"));
+        assert_eq!(
+            kimi_win.url,
+            "https://code.kimi.com/kimi-code/desktop/binaries/1.6.0/KimiCode-1.6.0-win-x64.exe"
+        );
+        assert_eq!(kimi_win.filename, "KimiCode-Desktop-Setup-1.6.0.exe");
+
+        let kimi_mac_yaml = "\
+version: 1.6.0\n\
+files:\n\
+  - url: binaries/1.6.0/KimiCode-1.6.0-mac-arm64.zip\n\
+  - url: binaries/1.6.0/KimiCode-1.6.0-mac-arm64.dmg\n\
+  - url: binaries/1.6.0/KimiCode-1.6.0-mac-x64.dmg\n";
+        let kimi_mac_arm = parse_kimi_latest_yaml(
+            kimi_mac_yaml,
+            "https://code.kimi.com/kimi-code/desktop/",
+            "macos",
+            "aarch64",
+        )
+        .unwrap();
+        assert!(kimi_mac_arm.url.ends_with("/KimiCode-1.6.0-mac-arm64.dmg"));
+        let kimi_mac_x64 = parse_kimi_latest_yaml(
+            kimi_mac_yaml,
+            "https://code.kimi.com/kimi-code/desktop/",
+            "macos",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(kimi_mac_x64.url.ends_with("/KimiCode-1.6.0-mac-x64.dmg"));
+        assert!(validate_kimi_download_url("https://kimi.com.evil.org/Kimi.exe").is_err());
+        assert!(kimi_latest_yaml_filename("linux").is_err());
+        assert!(is_plausible_desktop_exe_name(
+            "Kimi Code.exe",
+            "Kimi Code.exe"
+        ));
+        assert!(is_plausible_desktop_exe_name(
+            "KimiCode.exe",
+            "Kimi Code.exe"
+        ));
+
         assert!(static_installer_spec("claude", "windows", "x86_64").is_err());
-        assert!(static_installer_spec("codex", "macos", "aarch64").is_err());
+        assert!(static_installer_spec("gemini", "macos", "aarch64").is_err());
     }
 
     #[test]

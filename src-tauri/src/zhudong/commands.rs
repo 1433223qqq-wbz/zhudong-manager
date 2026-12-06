@@ -490,7 +490,7 @@ pub async fn zhudong_download_and_launch_installer(
     super::app_launcher::download_and_launch_installer(app_handle, &app).await
 }
 
-/// 22. 只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / OpenCode / Claude Desktop）
+/// 22. 只读检测本机已安装的官方桌面客户端（WorkBuddy / DeepSeek / Codex / Kimi Code / OpenCode / Claude Desktop）
 #[tauri::command]
 pub async fn zhudong_detect_desktop_clients() -> Result<ZhudongDesktopClientsStatus, String> {
     tauri::async_runtime::spawn_blocking(super::app_launcher::detect_desktop_clients)

@@ -456,6 +456,8 @@ pub struct ZhudongInstallerProgressPayload {
 pub struct ZhudongDesktopClientsStatus {
     pub workbuddy: bool,
     pub dsh: bool,
+    pub codex: bool,
+    pub kimi: bool,
     pub opencode: bool,
     pub claude_desktop: bool,
 }

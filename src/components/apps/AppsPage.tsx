@@ -226,10 +226,16 @@ interface DesktopInstallerLabels {
   moreToolsHint: string;
   workbuddyDesc: string;
   dshDesc: string;
+  codexDesc: string;
+  kimiDesc: string;
   opencodeDesc: string;
   claudeDesktopDesc: string;
   dshHint: string;
   dshTooltip: string;
+  codexHint: string;
+  codexTooltip: string;
+  kimiHint: string;
+  kimiTooltip: string;
   opencodeHint: string;
   opencodeTooltip: string;
   workbuddyTooltip: string;
@@ -257,10 +263,16 @@ const DEFAULT_DESKTOP_INSTALLER_LABELS: DesktopInstallerLabels = {
   moreToolsHint: "Most users only need the desktop clients above.",
   workbuddyDesc: "WorkBuddy official desktop assistant",
   dshDesc: "DeepSeek official desktop client",
+  codexDesc: "OpenAI official desktop app with built-in Codex workspace",
+  kimiDesc: "Moonshot AI official Kimi Code desktop client",
   opencodeDesc: "OpenCode open-source desktop client",
   claudeDesktopDesc: "Claude official desktop workspace",
   dshHint: "Download the DeepSeek official desktop installer",
   dshTooltip: "Download and launch DeepSeek desktop installer",
+  codexHint: "Download the OpenAI Codex official desktop installer",
+  codexTooltip: "Download and launch OpenAI Codex desktop installer",
+  kimiHint: "Download the Kimi Code official desktop installer",
+  kimiTooltip: "Download and launch Kimi Code desktop installer",
   opencodeHint: "Download the OpenCode Desktop graphical installer",
   opencodeTooltip: "Download and launch OpenCode Desktop installer",
   workbuddyTooltip: "Download and launch WorkBuddy installer",
@@ -693,6 +705,16 @@ export function AppsPage({
   const dshInstallerProgress = showDesktopInstallers
     ? desktopInstaller?.progressByApp.get("dsh")
     : undefined;
+  const codexInstallerBusy =
+    showDesktopInstallers && Boolean(desktopInstaller?.busyApps.has("codex"));
+  const codexInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("codex")
+    : undefined;
+  const kimiInstallerBusy =
+    showDesktopInstallers && Boolean(desktopInstaller?.busyApps.has("kimi"));
+  const kimiInstallerProgress = showDesktopInstallers
+    ? desktopInstaller?.progressByApp.get("kimi")
+    : undefined;
   const claudeDesktopInstallerBusy =
     showDesktopInstallers &&
     Boolean(desktopInstaller?.busyApps.has("claude-desktop"));
@@ -745,6 +767,74 @@ export function AppsPage({
     </div>
   ) : undefined;
 
+  const codexDesktopFooter = showDesktopInstallers ? (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/70 bg-subtle/60 px-3 py-1.5 text-caption">
+        <span className="text-fg-2">{installerLabels.codexHint}</span>
+        <Button
+          type="button"
+          variant="neutral"
+          size="compact"
+          disabled={codexInstallerBusy}
+          aria-busy={codexInstallerBusy}
+          title={installerLabels.codexTooltip}
+          onClick={() =>
+            void desktopInstaller?.downloadAndLaunch("codex", "Codex")
+          }
+        >
+          {codexInstallerBusy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {codexInstallerBusy
+            ? installerLabels.downloading
+            : installerLabels.desktopInstaller}
+        </Button>
+      </div>
+      {renderDesktopInstallerProgress(
+        codexInstallerProgress,
+        codexInstallerBusy,
+        "Codex",
+        installerLabels,
+      )}
+    </div>
+  ) : undefined;
+
+  const kimiDesktopFooter = showDesktopInstallers ? (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/70 bg-subtle/60 px-3 py-1.5 text-caption">
+        <span className="text-fg-2">{installerLabels.kimiHint}</span>
+        <Button
+          type="button"
+          variant="neutral"
+          size="compact"
+          disabled={kimiInstallerBusy}
+          aria-busy={kimiInstallerBusy}
+          title={installerLabels.kimiTooltip}
+          onClick={() =>
+            void desktopInstaller?.downloadAndLaunch("kimi", "Kimi Code")
+          }
+        >
+          {kimiInstallerBusy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {kimiInstallerBusy
+            ? installerLabels.downloading
+            : installerLabels.desktopInstaller}
+        </Button>
+      </div>
+      {renderDesktopInstallerProgress(
+        kimiInstallerProgress,
+        kimiInstallerBusy,
+        "Kimi Code",
+        installerLabels,
+      )}
+    </div>
+  ) : undefined;
+
   const desktopClientCards: readonly {
     id: ZhudongDesktopInstallerAppId;
     app: AppId;
@@ -785,6 +875,31 @@ export function AppsPage({
             : Boolean(desktopInstaller?.desktopClients?.dsh),
           busy: dshInstallerBusy,
           progress: dshInstallerProgress,
+        },
+        {
+          id: "codex",
+          app: "codex",
+          name: "Codex",
+          desc: installerLabels.codexDesc,
+          tooltip: installerLabels.codexTooltip,
+          featured: true,
+          installed: desktopInstaller?.isDetectingDesktopClients
+            ? null
+            : Boolean(desktopInstaller?.desktopClients?.codex),
+          busy: codexInstallerBusy,
+          progress: codexInstallerProgress,
+        },
+        {
+          id: "kimi",
+          app: "kimi",
+          name: "Kimi Code",
+          desc: installerLabels.kimiDesc,
+          tooltip: installerLabels.kimiTooltip,
+          installed: desktopInstaller?.isDetectingDesktopClients
+            ? null
+            : Boolean(desktopInstaller?.desktopClients?.kimi),
+          busy: kimiInstallerBusy,
+          progress: kimiInstallerProgress,
         },
         {
           id: "opencode",
@@ -1008,7 +1123,11 @@ export function AppsPage({
             ? opencodeDesktopFooter
             : row.tool === "dsh"
               ? dshDesktopFooter
-              : undefined
+              : row.tool === "codex"
+                ? codexDesktopFooter
+                : row.tool === "kimi"
+                  ? kimiDesktopFooter
+                  : undefined
         }
         subRow={
           row.tool === qoderTool

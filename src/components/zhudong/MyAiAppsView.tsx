@@ -112,16 +112,16 @@ interface MyAiAppsViewProps {
 
 const FLAGSHIP_APP_IDS: AppId[] = ZHUDONG_APPS.map((a) => a.id);
 
-// 未安装软件时的优先顺序（主推 WorkBuddy 与 DeepSeek 官方桌面客户端，其次 OpenCode / Claude Desktop）
+// 未安装软件时的优先顺序（优先 6 款官方桌面客户端：WorkBuddy、DeepSeek、Codex、Kimi Code、OpenCode、Claude Desktop）
 const DOMESTIC_POPULAR_ORDER: readonly AppId[] = [
   "workbuddy",
   "dsh",
+  "codex",
+  "kimi",
   "opencode",
   "claude-desktop",
   "claude",
-  "codex",
   "openclaw",
-  "kimi",
   "gemini",
   "hermes",
   "pi",
@@ -139,6 +139,8 @@ function getDesktopInstallerId(
   if (
     appId === "workbuddy" ||
     appId === "dsh" ||
+    appId === "codex" ||
+    appId === "kimi" ||
     appId === "opencode" ||
     appId === "claude-desktop"
   ) {
@@ -338,6 +340,7 @@ export function MyAiAppsView({
   const [batchSelectedApps, setBatchSelectedApps] = useState<AppId[]>([
     "workbuddy",
     "dsh",
+    "codex",
     "opencode",
     "claude-desktop",
   ]);
@@ -414,12 +417,16 @@ export function MyAiAppsView({
           workbuddyStatusQuery.data?.exists,
       ),
       dsh: Boolean(desktopClientsQuery.data?.dsh),
+      codex: Boolean(desktopClientsQuery.data?.codex),
+      kimi: Boolean(desktopClientsQuery.data?.kimi),
       opencode: Boolean(desktopClientsQuery.data?.opencode),
     }),
     [
       claudeDesktopStatusQuery.data?.installed,
       desktopClientsQuery.data?.claudeDesktop,
+      desktopClientsQuery.data?.codex,
       desktopClientsQuery.data?.dsh,
+      desktopClientsQuery.data?.kimi,
       desktopClientsQuery.data?.opencode,
       desktopClientsQuery.data?.workbuddy,
       workbuddyStatusQuery.data?.exists,
@@ -1433,8 +1440,8 @@ export function MyAiAppsView({
           <section aria-label="AI 应用切换栏" className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-caption font-medium text-fg-2">
-                选择要管理的 AI 客户端（已安装优先，推荐首选 WorkBuddy 与
-                DeepSeek 官方桌面端）
+                选择要管理的 AI 客户端（已安装优先，推荐 WorkBuddy、DeepSeek、
+                Codex 等官方桌面端）
               </span>
               <button
                 type="button"
@@ -1609,7 +1616,11 @@ export function MyAiAppsView({
                     size="compact"
                     disabled={selectedInstallerBusy}
                     aria-busy={selectedInstallerBusy}
-                    title={`下载并启动 ${selectedApp.name} 官方图形安装向导（可自选安装位置并创建桌面快捷方式）`}
+                    title={
+                      selectedDesktopInstallerId === "codex"
+                        ? "下载并启动 OpenAI 官方 Codex 桌面客户端安装向导（Windows 为官方 MSIX，macOS 为 DMG）"
+                        : `下载并启动 ${selectedApp.name} 官方图形安装向导（可自选安装位置并创建桌面快捷方式）`
+                    }
                     onClick={() =>
                       void desktopInstaller.downloadAndLaunch(
                         selectedDesktopInstallerId,

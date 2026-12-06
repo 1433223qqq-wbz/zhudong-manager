@@ -242,12 +242,16 @@ export interface ZhudongInjectResult {
 export type ZhudongDesktopInstallerAppId =
   | "workbuddy"
   | "dsh"
+  | "codex"
+  | "kimi"
   | "opencode"
   | "claude-desktop";
 
 export interface ZhudongDesktopClientsStatus {
   workbuddy: boolean;
   dsh: boolean;
+  codex: boolean;
+  kimi: boolean;
   opencode: boolean;
   claudeDesktop: boolean;
 }

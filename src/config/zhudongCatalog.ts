@@ -194,9 +194,10 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
   },
   {
     id: "codex",
-    name: "Codex",
+    name: "Codex 桌面端",
     shortName: "Codex",
-    tagline: "OpenAI 官方编程助手，走 /v1/responses 协议，擅长重构与测试修复",
+    tagline:
+      "OpenAI 官方桌面端编程助手（内置 Codex 编程工作台），走 /v1/responses 协议，擅长重构与测试修复",
     protocol: "OpenAI Responses",
     endpoint: ZHUDONG_OPENAI_BASE,
     endpointNote:
@@ -217,7 +218,10 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     ],
     supportsOfficialSwitch: true,
     supportsLocalProxy: true,
-    supportsTerminalLaunch: true,
+    supportsTerminalLaunch: false,
+    isDesktopClient: true,
+    desktopInstallerId: "codex",
+    featured: true,
     toolName: "codex",
     configPathHint: "~/.codex/config.toml",
   },
@@ -263,9 +267,10 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
   },
   {
     id: "kimi",
-    name: "Kimi Code",
+    name: "Kimi Code 桌面端",
     shortName: "Kimi Code",
-    tagline: "Moonshot 智能编码助手，高稳 kimi-k3 线路，超长上下文稳定输出",
+    tagline:
+      "Moonshot 官方桌面端智能编程助手，高稳 kimi-k3 线路，超长上下文稳定输出",
     protocol: "OpenAI 兼容",
     endpoint: ZHUDONG_OPENAI_BASE,
     endpointNote: "推荐绑定高稳kimi-k3分组调用 kimi-k3.1-pro / kimi-k3",
@@ -275,6 +280,8 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
+    isDesktopClient: true,
+    desktopInstallerId: "kimi",
     toolName: "kimi",
     configPathHint: "~/.kimi-code/config.toml",
   },
