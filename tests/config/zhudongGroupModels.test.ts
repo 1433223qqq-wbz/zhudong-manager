@@ -1,0 +1,76 @@
+import { describe, expect, it } from "vitest";
+import {
+  resolveGroupModelOptions,
+  ZHUDONG_APP_MAP,
+} from "@/config/zhudongCatalog";
+
+const workbuddy = ZHUDONG_APP_MAP.workbuddy!;
+const codex = ZHUDONG_APP_MAP.codex!;
+
+const liveModels = [
+  { id: "诛冬", groups: ["诛冬重型破甲"] },
+  { id: "gpt-6.2-sol", groups: ["ChatGPTpro", "ChatGPT【企业】pro"] },
+  { id: "gpt-6.2-astra", groups: ["ChatGPTpro", "ChatGPT【企业】pro"] },
+  { id: "deepseek-v4-pro", groups: ["deepseek", "deepseek官key"] },
+  {
+    id: "deepseek-v4.1-flash",
+    groups: ["deepseek", "deepseek不限量破J卡专属"],
+  },
+  { id: "glm-5.3", groups: ["GLM"] },
+  { id: "claude-sonnet-5-5", groups: ["Claude Code官方纯血max-可外接"] },
+] as const;
+
+describe("resolveGroupModelOptions", () => {
+  it("never mixes other groups' models into a single-model group like 诛冬重型破甲", () => {
+    const result = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "诛冬重型破甲",
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(result).toEqual(["诛冬"]);
+  });
+
+  it("keeps strict per-group isolation and prioritizes app default/suggested only when in-group", () => {
+    const wbResult = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "ChatGPTpro",
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(wbResult).toEqual(["gpt-6.2-sol", "gpt-6.2-astra"]);
+
+    const codexResult = resolveGroupModelOptions({
+      app: codex,
+      group: "ChatGPTpro",
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(codexResult).toEqual(["gpt-6.2-astra", "gpt-6.2-sol"]);
+  });
+
+  it("enforces token modelLimitsEnabled allowlist within the group", () => {
+    const restricted = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "ChatGPTpro",
+      token: {
+        modelLimitsEnabled: true,
+        modelLimits: "gpt-6.2-astra",
+      },
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(restricted).toEqual(["gpt-6.2-astra"]);
+  });
+
+  it("also keeps strict group isolation when falling back offline", () => {
+    const offline = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "GLM",
+      hasLivePricing: false,
+      liveModels: null,
+      fallbackModels: liveModels,
+    });
+    expect(offline).toEqual(["glm-5.3"]);
+  });
+});

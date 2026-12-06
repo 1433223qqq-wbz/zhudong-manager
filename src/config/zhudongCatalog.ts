@@ -395,6 +395,161 @@ export const ZHUDONG_APP_MAP: Partial<
   Record<ZhudongManagedAppId, ZhudongAppSpec>
 > = Object.fromEntries(ZHUDONG_APPS.map((app) => [app.id, app]));
 
+interface GroupModelCandidate {
+  id: string;
+  groups: readonly string[];
+}
+
+interface TokenModelLimitsLike {
+  modelLimitsEnabled?: boolean;
+  modelLimits?: string | null;
+}
+
+function parseTokenModelLimits(
+  token?: TokenModelLimitsLike | null,
+): string[] | null {
+  if (!token?.modelLimitsEnabled) return null;
+  const raw = token.modelLimits?.trim();
+  if (!raw) return null;
+  const parsed: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[,，\s]+/)) {
+    const id = part.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      parsed.push(id);
+    }
+  }
+  return parsed.length > 0 ? parsed : null;
+}
+
+function prioritizeAppModelsWithin(
+  candidates: readonly string[],
+  app: Pick<ZhudongAppSpec, "defaultModel" | "suggestedModels">,
+): string[] {
+  const candidateSet = new Set(candidates);
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string) => {
+    if (id && candidateSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(id);
+    }
+  };
+  push(app.defaultModel);
+  for (const id of app.suggestedModels) {
+    push(id);
+  }
+  for (const id of candidates) {
+    push(id);
+  }
+  return ordered;
+}
+
+/**
+ * 严格按令牌所在分组（及令牌自身模型白名单）解析可选模型列表：
+ * - 分组有匹配模型时，绝不混入其他分组或应用通用推荐模型；
+ * - 仅在分组内对当前应用默认/推荐模型做置顶排序；
+ * - 仅当未指定分组或在线/离线均未查到该分组模型时，才回退到通用候选模型。
+ */
+export function resolveGroupModelOptions(params: {
+  app: Pick<ZhudongAppSpec, "defaultModel" | "suggestedModels">;
+  group?: string | null;
+  token?: TokenModelLimitsLike | null;
+  hasLivePricing: boolean;
+  liveModels?: readonly GroupModelCandidate[] | null;
+  fallbackModels?: readonly GroupModelCandidate[];
+}): string[] {
+  const {
+    app,
+    group,
+    token,
+    hasLivePricing,
+    liveModels,
+    fallbackModels = ZHUDONG_FALLBACK_MODELS,
+  } = params;
+
+  const trimmedGroup = group?.trim() || "";
+  const tokenLimits = parseTokenModelLimits(token);
+
+  const collectGroupModels = (
+    sources: readonly (readonly GroupModelCandidate[] | null | undefined)[],
+  ): string[] => {
+    if (!trimmedGroup) return [];
+    const matched: string[] = [];
+    const seen = new Set<string>();
+    for (const source of sources) {
+      if (!source) continue;
+      for (const m of source) {
+        if (m.id && m.groups.includes(trimmedGroup) && !seen.has(m.id)) {
+          seen.add(m.id);
+          matched.push(m.id);
+        }
+      }
+    }
+    return matched;
+  };
+
+  const applyTokenLimits = (models: string[]): string[] => {
+    if (!tokenLimits) return models;
+    const limitSet = new Set(tokenLimits);
+    const intersected = models.filter((id) => limitSet.has(id));
+    if (intersected.length > 0) {
+      return prioritizeAppModelsWithin(intersected, app);
+    }
+    return prioritizeAppModelsWithin(tokenLimits, app);
+  };
+
+  if (hasLivePricing && liveModels) {
+    const groupMatched = collectGroupModels([liveModels]);
+    if (groupMatched.length > 0) {
+      return applyTokenLimits(prioritizeAppModelsWithin(groupMatched, app));
+    }
+
+    if (tokenLimits) {
+      return prioritizeAppModelsWithin(tokenLimits, app);
+    }
+
+    const liveIds = new Set(liveModels.map((m) => m.id).filter(Boolean));
+    const fallback: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (id: string) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        fallback.push(id);
+      }
+    };
+    for (const id of app.suggestedModels) {
+      if (liveIds.has(id)) pushUnique(id);
+    }
+    if (fallback.length === 0) {
+      for (const m of liveModels.slice(0, 20)) {
+        pushUnique(m.id);
+      }
+    }
+    if (fallback.length === 0) {
+      for (const id of app.suggestedModels) {
+        pushUnique(id);
+      }
+    }
+    return prioritizeAppModelsWithin(fallback, app);
+  }
+
+  const offlineMatched = collectGroupModels([liveModels, fallbackModels]);
+  if (offlineMatched.length > 0) {
+    return applyTokenLimits(prioritizeAppModelsWithin(offlineMatched, app));
+  }
+
+  if (tokenLimits) {
+    return prioritizeAppModelsWithin(tokenLimits, app);
+  }
+
+  return prioritizeAppModelsWithin(
+    [app.defaultModel, ...app.suggestedModels],
+    app,
+  );
+}
+
 export interface FallbackGroupCatalogItem {
   name: string;
   ratioText: string;

@@ -42,10 +42,10 @@ import {
 import {
   getGroupRatioBadge,
   getZhudongConfigAppId,
+  resolveGroupModelOptions,
   ZHUDONG_APPS,
   ZHUDONG_DOCS_URL,
   ZHUDONG_FALLBACK_GROUPS,
-  ZHUDONG_FALLBACK_MODELS,
   ZHUDONG_QQ_GROUP,
   ZHUDONG_SITE_ORIGIN,
   type ZhudongAppSpec,
@@ -572,13 +572,6 @@ export function MyAiAppsView({
     return liveGroupRatioByName.get(groupName) ?? getGroupRatioBadge(groupName);
   };
 
-  const liveModelIdSet = useMemo(() => {
-    if (!hasLivePricing || !pricingQuery.data) return null;
-    return new Set(
-      pricingQuery.data.models.map((m) => m.id).filter((id) => Boolean(id)),
-    );
-  }, [hasLivePricing, pricingQuery.data]);
-
   const effectiveRecommendedGroups = useMemo(() => {
     if (hasLiveGroupFilter && availableGroups.length > 0) {
       return selectedApp.recommendedGroups.filter((g) =>
@@ -613,103 +606,26 @@ export function MyAiAppsView({
     }
   }, [createOpen, availableGroups, newTokenGroup, primaryRecommendedGroup]);
 
-  const getModelOptionsFor = (app: ZhudongAppSpec, group?: string | null) => {
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    const pushUnique = (id: string) => {
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        ordered.push(id);
-      }
-    };
-
-    if (hasLivePricing && pricingQuery.data) {
-      const liveIds = liveModelIdSet ?? new Set<string>();
-      // Exact group match FIRST from live pricing models only
-      if (group) {
-        for (const m of pricingQuery.data.models) {
-          if (m.groups.includes(group)) {
-            pushUnique(m.id);
-          }
-        }
-      }
-      const groupMatchedCount = ordered.length;
-      if (groupMatchedCount > 0) {
-        const defaultIdx = ordered.indexOf(app.defaultModel);
-        if (defaultIdx > 0) {
-          ordered.splice(defaultIdx, 1);
-          ordered.unshift(app.defaultModel);
-        }
-        for (const id of app.suggestedModels) {
-          if (liveIds.has(id)) {
-            pushUnique(id);
-          }
-        }
-      } else {
-        for (const id of app.suggestedModels) {
-          if (liveIds.has(id)) {
-            pushUnique(id);
-          }
-        }
-        if (ordered.length === 0) {
-          for (const m of pricingQuery.data.models.slice(0, 20)) {
-            pushUnique(m.id);
-          }
-        }
-        if (ordered.length === 0) {
-          for (const id of app.suggestedModels) {
-            pushUnique(id);
-          }
-        }
-        const defaultIdx = ordered.indexOf(app.defaultModel);
-        if (defaultIdx > 0) {
-          ordered.splice(defaultIdx, 1);
-          ordered.unshift(app.defaultModel);
-        }
-      }
-      return ordered;
-    }
-
-    // Exact group match FIRST so the selected group's models take priority over app defaults
-    if (group) {
-      for (const m of pricingQuery.data?.models ?? []) {
-        if (m.groups.includes(group)) {
-          pushUnique(m.id);
-        }
-      }
-      for (const m of ZHUDONG_FALLBACK_MODELS) {
-        if (m.groups.includes(group)) {
-          pushUnique(m.id);
-        }
-      }
-    }
-    const groupMatchedCount = ordered.length;
-    if (groupMatchedCount > 0) {
-      const defaultIdx = ordered.indexOf(app.defaultModel);
-      if (defaultIdx > 0) {
-        ordered.splice(defaultIdx, 1);
-        ordered.unshift(app.defaultModel);
-      }
-    }
-    for (const id of app.suggestedModels) {
-      pushUnique(id);
-    }
-    if (groupMatchedCount === 0) {
-      const defaultIdx = ordered.indexOf(app.defaultModel);
-      if (defaultIdx > 0) {
-        ordered.splice(defaultIdx, 1);
-        ordered.unshift(app.defaultModel);
-      }
-    }
-    return ordered;
-  };
+  const getModelOptionsFor = (
+    app: ZhudongAppSpec,
+    group?: string | null,
+    token?: ZhudongToken | null,
+  ) =>
+    resolveGroupModelOptions({
+      app,
+      group,
+      token,
+      hasLivePricing,
+      liveModels: pricingQuery.data?.models,
+    });
 
   const getSelectedModelForCard = (
     cardKey: string,
     app: ZhudongAppSpec,
     group?: string | null,
+    token?: ZhudongToken | null,
   ) => {
-    const options = getModelOptionsFor(app, group);
+    const options = getModelOptionsFor(app, group, token);
     const chosen = selectedModels[cardKey];
     if (chosen && options.includes(chosen)) return chosen;
     return options[0] ?? app.defaultModel;
@@ -987,7 +903,7 @@ export function MyAiAppsView({
 
       if (injectAfterCreate) {
         const model =
-          getModelOptionsFor(selectedApp, created.group)[0] ??
+          getModelOptionsFor(selectedApp, created.group, created)[0] ??
           selectedApp.defaultModel;
         await handleInjectToken(created, model);
       }
@@ -1017,7 +933,8 @@ export function MyAiAppsView({
       });
       const group = created.group || primaryRecommendedGroup;
       const model =
-        getModelOptionsFor(targetApp, group)[0] ?? targetApp.defaultModel;
+        getModelOptionsFor(targetApp, group, created)[0] ??
+        targetApp.defaultModel;
       const result = await injectMutation.mutateAsync({
         app: targetConfigAppId,
         tokenId: created.id > 0 ? created.id : null,
@@ -1239,7 +1156,7 @@ export function MyAiAppsView({
   ): string => {
     if (!token) return appSpec.defaultModel;
     const group = token.group || "default";
-    return getModelOptionsFor(appSpec, group)[0] ?? appSpec.defaultModel;
+    return getModelOptionsFor(appSpec, group, token)[0] ?? appSpec.defaultModel;
   };
 
   const handleConfirmBatchInject = async () => {
@@ -2124,11 +2041,13 @@ export function MyAiAppsView({
                       const modelOptions = getModelOptionsFor(
                         selectedApp,
                         token.group,
+                        token,
                       );
                       const selectedModel = getSelectedModelForCard(
                         cardKey,
                         selectedApp,
                         token.group,
+                        token,
                       );
                       const isDisabledToken = token.status !== 1;
                       const quotaLabel = token.unlimitedQuota
