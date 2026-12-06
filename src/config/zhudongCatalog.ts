@@ -68,7 +68,8 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     tagline: "腾讯官方桌面端 AI 办公与代码助手，下载安装后自动接入诛冬线路",
     protocol: "OpenAI 兼容",
     endpoint: ZHUDONG_OPENAI_BASE,
-    endpointNote: "自动写入 WorkBuddy models.json（端点到 /v1 结束）",
+    endpointNote:
+      "自动写入 WorkBuddy models.json（兼容 .workbuddy 与 .workbuddy-ai），配置后点「重启并打开」生效；在模型列表底部查看自定义模型",
     recommendedGroups: [
       "ChatGPT【企业】pro",
       "deepseek",

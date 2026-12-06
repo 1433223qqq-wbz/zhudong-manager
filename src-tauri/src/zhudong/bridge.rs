@@ -829,7 +829,30 @@ requires_openai_auth = true\n"
         AppType::WorkBuddy => {
             let models_arr: Vec<Value> = all_models
                 .iter()
-                .map(|m| json!({ "id": m, "supportsToolCall": true }))
+                .map(|m| {
+                    let lower = m.to_ascii_lowercase();
+                    let supports_images = lower.contains("claude")
+                        || lower.contains("gpt")
+                        || lower.contains("gemini")
+                        || lower.contains("kimi")
+                        || lower.contains("glm");
+                    let supports_reasoning = lower.contains("claude")
+                        || lower.contains("gpt")
+                        || lower.contains("deepseek")
+                        || lower.contains("gemini")
+                        || lower.contains("kimi")
+                        || lower.contains("glm")
+                        || lower.contains("o1")
+                        || lower.contains("o3")
+                        || lower.contains("o4");
+                    json!({
+                        "id": m,
+                        "supportsToolCall": true,
+                        "supportsImages": supports_images,
+                        "supportsReasoning": supports_reasoning,
+                        "useCustomProtocol": false,
+                    })
+                })
                 .collect();
             json!({
                 "vendor": provider_name,

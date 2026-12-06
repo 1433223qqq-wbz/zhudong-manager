@@ -513,7 +513,50 @@ fn kill_windows_process_tree(process_name: &str) {
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_workbuddy_launcher_exe(captured: &Path) -> PathBuf {
+    // WorkBuddy 5.x 主进程位于 `<root>\versions\<ver>\WorkBuddy-app.exe`，重启时优先拉起根目录 `WorkBuddy.exe` 启动器。
+    for ancestor in captured.ancestors().skip(1).take(4) {
+        let candidate = ancestor.join("WorkBuddy.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    captured.to_path_buf()
+}
+
+#[cfg(target_os = "windows")]
 fn probe_windows_desktop_running(spec: &WindowsDesktopAppSpec) -> (bool, Option<PathBuf>) {
+    if spec.app_id == "workbuddy" {
+        // WorkBuddy 5.x 运行时真实主进程名为 WorkBuddy-app.exe，旧版为 WorkBuddy.exe。
+        let script = "\
+$ProgressPreference = 'SilentlyContinue'\n\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+$procs = @()\n\
+$procs += @(Get-Process -Name 'WorkBuddy-app' -ErrorAction SilentlyContinue)\n\
+$procs += @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)\n\
+if ($procs.Count -gt 0) {\n\
+  Write-Output '__RUNNING__'\n\
+  $p = $procs | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path\n\
+  if ($p) { Write-Output $p }\n\
+}";
+        let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) else {
+            return (false, None);
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        if lines.next() != Some("__RUNNING__") {
+            return (false, None);
+        }
+        let path = lines
+            .next()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .map(|p| resolve_workbuddy_launcher_exe(&p));
+        return (true, path);
+    }
     if spec.app_id != "codex" {
         return probe_windows_running_process(spec.process_name);
     }
@@ -546,6 +589,12 @@ if ($procs.Count -gt 0) {\n\
 
 #[cfg(target_os = "windows")]
 fn kill_windows_desktop_processes(spec: &WindowsDesktopAppSpec) {
+    if spec.app_id == "workbuddy" {
+        // 同时结束 WorkBuddy-app.exe（5.x 真实主进程及其 daemon 进程树）与 WorkBuddy.exe，确保重启后重新读取 models.json。
+        kill_windows_process_tree("WorkBuddy-app");
+        kill_windows_process_tree("WorkBuddy");
+        return;
+    }
     if spec.app_id != "codex" {
         kill_windows_process_tree(spec.process_name);
         return;
@@ -1302,6 +1351,9 @@ $found = @{}\n\
 $procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'codex' = 'Codex'; 'kimi' = 'Kimi Code'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
 foreach ($k in $procMap.Keys) {\n\
   if (@(Get-Process -Name $procMap[$k] -ErrorAction SilentlyContinue).Count -gt 0) { $found[$k] = $true }\n\
+}\n\
+if (-not $found['workbuddy']) {\n\
+  if (@(Get-Process -Name 'WorkBuddy-app' -ErrorAction SilentlyContinue).Count -gt 0) { $found['workbuddy'] = $true }\n\
 }\n\
 if (-not $found['codex']) {\n\
   if (@(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' }).Count -gt 0) { $found['codex'] = $true }\n\

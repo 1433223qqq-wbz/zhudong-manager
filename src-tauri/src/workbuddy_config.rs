@@ -55,6 +55,49 @@ pub(crate) fn config_path() -> PathBuf {
     data_dir().join("models.json")
 }
 
+/// 兼容 WorkBuddy 国际版 / 部分版本的 `~/.workbuddy-ai/models.json` 目录（仅在该目录已存在且未显式覆盖环境变量时镜像写入）。
+fn secondary_config_path() -> Option<PathBuf> {
+    if explicit_data_dir(std::env::var("WORKBUDDY_CONFIG_DIR").ok().as_deref()).is_some() {
+        return None;
+    }
+    let alt_dir = get_home_dir().join(".workbuddy-ai");
+    alt_dir.is_dir().then(|| alt_dir.join("models.json"))
+}
+
+fn normalized_url_host(value: Option<&Value>) -> Option<String> {
+    let raw = value.and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    parsed.host_str().map(|h| h.to_ascii_lowercase())
+}
+
+/// 仅当本次写入由诛冬管家发起（`zhudong-*`）时，允许平滑接管同名且同属于诛冬站点（同主域名或已有 `zhudong-*` 归属）的旧条目；
+/// 客户自己配置的第三方中转站条目绝不覆盖。
+fn can_zhudong_replace_conflicting_entry(
+    incoming_provider_id: &str,
+    existing: &Value,
+    incoming_entries: &[Value],
+) -> bool {
+    if !incoming_provider_id.starts_with("zhudong-") {
+        return false;
+    }
+    if owner_of(existing).is_some_and(|owner| owner.starts_with("zhudong-")) {
+        return true;
+    }
+    let Some(existing_id) = model_id(existing) else {
+        return false;
+    };
+    let Some(existing_host) = normalized_url_host(existing.get("url")) else {
+        return false;
+    };
+    incoming_entries.iter().any(|candidate| {
+        model_id(candidate) == Some(existing_id)
+            && normalized_url_host(candidate.get("url")).as_deref() == Some(existing_host.as_str())
+    })
+}
+
 /// 读出整个文件；不存在或为空（WorkBuddy 首启会建一个 0 字节文件）都当作空对象。
 /// 顶层是数组的旧写法也接受（WorkBuddy 同样接受），写回时统一成对象。
 fn read(path: &Path) -> Result<Map<String, Value>, AppError> {
@@ -281,7 +324,17 @@ fn update(path: &Path, id: &str, config: Option<&Value>) -> Result<(), AppError>
         return Ok(());
     }
 
-    // 同一个模型 id 在 WorkBuddy 里只能有一条；别人的条目（用户自己的或别的供应商的）不覆盖。
+    // 同一个模型 id 在 WorkBuddy 里只能有一条：
+    // - 诛冬管家写入时，若冲突项同样属于诛冬（旧 `zhudong-*` 卡或同站点的手动旧配置），平滑替换为最新条目，避免误拦；
+    // - 客户自己配置的第三方中转站条目绝不覆盖，并给出明确提示。
+    if let Some(entries) = new_entries.as_deref() {
+        kept.retain(|existing| {
+            let collides = model_id(existing)
+                .is_some_and(|existing_id| new_ids.iter().any(|nid| nid == existing_id));
+            !(collides && can_zhudong_replace_conflicting_entry(id, existing, entries))
+        });
+    }
+
     if let Some(conflict) = kept
         .iter()
         .filter_map(model_id)
@@ -289,7 +342,9 @@ fn update(path: &Path, id: &str, config: Option<&Value>) -> Result<(), AppError>
     {
         return Err(AppError::localized(
             "workbuddy.model.duplicate",
-            format!("WorkBuddy 暂时不支持同一个模型添加多次，模型「{conflict}」已在别的卡里"),
+            format!(
+                "WorkBuddy 不支持同名模型重复添加：模型「{conflict}」已被你自己的其他配置占用，请换选其他模型或在 WorkBuddy 设置中移除旧同名项后重试"
+            ),
             format!(
                 "WorkBuddy doesn't support adding the same model more than once yet; \
                  model '{conflict}' is already in another card"
@@ -355,15 +410,32 @@ fn model_owners_at(path: &Path) -> Result<Vec<WorkBuddyModelOwner>, AppError> {
 
 pub(crate) fn set_provider(id: &str, config: &Value) -> Result<(), AppError> {
     validate_provider(config)?;
-    update(&config_path(), id, Some(config))
+    update(&config_path(), id, Some(config))?;
+    if let Some(alt_path) = secondary_config_path() {
+        if let Err(err) = update(&alt_path, id, Some(config)) {
+            log::warn!(
+                "[WorkBuddy] 镜像同步到 {} 失败（主配置已生效）: {err}",
+                alt_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn remove_provider(id: &str) -> Result<(), AppError> {
     let path = config_path();
-    if !path.exists() {
-        return Ok(());
+    if path.exists() {
+        update(&path, id, None)?;
     }
-    update(&path, id, None)
+    if let Some(alt_path) = secondary_config_path().filter(|p| p.exists()) {
+        if let Err(err) = update(&alt_path, id, None) {
+            log::warn!(
+                "[WorkBuddy] 从 {} 移除供应商失败: {err}",
+                alt_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -423,6 +495,61 @@ mod tests {
             doc["models"],
             json!([{"id":"mine","url":"https://x.test/v1/chat/completions"}])
         );
+    }
+
+    #[test]
+    fn zhudong_replaces_same_host_duplicate_but_preserves_third_party_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "models": [
+                    {
+                        "id": "deepseek-v4-pro",
+                        "name": "manual-old",
+                        "vendor": "Custom",
+                        "url": "https://zzz.wbzai.cn/v1",
+                        "apiKey": "sk-old-manual"
+                    },
+                    {
+                        "id": "gpt-6-sol",
+                        "name": "other-relay",
+                        "vendor": "Custom",
+                        "url": "https://other.relay.example/v1",
+                        "apiKey": "sk-customer-third-party"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 同站点的旧手动配置被平滑接管，不再报错
+        let zd_same = json!({
+            "vendor": "诛冬 · 主力",
+            "url": "https://zzz.wbzai.cn/v1",
+            "apiKey": "sk-new-zhudong",
+            "models": [{ "id": "deepseek-v4-pro", "supportsToolCall": true, "useCustomProtocol": false }]
+        });
+        update(&path, "zhudong-tok-100", Some(&zd_same)).unwrap();
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let models = doc["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["id"], "gpt-6-sol");
+        assert_eq!(models[0]["apiKey"], "sk-customer-third-party");
+        assert_eq!(models[1]["id"], "deepseek-v4-pro");
+        assert_eq!(models[1]["apiKey"], "sk-new-zhudong");
+        assert_eq!(models[1][OWNER_FIELD], "zhudong-tok-100");
+
+        // 客户自己的第三方中转站同名模型仍受保护，绝不覆盖
+        let zd_third = json!({
+            "vendor": "诛冬 · 冲突测试",
+            "url": "https://zzz.wbzai.cn/v1",
+            "apiKey": "sk-new-zhudong",
+            "models": [{ "id": "gpt-6-sol", "supportsToolCall": true }]
+        });
+        assert!(update(&path, "zhudong-tok-200", Some(&zd_third)).is_err());
     }
 
     #[test]
