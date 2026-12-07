@@ -44,7 +44,7 @@ body:
       description: |
         Which file, page, or section is affected? Provide a link or file path.
         涉及哪个文件、页面或章节？请提供链接或文件路径。
-      placeholder: "e.g. README.md or https://zzz.wbzai.cn"
+      placeholder: "e.g. README.md or https://zdai.xyz"
     validations:
       required: true
 

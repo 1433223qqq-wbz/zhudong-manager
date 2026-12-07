@@ -18,11 +18,12 @@ use reqwest::header::{
 use serde_json::{json, Value};
 
 use super::types::{
-    fallback_groups, fallback_models, fallback_pricing_snapshot, infer_vendor, is_masked_api_key,
-    mask_secret, normalize_api_key, quota_to_cny, ZhudongCreateTokenInput, ZhudongGroupInfo,
-    ZhudongKeyBilling, ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary,
-    ZhudongModelInfo, ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken,
-    ZhudongTokenListResponse, ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QUOTA_PER_UNIT,
+    fallback_groups, fallback_models, fallback_pricing_snapshot, infer_vendor,
+    is_known_zhudong_host, is_legacy_zhudong_host, is_masked_api_key, mask_secret,
+    normalize_api_key, quota_to_cny, ZhudongCreateTokenInput, ZhudongGroupInfo, ZhudongKeyBilling,
+    ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary, ZhudongModelInfo,
+    ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse,
+    ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QUOTA_PER_UNIT,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -801,7 +802,9 @@ fn parse_log_item(item: &Value, quota_per_unit: i64) -> ZhudongLogItem {
     }
 }
 
-/// 校验站点返回的外链字段（`top_up_link` / `server_address`）：仅保留空字符串或与 `base_url` 同主机的合法 `https://` 地址。
+/// 校验站点返回的外链字段（`top_up_link` / `server_address`）：
+/// - 保留空字符串、同源相对路径（如 `/console/topup`）、与 `base_url` 同主机的合法 `https://` 地址；
+/// - 当站点后端仍返回已迁移旧域名（如 `https://zzz.wbzai.cn/wallet`）且当前站点为已知诛冬主机时，自动改写至现役主机。
 pub(crate) fn sanitize_site_url(raw: &str, base_url: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -810,20 +813,54 @@ pub(crate) fn sanitize_site_url(raw: &str, base_url: &str) -> String {
     let Ok(base) = url::Url::parse(base_url.trim()) else {
         return String::new();
     };
-    let Some(base_host) = base.host_str().map(|h| h.to_ascii_lowercase()) else {
+    let Some(base_host) = base
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+    else {
         return String::new();
     };
-    let Ok(parsed) = url::Url::parse(trimmed) else {
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        if trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+            return String::new();
+        }
+        let Ok(joined) = base.join(trimmed) else {
+            return String::new();
+        };
+        if joined.scheme() != "https"
+            || joined
+                .host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                .as_deref()
+                != Some(base_host.as_str())
+        {
+            return String::new();
+        }
+        return joined.to_string();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
         return String::new();
     };
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref() != Some(base_host.as_str())
-    {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return String::new();
     }
-    trimmed.to_string()
+    let Some(parsed_host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+    else {
+        return String::new();
+    };
+    if parsed_host == base_host {
+        return trimmed.to_string();
+    }
+    if is_legacy_zhudong_host(&parsed_host)
+        && is_known_zhudong_host(&base_host)
+        && parsed.set_host(Some(&base_host)).is_ok()
+    {
+        return parsed.to_string();
+    }
+    String::new()
 }
 
 /// 诛冬API 异步客户端入口
@@ -856,10 +893,17 @@ impl ZhudongClient {
                 DEFAULT_QUOTA_PER_UNIT
             }
         };
-        let server_address = sanitize_site_url(
-            &str_field(data, &["server_address", "serverAddress"]),
-            base_url,
-        );
+        let server_address = {
+            let sanitized = sanitize_site_url(
+                &str_field(data, &["server_address", "serverAddress"]),
+                base_url,
+            );
+            if sanitized.is_empty() {
+                base_url.trim_end_matches('/').to_string()
+            } else {
+                sanitized.trim_end_matches('/').to_string()
+            }
+        };
         let top_up_link =
             sanitize_site_url(&str_field(data, &["top_up_link", "topUpLink"]), base_url);
         Ok(ZhudongSiteStatus {
@@ -1606,7 +1650,47 @@ impl ZhudongClient {
             fetch_user_models(&client, &models_url, auth),
         );
 
-        merge_pricing_snapshot(live_pricing.as_ref(), usable_groups.as_ref(), &user_models)
+        merge_pricing_snapshot(
+            live_pricing.data.as_ref(),
+            usable_groups.data.as_ref(),
+            &user_models.data,
+        )
+    }
+
+    /// 鉴权版定价拉取：若任一鉴权接口返回 HTTP 401，返回错误供 `with_account_auth` 自动刷新 Bearer JWT 并重试一次，
+    /// 同时透传响应中的 `Set-Cookie` 以便轮换持久化。
+    pub async fn fetch_pricing_authenticated(
+        base_url: &str,
+        auth: &ZhudongAuth,
+    ) -> Result<(ZhudongPricingSnapshot, Option<String>), String> {
+        let base = base_url.trim_end_matches('/');
+        let pricing_url = format!("{base}/api/pricing");
+        let Ok(client) = crate::proxy::http_client::no_redirect_for_url(&pricing_url) else {
+            return Ok((fallback_pricing_snapshot(), None));
+        };
+        let groups_url = format!("{base}/api/user/self/groups");
+        let models_url = format!("{base}/api/user/models");
+
+        let (live_pricing, usable_groups, user_models) = tokio::join!(
+            fetch_pricing_payload(&client, &pricing_url, Some(auth)),
+            fetch_usable_groups(&client, &groups_url, Some(auth)),
+            fetch_user_models(&client, &models_url, Some(auth)),
+        );
+
+        if live_pricing.unauthorized || usable_groups.unauthorized || user_models.unauthorized {
+            return Err("获取定价与分组信息鉴权失败 (HTTP 401)".to_string());
+        }
+
+        let refreshed_cookie = live_pricing
+            .refreshed_cookie
+            .or(usable_groups.refreshed_cookie)
+            .or(user_models.refreshed_cookie);
+        let snapshot = merge_pricing_snapshot(
+            live_pricing.data.as_ref(),
+            usable_groups.data.as_ref(),
+            &user_models.data,
+        );
+        Ok((snapshot, refreshed_cookie))
     }
 }
 
@@ -2051,11 +2135,17 @@ pub(crate) fn parse_probe_subscription_response(status: u16, body: &str) -> Opti
     ))
 }
 
+struct SubFetchOutcome<T> {
+    data: T,
+    unauthorized: bool,
+    refreshed_cookie: Option<String>,
+}
+
 async fn fetch_pricing_payload(
     client: &reqwest::Client,
     url: &str,
     auth: Option<&ZhudongAuth>,
-) -> Option<Value> {
+) -> SubFetchOutcome<Option<Value>> {
     let req = auth
         .and_then(|a| {
             a.apply_headers(client.get(url).timeout(Duration::from_secs(12)))
@@ -2068,72 +2158,196 @@ async fn fetch_pricing_payload(
                 .header(ACCEPT_ENCODING, "identity")
                 .timeout(Duration::from_secs(12))
         });
-    let resp = req.send().await.ok()?;
-    let (status, _, body) = read_response_text(resp).await.ok()?;
-    if !(200..300).contains(&status) {
-        return None;
+    let Ok(resp) = req.send().await else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
+    let Ok((status, headers, body)) = read_response_text(resp).await else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
+    if status == 401 {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: true,
+            refreshed_cookie: None,
+        };
     }
-    serde_json::from_str::<Value>(&body).ok()
+    if !(200..300).contains(&status) {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    }
+    let refreshed_cookie = auth
+        .and_then(ZhudongAuth::current_cookie)
+        .and_then(|c| merge_set_cookies(c, &headers));
+    SubFetchOutcome {
+        data: serde_json::from_str::<Value>(&body).ok(),
+        unauthorized: false,
+        refreshed_cookie,
+    }
 }
 
 async fn fetch_usable_groups(
     client: &reqwest::Client,
     url: &str,
     auth: Option<&ZhudongAuth>,
-) -> Option<HashMap<String, (f64, String)>> {
-    let a = auth?;
-    let req = a
-        .apply_headers(client.get(url).timeout(Duration::from_secs(8)))
-        .ok()?;
-    let resp = req.send().await.ok()?;
-    let (status, _, body) = read_response_text(resp).await.ok()?;
+) -> SubFetchOutcome<Option<HashMap<String, (f64, String)>>> {
+    let Some(a) = auth else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
+    let Ok(req) = a.apply_headers(client.get(url).timeout(Duration::from_secs(8))) else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
+    let Ok(resp) = req.send().await else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
+    let Ok((status, headers, body)) = read_response_text(resp).await else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
+    if status == 401 {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: true,
+            refreshed_cookie: None,
+        };
+    }
     if !(200..300).contains(&status) {
-        return None;
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     }
-    let json = serde_json::from_str::<Value>(&body).ok()?;
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
+    };
     if json.get("success") == Some(&Value::Bool(false)) {
-        return None;
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     }
-    json.get("data")
-        .and_then(Value::as_object)
-        .and_then(parse_usable_groups_map)
+    let refreshed_cookie = a
+        .current_cookie()
+        .and_then(|c| merge_set_cookies(c, &headers));
+    SubFetchOutcome {
+        data: json
+            .get("data")
+            .and_then(Value::as_object)
+            .and_then(parse_usable_groups_map),
+        unauthorized: false,
+        refreshed_cookie,
+    }
 }
 
 async fn fetch_user_models(
     client: &reqwest::Client,
     url: &str,
     auth: Option<&ZhudongAuth>,
-) -> Vec<String> {
+) -> SubFetchOutcome<Vec<String>> {
     let Some(a) = auth else {
-        return Vec::new();
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     };
     let Ok(req) = a.apply_headers(client.get(url).timeout(Duration::from_secs(8))) else {
-        return Vec::new();
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     };
     let Ok(resp) = req.send().await else {
-        return Vec::new();
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     };
-    let Ok((status, _, body)) = read_response_text(resp).await else {
-        return Vec::new();
+    let Ok((status, headers, body)) = read_response_text(resp).await else {
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     };
+    if status == 401 {
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: true,
+            refreshed_cookie: None,
+        };
+    }
     if !(200..300).contains(&status) {
-        return Vec::new();
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     }
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
-        return Vec::new();
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     };
     if json.get("success") == Some(&Value::Bool(false)) {
-        return Vec::new();
+        return SubFetchOutcome {
+            data: Vec::new(),
+            unauthorized: false,
+            refreshed_cookie: None,
+        };
     }
-    json.get("data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    let refreshed_cookie = a
+        .current_cookie()
+        .and_then(|c| merge_set_cookies(c, &headers));
+    SubFetchOutcome {
+        data: json
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        unauthorized: false,
+        refreshed_cookie,
+    }
 }
 
 fn parse_usable_groups_map(
@@ -2998,21 +3212,35 @@ mod tests {
 
     #[test]
     fn sanitize_site_url_keeps_only_empty_or_same_host_https() {
-        let base = "https://zzz.wbzai.cn";
+        let base = "https://zdai.xyz";
         assert_eq!(sanitize_site_url("", base), "");
         assert_eq!(sanitize_site_url("   ", base), "");
         assert_eq!(
-            sanitize_site_url("https://zzz.wbzai.cn/wallet", base),
-            "https://zzz.wbzai.cn/wallet"
+            sanitize_site_url("https://zdai.xyz/wallet", base),
+            "https://zdai.xyz/wallet"
         );
         assert_eq!(
-            sanitize_site_url("https://ZZZ.WBZAI.CN/topup", base),
-            "https://ZZZ.WBZAI.CN/topup"
+            sanitize_site_url("https://ZDAI.XYZ/topup", base),
+            "https://ZDAI.XYZ/topup"
+        );
+        assert_eq!(
+            sanitize_site_url("https://zzz.wbzai.cn/wallet", base),
+            "https://zdai.xyz/wallet"
+        );
+        assert_eq!(
+            sanitize_site_url("/console/topup", base),
+            "https://zdai.xyz/console/topup"
+        );
+        // Legacy domain must NOT be rewritten onto unrelated custom hosts
+        assert_eq!(
+            sanitize_site_url("https://zzz.wbzai.cn/wallet", "https://custom.example.com"),
+            ""
         );
         for bad in [
-            "http://zzz.wbzai.cn/wallet",
+            "http://zdai.xyz/wallet",
             "https://evil.example.com/wallet",
-            "https://user:pass@zzz.wbzai.cn/wallet",
+            "https://user:pass@zdai.xyz/wallet",
+            "//evil.example.com/topup",
             "javascript:alert(1)",
             "file:///etc/passwd",
         ] {
@@ -3348,7 +3576,7 @@ mod tests {
 
     #[test]
     fn logs_url_builders_attach_timestamps_and_gate_data_self() {
-        let base = "https://zzz.wbzai.cn/";
+        let base = "https://zdai.xyz/";
         let query = ZhudongLogsQuery {
             page: Some(2),
             page_size: Some(20),
@@ -3359,7 +3587,7 @@ mod tests {
         };
 
         let logs_url = build_logs_url(base, &query, 2, 20).unwrap();
-        assert!(logs_url.starts_with("https://zzz.wbzai.cn/api/log/self?"));
+        assert!(logs_url.starts_with("https://zdai.xyz/api/log/self?"));
         assert!(logs_url.contains("p=2"));
         assert!(logs_url.contains("page_size=20"));
         assert!(logs_url.contains("model_name=claude-sonnet"));
@@ -3368,7 +3596,7 @@ mod tests {
         assert!(!logs_url.contains("type=2"));
 
         let stat_url = build_logs_stat_url(base, &query).unwrap();
-        assert!(stat_url.starts_with("https://zzz.wbzai.cn/api/log/self/stat?"));
+        assert!(stat_url.starts_with("https://zdai.xyz/api/log/self/stat?"));
         assert!(stat_url.contains("type=2"));
         assert!(stat_url.contains("start_timestamp=1733270400"));
         assert!(stat_url.contains("end_timestamp=1733356799"));
@@ -3377,7 +3605,7 @@ mod tests {
         let data_url = build_data_self_url(base, &query).unwrap();
         assert_eq!(
             data_url,
-            "https://zzz.wbzai.cn/api/data/self?start_timestamp=1733270400&end_timestamp=1733356799"
+            "https://zdai.xyz/api/data/self?start_timestamp=1733270400&end_timestamp=1733356799"
         );
 
         // Non-empty token_name skips /api/data/self

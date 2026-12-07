@@ -88,14 +88,14 @@ pub async fn copy_text_to_clipboard(text: String) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn check_for_updates(handle: AppHandle) -> Result<bool, String> {
-    crate::host_open::open_url(&handle, "https://zzz.wbzai.cn/client/")
-        .map_err(|e| format!("打开更新页面失败: {e}"))?;
+    let url = format!("{}/client/", crate::zhudong::types::DEFAULT_BASE_URL);
+    crate::host_open::open_url(&handle, &url).map_err(|e| format!("打开更新页面失败: {e}"))?;
 
     Ok(true)
 }
 
 /// 便携版新版本压缩包的下载地址：
-/// `https://zzz.wbzai.cn/client/v<版本>/ZhudongAI-Portable-<版本>.zip`。
+/// `https://zdai.xyz/client/v<版本>/ZhudongAI-Portable-<版本>.zip`。
 /// 版本号不像版本号时返回 None。
 fn portable_zip_url(version: &str, _arm64: bool) -> Option<String> {
     let version = version.trim().trim_start_matches('v');
@@ -107,7 +107,8 @@ fn portable_zip_url(version: &str, _arm64: bool) -> Option<String> {
         return None;
     }
     Some(format!(
-        "https://zzz.wbzai.cn/client/v{version}/ZhudongAI-Portable-{version}.zip"
+        "{}/client/v{version}/ZhudongAI-Portable-{version}.zip",
+        crate::zhudong::types::DEFAULT_BASE_URL
     ))
 }
 
@@ -119,7 +120,7 @@ pub async fn open_portable_update_download(
     version: String,
 ) -> Result<bool, String> {
     let url = portable_zip_url(&version, cfg!(target_arch = "aarch64"))
-        .unwrap_or_else(|| "https://zzz.wbzai.cn/client/".to_string());
+        .unwrap_or_else(|| format!("{}/client/", crate::zhudong::types::DEFAULT_BASE_URL));
     crate::host_open::open_url(&handle, &url).map_err(|e| format!("打开更新页面失败: {e}"))?;
 
     Ok(true)
@@ -1504,11 +1505,11 @@ mod tests {
     fn portable_zip_url_matches_release_asset_names() {
         assert_eq!(
             portable_zip_url("4.0.12", false).as_deref(),
-            Some("https://zzz.wbzai.cn/client/v4.0.12/ZhudongAI-Portable-4.0.12.zip")
+            Some("https://zdai.xyz/client/v4.0.12/ZhudongAI-Portable-4.0.12.zip")
         );
         assert_eq!(
             portable_zip_url("v4.1.0-beta.1", true).as_deref(),
-            Some("https://zzz.wbzai.cn/client/v4.1.0-beta.1/ZhudongAI-Portable-4.1.0-beta.1.zip")
+            Some("https://zdai.xyz/client/v4.1.0-beta.1/ZhudongAI-Portable-4.1.0-beta.1.zip")
         );
         for bad in ["", "v", "latest", "4.0/../x", "4.0.0?x=1"] {
             assert!(portable_zip_url(bad, false).is_none(), "{bad}");

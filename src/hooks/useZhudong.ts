@@ -31,6 +31,7 @@ export const zhudongKeys = {
   session: ["zhudong", "session"] as const,
   siteStatus: (baseUrl?: string) =>
     ["zhudong", "siteStatus", baseUrl ?? "default"] as const,
+  siteStatusRoot: ["zhudong", "siteStatus"] as const,
   tokens: (page: number, size: number) =>
     ["zhudong", "tokens", page, size] as const,
   tokensRoot: ["zhudong", "tokens"] as const,
@@ -91,16 +92,23 @@ export function useZhudongEvents() {
           const prev = queryClient.getQueryData<ZhudongSessionSnapshot>(
             zhudongKeys.session,
           );
+          const baseUrlChanged = prev?.baseUrl !== snapshot?.baseUrl;
           const accountChanged =
             !snapshot?.authenticated ||
             prev?.authenticated !== snapshot.authenticated ||
             prev?.authMode !== snapshot.authMode ||
             prev?.user?.id !== snapshot.user?.id ||
-            prev?.quickApiKeyMasked !== snapshot.quickApiKeyMasked;
+            prev?.quickApiKeyMasked !== snapshot.quickApiKeyMasked ||
+            baseUrlChanged;
 
           if (accountChanged) {
             void (async () => {
               await clearZhudongAccountCaches(queryClient);
+              if (baseUrlChanged) {
+                void queryClient.invalidateQueries({
+                  queryKey: zhudongKeys.siteStatusRoot,
+                });
+              }
               if (snapshot) {
                 queryClient.setQueryData(zhudongKeys.session, snapshot);
                 if (snapshot.authenticated) {
@@ -412,6 +420,26 @@ export function useZhudongBatchInjectProviders() {
       await queryClient.invalidateQueries({
         queryKey: proxyKeys.takeoverStatus,
       });
+      await providersApi.updateTrayMenu().catch(() => undefined);
+    },
+  });
+}
+
+export function useZhudongMigrateLegacyProviders() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => zhudongApi.migrateLegacyProviders(),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: zhudongKeys.syncStatusRoot,
+      });
+      await queryClient.invalidateQueries({
+        queryKey: zhudongKeys.session,
+      });
+      await queryClient.invalidateQueries({
+        queryKey: zhudongKeys.siteStatusRoot,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["providers"] });
       await providersApi.updateTrayMenu().catch(() => undefined);
     },
   });

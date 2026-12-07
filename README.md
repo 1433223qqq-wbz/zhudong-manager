@@ -6,14 +6,14 @@
 
 ### 诛冬API 官方桌面端一体化 AI 编程工具管家
 
-**一键安装、自动配置并实时管理 12+ 主流 AI 编程工具 —— 零环境依赖，开箱直连 [诛冬API](https://zzz.wbzai.cn)。**
+**一键安装、自动配置并实时管理 12+ 主流 AI 编程工具 —— 零环境依赖，开箱直连 [诛冬API](https://zdai.xyz)。**
 
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue.svg)](https://zzz.wbzai.cn/client/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue.svg)](https://zdai.xyz/client/)
 [![Built with Tauri](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20React-orange.svg)](https://tauri.app/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Official Site](https://img.shields.io/badge/Official-zzz.wbzai.cn-b45309.svg)](https://zzz.wbzai.cn)
+[![Official Site](https://img.shields.io/badge/Official-zdai.xyz-b45309.svg)](https://zdai.xyz)
 
-**[官网与控制台](https://zzz.wbzai.cn)** · **[客户端下载](https://zzz.wbzai.cn/client/)** · **[在线接入文档](https://zzz.wbzai.cn/docs/)** · **[网页快捷导入](https://zzz.wbzai.cn/ccswitch/)** · **[English Overview](#english-overview)**
+**[官网与控制台](https://zdai.xyz)** · **[客户端下载](https://zdai.xyz/client/)** · **[在线接入文档](https://zdai.xyz/docs/)** · **[网页快捷导入](https://zdai.xyz/ccswitch/)** · **[English Overview](#english-overview)**
 
 </div>
 
@@ -21,12 +21,12 @@
 
 ## 官方入口
 
-| 入口                       | 地址                           | 说明                                     |
-| :------------------------- | :----------------------------- | :--------------------------------------- |
-| **官网与控制台**           | https://zzz.wbzai.cn           | 注册登录、余额充值、令牌管理与用量明细   |
-| **客户端下载页**           | https://zzz.wbzai.cn/client/   | Windows / macOS 全平台高速安装包下载     |
-| **在线接入文档与配置向导** | https://zzz.wbzai.cn/docs/     | 模型分组说明、工具接入教程与常见问题排查 |
-| **网页快捷导入工具**       | https://zzz.wbzai.cn/ccswitch/ | 一键生成深链，直接唤起客户端导入配置     |
+| 入口                       | 地址                       | 说明                                     |
+| :------------------------- | :------------------------- | :--------------------------------------- |
+| **官网与控制台**           | https://zdai.xyz           | 注册登录、余额充值、令牌管理与用量明细   |
+| **客户端下载页**           | https://zdai.xyz/client/   | Windows / macOS 全平台高速安装包下载     |
+| **在线接入文档与配置向导** | https://zdai.xyz/docs/     | 模型分组说明、工具接入教程与常见问题排查 |
+| **网页快捷导入工具**       | https://zdai.xyz/ccswitch/ | 一键生成深链，直接唤起客户端导入配置     |
 
 ---
 
@@ -80,7 +80,7 @@
 
 ## 下载与安装
 
-推荐前往 **[诛冬客户端官方下载页](https://zzz.wbzai.cn/client/)** 获取最新高速安装包（也可在 GitHub Releases 页面下载）：
+推荐前往 **[诛冬客户端官方下载页](https://zdai.xyz/client/)** 获取最新高速安装包（也可在 GitHub Releases 页面下载）：
 
 | 平台        | 架构                  | 安装包格式                                | 说明                                                  |
 | :---------- | :-------------------- | :---------------------------------------- | :---------------------------------------------------- |
@@ -100,11 +100,11 @@
 
 ## 快速上手
 
-1. **获取账号**：前往 [诛冬API 官网](https://zzz.wbzai.cn) 注册或登录账号。
-2. **安装并登录**：从 [客户端下载页](https://zzz.wbzai.cn/client/) 下载安装 **诛冬AI管家**，启动后点击「安全网页登录」一键同步账号、余额与令牌；也可在浏览器使用 [网页快捷导入工具](https://zzz.wbzai.cn/ccswitch/) 快速唤起客户端。
+1. **获取账号**：前往 [诛冬API 官网](https://zdai.xyz) 注册或登录账号。
+2. **安装并登录**：从 [客户端下载页](https://zdai.xyz/client/) 下载安装 **诛冬AI管家**，启动后点击「安全网页登录」一键同步账号、余额与令牌；也可在浏览器使用 [网页快捷导入工具](https://zdai.xyz/ccswitch/) 快速唤起客户端。
 3. **一键接入工具**：在「我的 AI 应用」中选择 Claude Code、Codex、Gemini CLI 等工具，点击一键安装（若未安装 CLI）并点击「接入诛冬」，打开终端或对应应用即可立即开始使用。
 
-更多线路选择建议与进阶配置，请查阅 [在线接入文档与配置向导](https://zzz.wbzai.cn/docs/)。
+更多线路选择建议与进阶配置，请查阅 [在线接入文档与配置向导](https://zdai.xyz/docs/)。
 
 ---
 
@@ -138,14 +138,14 @@ pnpm build
 
 ## English Overview
 
-**Zhudong AI Manager (诛冬AI管家)** is the official cross-platform desktop manager for **[Zhudong API](https://zzz.wbzai.cn)**, built with Tauri 2, Rust, and React.
+**Zhudong AI Manager (诛冬AI管家)** is the official cross-platform desktop manager for **[Zhudong API](https://zdai.xyz)**, built with Tauri 2, Rust, and React.
 
 ### Quick Links
 
-- **Official Website & Console**: https://zzz.wbzai.cn
-- **Client Downloads (Windows & macOS)**: https://zzz.wbzai.cn/client/
-- **Documentation & Setup Guides**: https://zzz.wbzai.cn/docs/
-- **Web Quick-Import Tool**: https://zzz.wbzai.cn/ccswitch/
+- **Official Website & Console**: https://zdai.xyz
+- **Client Downloads (Windows & macOS)**: https://zdai.xyz/client/
+- **Documentation & Setup Guides**: https://zdai.xyz/docs/
+- **Web Quick-Import Tool**: https://zdai.xyz/ccswitch/
 
 ### Highlights
 

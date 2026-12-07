@@ -37,6 +37,7 @@ import {
 import {
   ZHUDONG_DOCS_URL,
   ZHUDONG_QQ_GROUP,
+  ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
 } from "@/config/zhudongCatalog";
 import { LANGUAGES, type Language } from "@/i18n/languages";
@@ -97,7 +98,11 @@ export function ZhudongSettingsView({
   const { theme, setTheme } = useTheme();
   const { density, zoom } = useInterfacePrefs();
   const sessionQuery = useZhudongSession();
-  const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, true);
+  const session = sessionQuery.data;
+  const siteStatusQuery = useZhudongSiteStatus(
+    session?.baseUrl || ZHUDONG_SITE_ORIGIN,
+    true,
+  );
   const logoutMutation = useZhudongLogout();
 
   const {
@@ -283,7 +288,6 @@ export function ZhudongSettingsView({
     }
   };
 
-  const session = sessionQuery.data;
   const siteStatus = siteStatusQuery.data;
 
   const gatewayStatusBadge = siteStatusQuery.isLoading ? (
@@ -808,7 +812,7 @@ export function ZhudongSettingsView({
                   }
                 >
                   <Globe className="h-3.5 w-3.5 text-action-text" />
-                  诛冬官网 (zzz.wbzai.cn)
+                  诛冬官网 ({ZHUDONG_SITE_HOST})
                   <ExternalLink className="h-3 w-3 opacity-70" />
                 </Button>
                 <Button

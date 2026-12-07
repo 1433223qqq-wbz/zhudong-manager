@@ -63,6 +63,7 @@ export function ZhudongTutorialModal({
   const handleJumpChapter = (index: number, timeSec: number) => {
     setActiveIndex(index);
     setLoadError(false);
+    pendingSeekRef.current = timeSec;
     const el = videoRef.current;
     if (!el) return;
 
@@ -82,7 +83,6 @@ export function ZhudongTutorialModal({
       pendingSeekRef.current = null;
       seekAndPlay();
     } else {
-      pendingSeekRef.current = timeSec;
       el.load();
     }
   };

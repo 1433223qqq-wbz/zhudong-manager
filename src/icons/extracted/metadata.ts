@@ -1270,7 +1270,15 @@ export const iconMetadata: Record<string, IconMetadata> = {
     name: "zhudong",
     displayName: "诛冬API",
     category: "ai-provider",
-    keywords: ["zhudong", "诛冬", "诛冬api", "wbzai", "gateway", "relay"],
+    keywords: [
+      "zhudong",
+      "诛冬",
+      "诛冬api",
+      "zdai",
+      "zdai.xyz",
+      "gateway",
+      "relay",
+    ],
     defaultColor: "#b45309",
   },
 };

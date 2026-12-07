@@ -85,7 +85,10 @@ export function AboutSection({
     readyUpdate,
     refreshAutoUpdate,
     startAutoDownload,
+    isInstallingUpdate,
+    installUpdateNow,
   } = useUpdate();
+  const isUpdating = isDownloading || isInstallingUpdate;
 
   const handleAutoUpdateChange = useCallback(
     async (enabled: boolean) => {
@@ -168,6 +171,7 @@ export function AboutSection({
 
   const handleCheckUpdate = useCallback(async () => {
     if (hasUpdate) {
+      if (isUpdating) return;
       if (isPortable) {
         try {
           await settingsApi.openPortableUpdateDownload(
@@ -181,8 +185,13 @@ export function AboutSection({
 
       setIsDownloading(true);
       try {
-        resetDismiss();
-        const installed = await settingsApi.installUpdateAndRestart();
+        let installed: boolean;
+        if (installUpdateNow) {
+          installed = await installUpdateNow();
+        } else {
+          resetDismiss();
+          installed = await settingsApi.installUpdateAndRestart();
+        }
         if (!installed) {
           toast.success(t("settings.upToDate"), { closeButton: true });
         }
@@ -221,7 +230,9 @@ export function AboutSection({
   }, [
     checkUpdate,
     hasUpdate,
+    installUpdateNow,
     isPortable,
+    isUpdating,
     resetDismiss,
     t,
     updateInfo?.availableVersion,
@@ -262,9 +273,9 @@ export function AboutSection({
           variant={hasUpdate ? "solid" : "neutral"}
           size="regular"
           onClick={handleCheckUpdate}
-          disabled={isChecking || isDownloading}
+          disabled={isChecking || isUpdating}
         >
-          {isDownloading ? (
+          {isUpdating ? (
             <>
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               {t("settings.updating")}

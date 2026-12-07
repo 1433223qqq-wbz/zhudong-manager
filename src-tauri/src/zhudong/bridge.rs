@@ -6,9 +6,10 @@
 //! - 幂等原地更新（`zhudong-tok-{id}` / `zhudong-quick-{app}`），避免重复卡片
 //! - 一键激活、可选开启本地路由（跨协议调用）、一键切回官方账号，并统一刷新托盘与广播 `provider-switched`
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -30,8 +31,9 @@ use crate::store::AppState;
 
 use super::store::{PreZhudongRestoreTarget, ZhudongStore};
 use super::types::{
-    deterministic_provider_id, is_masked_api_key, normalize_api_key, ZhudongAppSyncStatus,
-    ZhudongBridgedProvider, ZhudongInjectRequest, ZhudongInjectResult,
+    deterministic_provider_id, is_known_zhudong_host, is_legacy_zhudong_host, is_masked_api_key,
+    normalize_api_key, ZhudongAppSyncStatus, ZhudongBridgedProvider, ZhudongInjectRequest,
+    ZhudongInjectResult, ZhudongLegacyMigrationReport, DEFAULT_BASE_URL, LEGACY_ZHUDONG_HOSTS,
 };
 
 const CLAUDE_OFFICIAL_SEED_ID: &str = "claude-official";
@@ -186,9 +188,216 @@ pub fn extract_group_from_notes(notes: Option<&str>) -> String {
 }
 
 fn host_of_url(raw: &str) -> Option<String> {
-    url::Url::parse(raw.trim())
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+    url::Url::parse(raw.trim()).ok().and_then(|u| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+    })
+}
+
+fn is_zhudong_host(host: &str, active_base_host: Option<&str>) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    if is_known_zhudong_host(&normalized) {
+        return true;
+    }
+    active_base_host
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .is_some_and(|target| !target.is_empty() && normalized == target)
+}
+
+fn is_codebuddy_zhudong_entry(entry: &Value, active_base_host: Option<&str>) -> bool {
+    entry
+        .get("vendor")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim() == "诛冬API")
+        || entry
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(host_of_url)
+            .is_some_and(|h| is_zhudong_host(&h, active_base_host))
+}
+
+fn legacy_zhudong_url_regex() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let hosts = LEGACY_ZHUDONG_HOSTS
+            .iter()
+            .copied()
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join("|");
+        regex::Regex::new(&format!(
+            r#"(?i)https://(?:{hosts})\.?(?P<tail>$|[/?#"'\s,)\]}};])"#
+        ))
+        .expect("valid legacy zhudong host regex")
+    });
+    &RE
+}
+
+fn str_contains_legacy_zhudong_url(input: &str) -> bool {
+    legacy_zhudong_url_regex().is_match(input)
+}
+
+fn rewrite_legacy_zhudong_urls_in_str(input: &str) -> (String, bool) {
+    let re = legacy_zhudong_url_regex();
+    let replacement = format!("{DEFAULT_BASE_URL}${{tail}}");
+    match re.replace_all(input, replacement.as_str()) {
+        Cow::Borrowed(_) => (input.to_string(), false),
+        Cow::Owned(rewritten) => {
+            let changed = rewritten != input;
+            (rewritten, changed)
+        }
+    }
+}
+
+fn value_contains_legacy_zhudong_url(value: &Value) -> bool {
+    match value {
+        Value::String(text) => str_contains_legacy_zhudong_url(text),
+        Value::Array(items) => items.iter().any(value_contains_legacy_zhudong_url),
+        Value::Object(map) => map.values().any(value_contains_legacy_zhudong_url),
+        _ => false,
+    }
+}
+
+/// 递归将 JSON 值（含嵌套对象、数组及 Codex/GrokBuild 的 TOML 字符串）中的历史诛冬域名改写为现役域名。
+pub(crate) fn rewrite_legacy_zhudong_urls_in_value(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let (rewritten, changed) = rewrite_legacy_zhudong_urls_in_str(text);
+            if changed {
+                *text = rewritten;
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                if rewrite_legacy_zhudong_urls_in_value(item) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for val in map.values_mut() {
+                if rewrite_legacy_zhudong_urls_in_value(val) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn provider_uses_legacy_domain(app_type: &AppType, provider: &Provider) -> bool {
+    let (resolved_base, _) = provider.resolve_usage_credentials(app_type);
+    if host_of_url(&resolved_base).is_some_and(|h| is_legacy_zhudong_host(&h)) {
+        return true;
+    }
+    if provider
+        .website_url
+        .as_deref()
+        .is_some_and(str_contains_legacy_zhudong_url)
+    {
+        return true;
+    }
+    if let Some(meta) = &provider.meta {
+        if meta.custom_endpoints.iter().any(|(k, v)| {
+            str_contains_legacy_zhudong_url(k) || str_contains_legacy_zhudong_url(&v.url)
+        }) {
+            return true;
+        }
+        if meta
+            .usage_script
+            .as_ref()
+            .and_then(|s| s.base_url.as_deref())
+            .is_some_and(str_contains_legacy_zhudong_url)
+        {
+            return true;
+        }
+    }
+    value_contains_legacy_zhudong_url(&provider.settings_config)
+}
+
+fn extract_primary_model(app_type: &AppType, provider: &Provider) -> Option<String> {
+    let settings = &provider.settings_config;
+    let pick = |val: Option<&Value>| {
+        val.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    match app_type {
+        AppType::Claude | AppType::ClaudeDesktop => pick(settings.pointer("/env/ANTHROPIC_MODEL"))
+            .or_else(|| pick(settings.pointer("/env/ANTHROPIC_DEFAULT_SONNET_MODEL"))),
+        AppType::Codex => settings
+            .get("config")
+            .and_then(Value::as_str)
+            .and_then(|cfg| cfg.parse::<toml::Value>().ok())
+            .and_then(|doc| {
+                doc.get("model")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            }),
+        AppType::Gemini => pick(settings.pointer("/env/GEMINI_MODEL"))
+            .or_else(|| pick(settings.pointer("/config/model/name"))),
+        AppType::Agy => pick(settings.pointer("/gateway/defaultModel"))
+            .or_else(|| {
+                settings
+                    .pointer("/gateway/models")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| pick(settings.pointer("/config/model/name"))),
+        AppType::GrokBuild => settings
+            .get("config")
+            .and_then(Value::as_str)
+            .and_then(crate::grok_config::extract_model_config)
+            .map(|cfg| cfg.model.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        AppType::OpenCode | AppType::Mcode | AppType::Dsh | AppType::ZCode => settings
+            .get("models")
+            .and_then(Value::as_object)
+            .and_then(|map| map.keys().next())
+            .map(|k| k.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        AppType::Kimi => settings
+            .get("models")
+            .and_then(Value::as_object)
+            .and_then(|map| {
+                map.iter().next().and_then(|(k, v)| {
+                    pick(v.get("model")).or_else(|| {
+                        let raw = k.split_once('/').map_or(k.as_str(), |(_, m)| m).trim();
+                        (!raw.is_empty()).then(|| raw.to_string())
+                    })
+                })
+            }),
+        AppType::OpenClaw
+        | AppType::Hermes
+        | AppType::Pi
+        | AppType::Omp
+        | AppType::Copilot
+        | AppType::WorkBuddy => settings
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|m| pick(m.get("id")).or_else(|| pick(m.get("name")))),
+        AppType::Codebuddy => {
+            let trimmed = provider.id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        AppType::Qoder => None,
+    }
 }
 
 fn is_zhudong_managed_provider(provider: &Provider) -> bool {
@@ -205,22 +414,19 @@ fn is_zhudong_provider(app_type: &AppType, provider: &Provider, base_host: Optio
     if provider.id.starts_with(USER_BACKUP_ID_PREFIX) {
         return false;
     }
-    if provider.id.starts_with("zhudong-") {
+    if is_zhudong_managed_provider(provider) {
         return true;
     }
-    let Some(target_host) = base_host else {
-        return false;
-    };
     if provider
         .website_url
         .as_deref()
         .and_then(host_of_url)
-        .is_some_and(|h| h == target_host)
+        .is_some_and(|h| is_zhudong_host(&h, base_host))
     {
         return true;
     }
     let (base_url, _) = provider.resolve_usage_credentials(app_type);
-    host_of_url(&base_url).is_some_and(|h| h == target_host)
+    host_of_url(&base_url).is_some_and(|h| is_zhudong_host(&h, base_host))
 }
 
 fn collect_models(primary: &str, extra: Option<&[String]>) -> Vec<String> {
@@ -989,6 +1195,21 @@ pub fn get_apps_sync_status(
             } else {
                 current_id == *id
             };
+            let (resolved_base, _) = p.resolve_usage_credentials(&app_type);
+            let endpoint = {
+                let trimmed = resolved_base.trim();
+                if trimmed.is_empty() {
+                    p.website_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
+            let uses_legacy_domain = provider_uses_legacy_domain(&app_type, p);
+            let model = extract_primary_model(&app_type, p);
             zhudong_providers.push(ZhudongBridgedProvider {
                 id: id.clone(),
                 name: p.name.clone(),
@@ -996,10 +1217,14 @@ pub fn get_apps_sync_status(
                 is_active,
                 in_live_config,
                 api_format: p.meta.as_ref().and_then(|m| m.api_format.clone()),
+                endpoint,
+                uses_legacy_domain,
+                model,
             });
         }
 
         let has_zhudong_provider = !zhudong_providers.is_empty();
+        let has_legacy_domain = zhudong_providers.iter().any(|p| p.uses_legacy_domain);
         let is_active = zhudong_providers.iter().any(|p| p.is_active);
         let active_provider_id = if !current_id.is_empty() {
             Some(current_id.clone())
@@ -1027,10 +1252,117 @@ pub fn get_apps_sync_status(
             active_provider_name,
             is_official_active,
             zhudong_providers,
+            has_legacy_domain,
         });
     }
 
     Ok(results)
+}
+
+/// 将所有受管应用中仍指向已退役旧域名（`zzz.wbzai.cn`）的诛冬供应商配置无损迁移至现役域名（`zdai.xyz`）。
+///
+/// - 绝不触碰 `user-backup-*` 备份卡片与第三方中转站配置
+/// - 单条更新失败时不中断其余应用与供应商迁移，完整记录在 `errors` 中
+pub fn migrate_legacy_domain_providers(state: &AppState) -> ZhudongLegacyMigrationReport {
+    let mut report = ZhudongLegacyMigrationReport::default();
+
+    for app_id in DEFAULT_SYNC_APPS {
+        let Ok(app_type) = AppType::from_str(app_id) else {
+            continue;
+        };
+        if app_type == AppType::Qoder {
+            continue;
+        }
+        let providers = match ProviderService::list(state, app_type.clone()) {
+            Ok(map) => map,
+            Err(err) => {
+                log::warn!(
+                    "[ZhudongBridge] 域名迁移读取 {} 供应商列表失败，跳过: {err}",
+                    app_type.as_str()
+                );
+                continue;
+            }
+        };
+
+        for (provider_id, provider) in providers {
+            if provider_id.starts_with(USER_BACKUP_ID_PREFIX)
+                || !is_zhudong_provider(&app_type, &provider, Some("zdai.xyz"))
+            {
+                continue;
+            }
+
+            let mut updated = provider;
+            let mut changed = false;
+
+            if let Some(website) = updated.website_url.as_mut() {
+                let (rewritten, url_changed) = rewrite_legacy_zhudong_urls_in_str(website);
+                if url_changed {
+                    *website = rewritten;
+                    changed = true;
+                }
+            }
+
+            if let Some(meta) = updated.meta.as_mut() {
+                let has_legacy_ep = meta.custom_endpoints.iter().any(|(k, v)| {
+                    str_contains_legacy_zhudong_url(k) || str_contains_legacy_zhudong_url(&v.url)
+                });
+                if has_legacy_ep {
+                    let mut next_endpoints = HashMap::with_capacity(meta.custom_endpoints.len());
+                    for (key, mut ep) in meta.custom_endpoints.drain() {
+                        let (new_key, key_changed) = rewrite_legacy_zhudong_urls_in_str(&key);
+                        let (new_url, url_changed) = rewrite_legacy_zhudong_urls_in_str(&ep.url);
+                        if key_changed || url_changed {
+                            changed = true;
+                        }
+                        ep.url = new_url;
+                        next_endpoints.entry(new_key).or_insert(ep);
+                    }
+                    meta.custom_endpoints = next_endpoints;
+                }
+                if let Some(url) = meta.usage_script.as_mut().and_then(|s| s.base_url.as_mut()) {
+                    let (rewritten, url_changed) = rewrite_legacy_zhudong_urls_in_str(url);
+                    if url_changed {
+                        *url = rewritten;
+                        changed = true;
+                    }
+                }
+            }
+
+            if rewrite_legacy_zhudong_urls_in_value(&mut updated.settings_config) {
+                changed = true;
+            }
+
+            if !changed {
+                continue;
+            }
+
+            match ProviderService::update(
+                state,
+                app_type.clone(),
+                Some(provider_id.as_str()),
+                updated,
+            ) {
+                Ok(_) => {
+                    report.migrated_count += 1;
+                    let app_str = app_type.as_str();
+                    if !report.migrated_apps.iter().any(|a| a == app_str) {
+                        report.migrated_apps.push(app_str.to_string());
+                    }
+                    log::info!(
+                        "[ZhudongBridge] 已将旧域名供应商迁移至 {DEFAULT_BASE_URL}: app={app_str}, id={provider_id}"
+                    );
+                }
+                Err(err) => {
+                    report.failed_count += 1;
+                    let msg = format!("{}/{}: {err}", app_type.as_str(), provider_id);
+                    log::warn!("[ZhudongBridge] 旧域名供应商迁移失败: {msg}");
+                    report.errors.push(msg);
+                }
+            }
+        }
+    }
+
+    report
 }
 
 /// 广播 `provider-switched` 与 `zhudong-synced`，并按需刷新托盘（与 `tray.rs` / `commands/profile.rs` 载荷形状完全一致）。
@@ -1277,7 +1609,7 @@ fn backup_claude_live(state: &AppState, store: &ZhudongStore, base_host: Option<
     if gw_base_url
         .as_deref()
         .and_then(host_of_url)
-        .is_some_and(|h| base_host.is_some_and(|target| h == target))
+        .is_some_and(|h| is_zhudong_host(&h, base_host))
     {
         return false;
     }
@@ -1401,7 +1733,7 @@ fn backup_codex_live(state: &AppState, store: &ZhudongStore, base_host: Option<&
     let Some(host) = host_of_url(gw_base_url) else {
         return false;
     };
-    if base_host.is_some_and(|target| host == target) || is_loopback_host(&host) {
+    if is_zhudong_host(&host, base_host) || is_loopback_host(&host) {
         return false;
     }
 
@@ -1499,7 +1831,7 @@ fn backup_gemini_live(state: &AppState, store: &ZhudongStore, base_host: Option<
     if gw_base_url
         .as_deref()
         .and_then(host_of_url)
-        .is_some_and(|h| base_host.is_some_and(|target| h == target))
+        .is_some_and(|h| is_zhudong_host(&h, base_host))
     {
         return false;
     }
@@ -1675,7 +2007,7 @@ fn backup_claude_desktop_live(
     let mut backed_up = false;
     let is_zhudong_url = |url: Option<&str>| {
         url.and_then(host_of_url)
-            .is_some_and(|h| base_host.is_some_and(|target| h == target))
+            .is_some_and(|h| is_zhudong_host(&h, base_host))
     };
 
     // Case 1: 外部自定义 profile（applied_id != PROFILE_ID）
@@ -1791,8 +2123,7 @@ fn backup_grokbuild_live(state: &AppState, store: &ZhudongStore, base_host: Opti
     if model_cfg.api_key.as_deref() == Some(PROXY_TOKEN_PLACEHOLDER) {
         return false;
     }
-    if host_of_url(&model_cfg.base_url).is_some_and(|h| base_host.is_some_and(|target| h == target))
-    {
+    if host_of_url(&model_cfg.base_url).is_some_and(|h| is_zhudong_host(&h, base_host)) {
         return false;
     }
     if crate::grok_config::strip_grok_mcp_servers_from_settings(&mut settings).is_err() {
@@ -1849,7 +2180,7 @@ fn backup_agy_live(state: &AppState, store: &ZhudongStore, base_host: Option<&st
     if api_key == PROXY_TOKEN_PLACEHOLDER {
         return false;
     }
-    if host_of_url(&gw_base_url).is_some_and(|h| base_host.is_some_and(|target| h == target)) {
+    if host_of_url(&gw_base_url).is_some_and(|h| is_zhudong_host(&h, base_host)) {
         return false;
     }
     if crate::gemini_config::validate_gemini_settings(&settings).is_err() {
@@ -1891,7 +2222,7 @@ fn backup_agy_live(state: &AppState, store: &ZhudongStore, base_host: Option<&st
     }
 }
 
-fn backup_hermes_live(store: &ZhudongStore) {
+fn backup_hermes_live(store: &ZhudongStore, base_host: Option<&str>) {
     let Ok(Some(model_cfg)) = crate::hermes_config::get_model_config() else {
         return;
     };
@@ -1899,6 +2230,14 @@ fn backup_hermes_live(store: &ZhudongStore) {
         .provider
         .as_deref()
         .is_some_and(|p| p.starts_with("zhudong-"))
+    {
+        return;
+    }
+    if model_cfg
+        .base_url
+        .as_deref()
+        .and_then(host_of_url)
+        .is_some_and(|h| is_zhudong_host(&h, base_host))
     {
         return;
     }
@@ -1964,7 +2303,7 @@ fn backup_live_before_zhudong_inject(
     };
     let current_is_zhudong = current_provider
         .as_ref()
-        .is_some_and(is_zhudong_managed_provider);
+        .is_some_and(|p| is_zhudong_provider(app_type, p, base_host_ref));
 
     let live_backed_up = match app_type {
         AppType::Claude => backup_claude_live(state, store, base_host_ref),
@@ -1974,7 +2313,7 @@ fn backup_live_before_zhudong_inject(
         AppType::GrokBuild => backup_grokbuild_live(state, store, base_host_ref),
         AppType::Agy => backup_agy_live(state, store, base_host_ref),
         AppType::Hermes => {
-            backup_hermes_live(store);
+            backup_hermes_live(store, base_host_ref);
             return;
         }
         AppType::Kimi => {
@@ -2060,24 +2399,39 @@ pub async fn inject_provider(
                 None
             };
 
-            // 严格所有权校验：绝不覆盖用户自行配置的同名模型/供应商（例如 CodeBuddy 同名模型冲突）
+            // 严格所有权校验：绝不覆盖用户自行配置的同名模型/供应商（例如 CodeBuddy 同名模型冲突）；
+            // 若冲突项明确属于诛冬站点（含旧域名或 vendor == "诛冬API"），则允许平滑接管。
+            let base_host = host_of_url(&base_url_owned);
+            let mut codebuddy_live_takeover = false;
             if exists {
-                let not_owned = match existing_row.as_ref() {
-                    Some(row) => !is_zhudong_managed_provider(row),
-                    None => !provider_id_clone.starts_with("zhudong-"),
+                let owned = match existing_row.as_ref() {
+                    Some(row) => {
+                        is_zhudong_managed_provider(row)
+                            || (app_type_clone == AppType::Codebuddy
+                                && is_codebuddy_zhudong_entry(
+                                    &row.settings_config,
+                                    base_host.as_deref(),
+                                ))
+                    }
+                    None => provider_id_clone.starts_with("zhudong-"),
                 };
-                if not_owned {
+                if !owned {
                     return Err(format!(
                         "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
                     ));
                 }
-            } else if app_type_clone == AppType::Codebuddy
-                && crate::codebuddy_config::provider_key_exists(&provider_id_clone)
-                    .map_err(|e| e.to_string())?
-            {
-                return Err(format!(
-                    "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
-                ));
+            } else if app_type_clone == AppType::Codebuddy {
+                let live_providers =
+                    crate::codebuddy_config::get_providers().map_err(|e| e.to_string())?;
+                if let Some(live_entry) = live_providers.get(&provider_id_clone) {
+                    if is_codebuddy_zhudong_entry(live_entry, base_host.as_deref()) {
+                        codebuddy_live_takeover = true;
+                    } else {
+                        return Err(format!(
+                            "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
+                        ));
+                    }
+                }
             }
 
             // 激活前自动备份用户原有本地配置与还原目标（所有权校验通过后再执行，拒绝时不污染状态）
@@ -2218,6 +2572,35 @@ pub async fn inject_provider(
                     .map_err(|e| e.to_string())?;
                 }
             } else if additive {
+                if codebuddy_live_takeover && app_type_clone == AppType::Codebuddy {
+                    let _native_guard = futures::executor::block_on(
+                        state_clone
+                            .proxy_service
+                            .lock_switch_for_app(app_type_clone.as_str()),
+                    );
+                    crate::codebuddy_config::validate_provider(
+                        &provider_id_clone,
+                        &updated_provider.settings_config,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    updated_provider
+                        .meta
+                        .get_or_insert_with(Default::default)
+                        .live_config_managed = Some(true);
+                    if activate {
+                        crate::codebuddy_config::set_provider(
+                            &provider_id_clone,
+                            updated_provider.settings_config.clone(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    state_clone
+                        .db
+                        .save_provider(&AppType::Codebuddy, &updated_provider)
+                        .map_err(|e| e.to_string())?;
+                    return Ok((activate, None));
+                }
+
                 // 修复 Dsh / Mcode 的 DB-vs-live 失同步：磁盘已留存同名 zhudong-* 节点时原地刷新并补库，
                 // 避免 ProviderService::add 报 already exists
                 let stale_dsh_or_mcode = match app_type_clone {
@@ -2933,7 +3316,6 @@ pub async fn deactivate_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zhudong::types::DEFAULT_BASE_URL;
 
     fn sample_request(app: &str, group: &str) -> ZhudongInjectRequest {
         ZhudongInjectRequest {
@@ -3101,11 +3483,11 @@ mod tests {
     fn opencode_keeps_v1_for_anthropic_format() {
         assert_eq!(
             endpoint_for_app(DEFAULT_BASE_URL, &AppType::OpenCode, "anthropic"),
-            "https://zzz.wbzai.cn/v1"
+            "https://zdai.xyz/v1"
         );
         assert_eq!(
             endpoint_for_app(DEFAULT_BASE_URL, &AppType::OpenCode, "openai_chat"),
-            "https://zzz.wbzai.cn/v1"
+            "https://zdai.xyz/v1"
         );
         let mut req = sample_request("opencode", "Claude Code官方纯血max-可外接");
         req.api_format = Some("anthropic".into());
@@ -3114,7 +3496,7 @@ mod tests {
         assert_eq!(provider.settings_config["npm"], "@ai-sdk/anthropic");
         assert_eq!(
             provider.settings_config["options"]["baseURL"],
-            "https://zzz.wbzai.cn/v1"
+            "https://zdai.xyz/v1"
         );
     }
 
@@ -3122,12 +3504,12 @@ mod tests {
     fn workbuddy_endpoint_ends_at_v1() {
         assert_eq!(
             endpoint_for_app(DEFAULT_BASE_URL, &AppType::WorkBuddy, "openai_chat"),
-            "https://zzz.wbzai.cn/v1"
+            "https://zdai.xyz/v1"
         );
         let req = sample_request("workbuddy", "deepseek");
         let (provider, _, _) =
             build_bridged_provider(&AppType::WorkBuddy, DEFAULT_BASE_URL, &req).unwrap();
-        assert_eq!(provider.settings_config["url"], "https://zzz.wbzai.cn/v1");
+        assert_eq!(provider.settings_config["url"], "https://zdai.xyz/v1");
         crate::workbuddy_config::validate_provider(&provider.settings_config).unwrap();
     }
 
@@ -3248,7 +3630,7 @@ mod tests {
         assert!(build_bridged_provider(&AppType::Pi, DEFAULT_BASE_URL, &req).is_err());
 
         let req = sample_request("pi", "GLM");
-        assert!(build_bridged_provider(&AppType::Pi, "https://zzz.wbzai.cn/$TOKEN", &req).is_err());
+        assert!(build_bridged_provider(&AppType::Pi, "https://zdai.xyz/$TOKEN", &req).is_err());
 
         let mut req = sample_request("pi", "GLM");
         req.model = Some("$MY_MODEL".into());
@@ -3440,7 +3822,7 @@ mod tests {
         ] {
             assert_eq!(
                 endpoint_for_app(DEFAULT_BASE_URL, &app, "gemini_native"),
-                "https://zzz.wbzai.cn",
+                "https://zdai.xyz",
                 "{app:?} should keep root for gemini_native"
             );
         }
@@ -3453,7 +3835,7 @@ mod tests {
         ] {
             assert_eq!(
                 endpoint_for_app(DEFAULT_BASE_URL, &app, "gemini_native"),
-                "https://zzz.wbzai.cn/v1",
+                "https://zdai.xyz/v1",
                 "{app:?} falls back to OpenAI format and must keep /v1"
             );
         }
@@ -3672,5 +4054,128 @@ mod tests {
         let err = build_bridged_provider(&AppType::Dsh, DEFAULT_BASE_URL, &req)
             .expect_err("masked key must be rejected before writing any client config");
         assert!(err.contains("脱敏密钥"));
+    }
+
+    #[test]
+    fn rewrite_legacy_zhudong_urls_in_value_handles_json_toml_and_preserves_third_party() {
+        let mut settings = json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://zzz.wbzai.cn",
+                "OPENAI_BASE_URL": "https://ZZZ.WBZAI.CN/v1",
+                "THIRD_PARTY_URL": "https://other.relay.example/v1",
+                "SPOOF_URL": "https://zzz.wbzai.cn.evil.com/v1"
+            },
+            "config": "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://zzz.wbzai.cn/v1\"\n",
+            "models": [
+                { "id": "deepseek-v4-pro", "url": "https://zzz.wbzai.cn/v1/chat/completions" },
+                { "id": "other-model", "url": "https://api.openai.com/v1" }
+            ]
+        });
+
+        assert!(rewrite_legacy_zhudong_urls_in_value(&mut settings));
+        assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], "https://zdai.xyz");
+        assert_eq!(settings["env"]["OPENAI_BASE_URL"], "https://zdai.xyz/v1");
+        assert_eq!(
+            settings["env"]["THIRD_PARTY_URL"],
+            "https://other.relay.example/v1"
+        );
+        assert_eq!(
+            settings["env"]["SPOOF_URL"],
+            "https://zzz.wbzai.cn.evil.com/v1"
+        );
+        assert_eq!(
+            settings["config"],
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://zdai.xyz/v1\"\n"
+        );
+        assert_eq!(
+            settings["models"][0]["url"],
+            "https://zdai.xyz/v1/chat/completions"
+        );
+        assert_eq!(settings["models"][1]["url"], "https://api.openai.com/v1");
+
+        // Second pass is an idempotent no-op
+        assert!(!rewrite_legacy_zhudong_urls_in_value(&mut settings));
+    }
+
+    #[test]
+    fn is_zhudong_provider_recognizes_legacy_codebuddy_provider() {
+        let legacy_cb = Provider::with_id(
+            "deepseek-v4-pro".into(),
+            "诛冬 · 主力".into(),
+            json!({
+                "name": "诛冬 · 主力",
+                "vendor": "诛冬API",
+                "url": "https://zzz.wbzai.cn/v1/chat/completions",
+                "apiKey": "sk-legacy-cb",
+                "api": "openai-completions"
+            }),
+            Some("https://zzz.wbzai.cn".into()),
+        );
+        assert!(is_zhudong_provider(
+            &AppType::Codebuddy,
+            &legacy_cb,
+            Some("zdai.xyz")
+        ));
+        assert!(provider_uses_legacy_domain(&AppType::Codebuddy, &legacy_cb));
+        assert!(is_codebuddy_zhudong_entry(
+            &legacy_cb.settings_config,
+            Some("zdai.xyz")
+        ));
+
+        let third_party_cb = Provider::with_id(
+            "deepseek-v4-pro".into(),
+            "Third Party".into(),
+            json!({
+                "name": "Third Party",
+                "vendor": "Other",
+                "url": "https://other.example.com/v1/chat/completions",
+                "apiKey": "sk-other",
+                "api": "openai-completions"
+            }),
+            Some("https://other.example.com".into()),
+        );
+        assert!(!is_zhudong_provider(
+            &AppType::Codebuddy,
+            &third_party_cb,
+            Some("zdai.xyz")
+        ));
+        assert!(!is_codebuddy_zhudong_entry(
+            &third_party_cb.settings_config,
+            Some("zdai.xyz")
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn backup_live_skips_legacy_zhudong_domain_when_active_base_is_new_domain() {
+        let _home = crate::test_support::TestHome::new();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZhudongStore::with_backend(dir.path().join("zhudong.json"), None);
+
+        let claude_path = crate::config::get_claude_settings_path();
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_path,
+            serde_json::to_string_pretty(&json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://zzz.wbzai.cn",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-legacy-zhudong-token",
+                    "ANTHROPIC_MODEL": "claude-sonnet-5-5"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Claude, DEFAULT_BASE_URL);
+        assert!(store.get_pre_zhudong_restore("claude").is_none());
+        assert!(state
+            .db
+            .get_provider_rows(&AppType::Claude)
+            .unwrap()
+            .readable
+            .is_empty());
     }
 }

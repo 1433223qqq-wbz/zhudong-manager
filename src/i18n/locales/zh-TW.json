@@ -4182,8 +4182,8 @@
   },
   "backgroundTask": {
     "updateCheckFailed": {
-      "title": "檢查 CC Switch 更新失敗",
-      "description": "誅冬AI管家啟動時會存取 zzz.wbzai.cn 查詢有沒有新版本，這次沒有成功：{{detail}}。不影響其他功能；如果是網路或防火牆攔截了，可以忽略。"
+      "title": "檢查誅冬AI管家更新失敗",
+      "description": "誅冬AI管家啟動時會存取 zdai.xyz 查詢有沒有新版本，這次沒有成功：{{detail}}。不影響其他功能；如果是網路或防火牆攔截了，可以忽略。"
     },
     "modelsDevSyncFailed": {
       "title": "同步模型定價失敗",
@@ -4582,7 +4582,15 @@
       "qoder": "一鍵安裝（執行官方獨立安裝程式，無需預裝 npm）",
       "qodercn": "一鍵安裝（執行官方獨立安裝程式（中國大陸版），無需預裝 npm）"
     },
-    "checkUpdateFailed": "檢查工具更新失敗，請稍後重試"
+    "checkUpdateFailed": "檢查工具更新失敗，請稍後重試",
+    "progress": {
+      "uninstalling": "正在解除安裝",
+      "upgrading": "正在升級",
+      "installing": "正在下載安裝",
+      "queued": "排隊中",
+      "processing": "處理中...",
+      "preparing": "準備中..."
+    }
   },
   "appPage": {
     "moreActions": "{{name}} 的更多操作",

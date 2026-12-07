@@ -4182,8 +4182,8 @@
   },
   "backgroundTask": {
     "updateCheckFailed": {
-      "title": "检查 CC Switch 更新失败",
-      "description": "诛冬AI管家启动时会访问 zzz.wbzai.cn 查询有没有新版本，这次没有成功：{{detail}}。不影响其他功能；如果是网络或防火墙拦截了，可以忽略。"
+      "title": "检查诛冬AI管家更新失败",
+      "description": "诛冬AI管家启动时会访问 zdai.xyz 查询有没有新版本，这次没有成功：{{detail}}。不影响其他功能；如果是网络或防火墙拦截了，可以忽略。"
     },
     "modelsDevSyncFailed": {
       "title": "同步模型定价失败",
@@ -4582,7 +4582,15 @@
       "qoder": "一键安装（运行官方独立安装器，无需预装 npm）",
       "qodercn": "一键安装（运行官方独立安装器（国内版），无需预装 npm）"
     },
-    "checkUpdateFailed": "检查工具更新失败，请稍后重试"
+    "checkUpdateFailed": "检查工具更新失败，请稍后重试",
+    "progress": {
+      "uninstalling": "正在卸载",
+      "upgrading": "正在升级",
+      "installing": "正在下载安装",
+      "queued": "排队中",
+      "processing": "处理中...",
+      "preparing": "准备中..."
+    }
   },
   "appPage": {
     "moreActions": "{{name}} 的更多操作",

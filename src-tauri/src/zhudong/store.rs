@@ -14,10 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::sync_utils::MutexExt;
 
-use super::client::{compact_cookie_str, MAX_STORED_COOKIE_BYTES};
+use super::client::{
+    compact_cookie_str, parse_cookie_header, serialize_cookie_map, MAX_STORED_COOKIE_BYTES,
+};
 use super::types::{
-    mask_secret, ZhudongSessionSnapshot, ZhudongUserProfile, AUTH_MODE_ACCESS_TOKEN,
-    AUTH_MODE_API_KEY, AUTH_MODE_WEB_SESSION, DEFAULT_BASE_URL, DEFAULT_QUOTA_PER_UNIT,
+    canonicalize_zhudong_base_url, is_legacy_zhudong_host, mask_secret, ZhudongSessionSnapshot,
+    ZhudongUserProfile, AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY, AUTH_MODE_WEB_SESSION,
+    DEFAULT_BASE_URL, DEFAULT_QUOTA_PER_UNIT,
 };
 
 const SESSION_FILE: &str = "zhudong.json";
@@ -204,12 +207,50 @@ impl ZhudongStore {
         (data.base_url, unit)
     }
 
+    /// 若本地 `zhudong.json` 仍持久化着已退役的历史域名（如 `https://zzz.wbzai.cn`），
+    /// 原子迁移至现役 `DEFAULT_BASE_URL` 并剔除旧域名的 `cf_clearance` Cookie（保留 `new_api_refresh` / `session` 等）。
+    pub fn migrate_legacy_base_url_if_needed(&self) -> bool {
+        let _guard = self.lock.lock_recover();
+        let Ok(Some(mut data)) = self.read_persisted_raw() else {
+            return false;
+        };
+        let is_legacy = url::Url::parse(data.base_url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(is_legacy_zhudong_host))
+            .unwrap_or(false);
+        if !is_legacy {
+            return false;
+        }
+        data.base_url = DEFAULT_BASE_URL.to_string();
+        if let Ok(Some(cookie)) = self.read_secret_locked(&data, SECRET_WEB_COOKIE) {
+            let (cleaned, changed) = strip_cf_clearance_cookie(&cookie);
+            if changed {
+                let res = if cleaned.trim().is_empty() {
+                    self.delete_secret_locked(&mut data, SECRET_WEB_COOKIE)
+                } else {
+                    self.write_secret_locked(&mut data, SECRET_WEB_COOKIE, &cleaned)
+                };
+                if let Err(err) = res {
+                    log::warn!("[ZhudongStore] 域名迁移时清理旧 cf_clearance Cookie 失败: {err}");
+                }
+            }
+        }
+        if let Err(err) = self.write_persisted(&data) {
+            log::warn!("[ZhudongStore] 域名迁移写回 zhudong.json 失败: {err}");
+            return false;
+        }
+        true
+    }
+
     /// 更新缓存的站点 `quota_per_unit`（可选更新 `base_url`）
     pub fn update_site_meta(&self, base_url: Option<&str>, quota_per_unit: i64) -> Result<()> {
         let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
         if let Some(url) = base_url {
-            data.base_url = url.to_string();
+            let canonical = canonicalize_zhudong_base_url(url);
+            if !canonical.is_empty() {
+                data.base_url = canonical;
+            }
         }
         if quota_per_unit > 0 {
             data.quota_per_unit = quota_per_unit;
@@ -271,7 +312,7 @@ impl ZhudongStore {
         } else {
             self.delete_secret_locked(&mut data, SECRET_ACCESS_TOKEN)?;
         }
-        data.base_url = base_url.to_string();
+        data.base_url = canonicalize_zhudong_base_url(base_url);
         if quota_per_unit > 0 {
             data.quota_per_unit = quota_per_unit;
         }
@@ -357,7 +398,7 @@ impl ZhudongStore {
         self.delete_secret_locked(&mut data, SECRET_WEB_COOKIE)?;
         self.delete_secret_locked(&mut data, SECRET_QUICK_API_KEY)?;
         self.write_secret_locked(&mut data, SECRET_ACCESS_TOKEN, access_token)?;
-        data.base_url = base_url.to_string();
+        data.base_url = canonicalize_zhudong_base_url(base_url);
         if quota_per_unit > 0 {
             data.quota_per_unit = quota_per_unit;
         }
@@ -385,7 +426,7 @@ impl ZhudongStore {
         self.delete_secret_locked(&mut data, SECRET_WEB_COOKIE)?;
         self.delete_secret_locked(&mut data, SECRET_ACCESS_TOKEN)?;
         self.write_secret_locked(&mut data, SECRET_QUICK_API_KEY, api_key)?;
-        data.base_url = base_url.to_string();
+        data.base_url = canonicalize_zhudong_base_url(base_url);
         if quota_per_unit > 0 {
             data.quota_per_unit = quota_per_unit;
         }
@@ -619,14 +660,25 @@ impl ZhudongStore {
         Ok(())
     }
 
-    fn read_persisted(&self) -> Result<PersistedSession> {
+    fn read_persisted_raw(&self) -> Result<Option<PersistedSession>> {
         match std::fs::read_to_string(&self.session_path) {
-            Ok(text) => {
-                serde_json::from_str(&text).map_err(|e| anyhow!("解析 zhudong.json 失败: {e}"))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedSession::default()),
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| anyhow!("解析 zhudong.json 失败: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(anyhow!("读取 zhudong.json 失败: {e}")),
         }
+    }
+
+    fn read_persisted(&self) -> Result<PersistedSession> {
+        let mut data = self.read_persisted_raw()?.unwrap_or_default();
+        let canonical = canonicalize_zhudong_base_url(&data.base_url);
+        data.base_url = if canonical.is_empty() {
+            DEFAULT_BASE_URL.to_string()
+        } else {
+            canonical
+        };
+        Ok(data)
     }
 
     fn write_persisted(&self, data: &PersistedSession) -> Result<()> {
@@ -638,6 +690,22 @@ impl ZhudongStore {
             .map_err(|e| anyhow!("写入 zhudong.json 失败: {e}"))?;
         Ok(())
     }
+}
+
+fn strip_cf_clearance_cookie(cookie: &str) -> (String, bool) {
+    let mut map = parse_cookie_header(cookie);
+    let keys_to_remove: Vec<String> = map
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case("cf_clearance"))
+        .cloned()
+        .collect();
+    if keys_to_remove.is_empty() {
+        return (cookie.to_string(), false);
+    }
+    for key in keys_to_remove {
+        map.remove(&key);
+    }
+    (serialize_cookie_map(&map), true)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -1338,5 +1406,65 @@ mod tests {
         assert!(store.get_pre_zhudong_restore("kimi").is_some());
         // Clearing an already-absent app is a clean no-op
         store.clear_pre_zhudong_restore("claude").unwrap();
+    }
+
+    #[test]
+    fn legacy_base_url_migrates_in_memory_and_on_disk_while_stripping_cf_clearance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        mem.write(
+            SECRET_WEB_COOKIE,
+            "cf_clearance=old_cf_value; new_api_refresh=tok_keep; new_api_has_session=1",
+        )
+        .unwrap();
+
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "baseUrl": "https://zzz.wbzai.cn",
+                "quotaPerUnit": 500000,
+                "authMode": AUTH_MODE_WEB_SESSION,
+                "user": sample_user(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem)));
+
+        // Even before explicit migration, read_persisted canonicalizes in-memory so callers never see legacy host
+        assert_eq!(store.snapshot().base_url, DEFAULT_BASE_URL);
+        assert_eq!(store.base_url_and_unit().0, DEFAULT_BASE_URL);
+
+        // Explicit migration rewrites zhudong.json and drops cf_clearance while preserving new_api_refresh
+        assert!(store.migrate_legacy_base_url_if_needed());
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains(DEFAULT_BASE_URL), "{on_disk}");
+        assert!(!on_disk.contains("zzz.wbzai.cn"), "{on_disk}");
+
+        let cookie = store.load_secrets().unwrap().web_cookie.unwrap();
+        assert!(!cookie.contains("cf_clearance"), "{cookie}");
+        assert!(cookie.contains("new_api_refresh=tok_keep"), "{cookie}");
+        assert!(cookie.contains("new_api_has_session=1"), "{cookie}");
+
+        // Second migration call is an idempotent no-op
+        assert!(!store.migrate_legacy_base_url_if_needed());
+
+        // Saving with a legacy URL canonicalizes to DEFAULT_BASE_URL
+        let saved = store
+            .save_api_key_session(
+                "https://zzz.wbzai.cn/v1/",
+                500_000,
+                "sk-test-key-1234",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved.base_url, DEFAULT_BASE_URL);
+        store
+            .update_site_meta(Some("https://zzz.wbzai.cn"), 500_000)
+            .unwrap();
+        assert_eq!(store.base_url_and_unit().0, DEFAULT_BASE_URL);
     }
 }

@@ -70,10 +70,13 @@ fn normalized_url_host(value: Option<&Value>) -> Option<String> {
         return None;
     }
     let parsed = url::Url::parse(raw).ok()?;
-    parsed.host_str().map(|h| h.to_ascii_lowercase())
+    parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
 }
 
-/// 仅当本次写入由诛冬管家发起（`zhudong-*`）时，允许平滑接管同名且同属于诛冬站点（同主域名或已有 `zhudong-*` 归属）的旧条目；
+/// 仅当本次写入由诛冬管家发起（`zhudong-*`）时，允许平滑接管同名且同属于诛冬站点（同主域名、已知诛冬历史域名或已有 `zhudong-*` 归属）的旧条目；
 /// 客户自己配置的第三方中转站条目绝不覆盖。
 fn can_zhudong_replace_conflicting_entry(
     incoming_provider_id: &str,
@@ -93,8 +96,15 @@ fn can_zhudong_replace_conflicting_entry(
         return false;
     };
     incoming_entries.iter().any(|candidate| {
-        model_id(candidate) == Some(existing_id)
-            && normalized_url_host(candidate.get("url")).as_deref() == Some(existing_host.as_str())
+        if model_id(candidate) != Some(existing_id) {
+            return false;
+        }
+        let Some(candidate_host) = normalized_url_host(candidate.get("url")) else {
+            return false;
+        };
+        candidate_host == existing_host
+            || (crate::zhudong::types::is_known_zhudong_host(&existing_host)
+                && crate::zhudong::types::is_known_zhudong_host(&candidate_host))
     })
 }
 
@@ -509,7 +519,7 @@ mod tests {
                         "id": "deepseek-v4-pro",
                         "name": "manual-old",
                         "vendor": "Custom",
-                        "url": "https://zzz.wbzai.cn/v1",
+                        "url": "https://zdai.xyz/v1",
                         "apiKey": "sk-old-manual"
                     },
                     {
@@ -528,7 +538,7 @@ mod tests {
         // 同站点的旧手动配置被平滑接管，不再报错
         let zd_same = json!({
             "vendor": "诛冬 · 主力",
-            "url": "https://zzz.wbzai.cn/v1",
+            "url": "https://zdai.xyz/v1",
             "apiKey": "sk-new-zhudong",
             "models": [{ "id": "deepseek-v4-pro", "supportsToolCall": true, "useCustomProtocol": false }]
         });
@@ -545,11 +555,48 @@ mod tests {
         // 客户自己的第三方中转站同名模型仍受保护，绝不覆盖
         let zd_third = json!({
             "vendor": "诛冬 · 冲突测试",
-            "url": "https://zzz.wbzai.cn/v1",
+            "url": "https://zdai.xyz/v1",
             "apiKey": "sk-new-zhudong",
             "models": [{ "id": "gpt-6-sol", "supportsToolCall": true }]
         });
         assert!(update(&path, "zhudong-tok-200", Some(&zd_third)).is_err());
+    }
+
+    #[test]
+    fn zhudong_replaces_unmanaged_legacy_domain_entry_with_new_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "models": [
+                    {
+                        "id": "deepseek-v4-pro",
+                        "name": "legacy-manual",
+                        "vendor": "Custom",
+                        "url": "https://zzz.wbzai.cn/v1",
+                        "apiKey": "sk-old-legacy"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let zd_new = json!({
+            "vendor": "诛冬 · 主力",
+            "url": "https://zdai.xyz/v1",
+            "apiKey": "sk-new-zdai",
+            "models": [{ "id": "deepseek-v4-pro", "supportsToolCall": true }]
+        });
+        update(&path, "zhudong-tok-101", Some(&zd_new)).unwrap();
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let models = doc["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "deepseek-v4-pro");
+        assert_eq!(models[0]["url"], "https://zdai.xyz/v1");
+        assert_eq!(models[0]["apiKey"], "sk-new-zdai");
+        assert_eq!(models[0][OWNER_FIELD], "zhudong-tok-101");
     }
 
     #[test]

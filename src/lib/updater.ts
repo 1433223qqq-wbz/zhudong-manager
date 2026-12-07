@@ -58,12 +58,18 @@ export async function checkForUpdate(
     return { status: "up-to-date" };
   }
 
-  const info: UpdateInfo = {
-    currentVersion,
-    availableVersion: (update as any).version ?? "",
-    notes: (update as any).notes,
-    pubDate: (update as any).date,
-  };
+  try {
+    const info: UpdateInfo = {
+      currentVersion,
+      availableVersion: update.version ?? "",
+      notes: update.body ?? (update as { notes?: string }).notes,
+      pubDate: update.date,
+    };
 
-  return { status: "available", info };
+    return { status: "available", info };
+  } finally {
+    if (typeof update.close === "function") {
+      await update.close().catch(() => {});
+    }
+  }
 }

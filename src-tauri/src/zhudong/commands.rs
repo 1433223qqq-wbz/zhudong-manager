@@ -1,4 +1,4 @@
-//! 诛冬AI管家 23 个 Tauri IPC 命令入口。
+//! 诛冬AI管家 24 个 Tauri IPC 命令入口。
 
 use tauri::{AppHandle, State};
 
@@ -6,17 +6,20 @@ use crate::store::AppState;
 
 use super::auth::{
     login_with_access_token, login_with_api_key, logout, open_login_window, refresh_profile,
-    resolve_account_auth, with_account_auth,
+    with_account_auth,
 };
-use super::bridge::{deactivate_provider, get_apps_sync_status, inject_provider, switch_official};
+use super::bridge::{
+    deactivate_provider, get_apps_sync_status, inject_provider, migrate_legacy_domain_providers,
+    switch_official,
+};
 use super::client::{normalize_page_number, ZhudongClient};
 use super::types::{
     is_masked_api_key, mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput,
     ApiKeyLoginInput, ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput,
     ZhudongDesktopClientsStatus, ZhudongInjectRequest, ZhudongInjectResult, ZhudongInstallerResult,
-    ZhudongKeyBilling, ZhudongLoginWindowResult, ZhudongLogsPage, ZhudongLogsQuery,
-    ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken,
-    ZhudongTokenListResponse, ZhudongTopupResult, AUTH_MODE_API_KEY,
+    ZhudongKeyBilling, ZhudongLegacyMigrationReport, ZhudongLoginWindowResult, ZhudongLogsPage,
+    ZhudongLogsQuery, ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus,
+    ZhudongToken, ZhudongTokenListResponse, ZhudongTopupResult, AUTH_MODE_API_KEY,
 };
 use super::ZhudongState;
 
@@ -221,23 +224,24 @@ pub async fn zhudong_fetch_logs(
     .await
 }
 
-/// 12. 获取在线定价与分组目录（自动与 13 商业分组 / 35 模型兜底合并，永不因 401 报错）
+/// 12. 获取在线定价与分组目录（自动刷新过期 Bearer JWT 并与 13 商业分组 / 35 模型兜底合并，永不因 401 报错）
 #[tauri::command]
 pub async fn zhudong_fetch_pricing(
     zhudong: State<'_, ZhudongState>,
 ) -> Result<ZhudongPricingSnapshot, String> {
-    let (base_url, auth) = match resolve_account_auth(zhudong.inner()).await {
-        Ok((base_url, _, auth, _)) => (base_url, Some(auth)),
-        Err(_) => {
-            let store = zhudong.store.clone();
-            let (base_url, _) =
-                tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
-                    .await
-                    .map_err(|e| format!("读取本地站点配置失败: {e}"))?;
-            (base_url, None)
-        }
-    };
-    Ok(ZhudongClient::fetch_pricing(&base_url, auth.as_ref()).await)
+    if let Ok(snapshot) = with_account_auth(zhudong.inner(), |base_url, _, auth| async move {
+        ZhudongClient::fetch_pricing_authenticated(&base_url, &auth).await
+    })
+    .await
+    {
+        return Ok(snapshot);
+    }
+
+    let store = zhudong.store.clone();
+    let (base_url, _) = tauri::async_runtime::spawn_blocking(move || store.base_url_and_unit())
+        .await
+        .map_err(|e| format!("读取本地站点配置失败: {e}"))?;
+    Ok(ZhudongClient::fetch_pricing(&base_url, None).await)
 }
 
 /// 13. 核销充值兑换码（成功后自动刷新账户余额；`refresh_profile` 内部已广播事件）
@@ -508,4 +512,15 @@ pub async fn zhudong_reveal_token_key(
         ZhudongClient::get_token_key(&base_url, &auth, id).await
     })
     .await
+}
+
+/// 24. 一键将历史旧域名（`zzz.wbzai.cn`）诛冬供应商迁移至现役域名（`zdai.xyz`）
+#[tauri::command]
+pub async fn zhudong_migrate_legacy_providers(
+    state: State<'_, AppState>,
+) -> Result<ZhudongLegacyMigrationReport, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || migrate_legacy_domain_providers(&app_state))
+        .await
+        .map_err(|e| format!("迁移旧域名供应商任务失败: {e}"))
 }

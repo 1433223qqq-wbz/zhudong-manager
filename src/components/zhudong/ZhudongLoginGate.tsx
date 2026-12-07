@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -32,11 +32,13 @@ import {
   useZhudongLoginWithAccessToken,
   useZhudongLoginWithApiKey,
   useZhudongOpenLoginWindow,
+  useZhudongPricing,
   useZhudongSiteStatus,
 } from "@/hooks/useZhudong";
 import {
   ZHUDONG_CONSOLE_URL,
   ZHUDONG_FALLBACK_GROUPS,
+  ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
   ZHUDONG_TOKEN_URL,
 } from "@/config/zhudongCatalog";
@@ -92,8 +94,12 @@ export function ZhudongLoginGate({
   );
   const [apiKeyLabel, setApiKeyLabel] = useState("诛冬极速密钥");
   const [webHint, setWebHint] = useState<string | null>(null);
+  const [pendingWebPath, setPendingWebPath] = useState<
+    "/sign-in" | "/sign-up" | null
+  >(null);
 
   const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, open);
+  const pricingQuery = useZhudongPricing(open);
   const openLoginMutation = useZhudongOpenLoginWindow();
   const accessTokenMutation = useZhudongLoginWithAccessToken();
   const apiKeyMutation = useZhudongLoginWithApiKey();
@@ -107,11 +113,55 @@ export function ZhudongLoginGate({
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
   const localSubmitRef = useRef(false);
+  const siteStatusRefetchRef = useRef(siteStatusQuery.refetch);
+  siteStatusRefetchRef.current = siteStatusQuery.refetch;
+  const siteReachableRef = useRef(siteStatusQuery.data?.reachable);
+  siteReachableRef.current = siteStatusQuery.data?.reachable;
+  const siteFetchingRef = useRef(siteStatusQuery.isFetching);
+  siteFetchingRef.current = siteStatusQuery.isFetching;
+
+  const apiKeyGroupOptions = useMemo(() => {
+    const map = new Map<string, { name: string; ratioText: string }>();
+    for (const live of pricingQuery.data?.groups ?? []) {
+      const name = live.name?.trim();
+      if (!name || live.usable === false) continue;
+      const ratioText =
+        live.ratioLabel?.trim() ||
+        (typeof live.ratio === "number" && live.ratio > 0
+          ? `${live.ratio.toFixed(2)}x`
+          : "标准倍率");
+      map.set(name, { name, ratioText });
+    }
+    if (!map.has("default")) {
+      map.set("default", { name: "default", ratioText: "标准倍率" });
+    }
+    for (const fallback of ZHUDONG_FALLBACK_GROUPS) {
+      if (!map.has(fallback.name)) {
+        map.set(fallback.name, {
+          name: fallback.name,
+          ratioText: fallback.ratioText,
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [pricingQuery.data?.groups]);
+
+  // Refetch site status when re-opening modal after an unreachable result
+  useEffect(() => {
+    if (
+      open &&
+      siteReachableRef.current === false &&
+      !siteFetchingRef.current
+    ) {
+      void siteStatusRefetchRef.current();
+    }
+  }, [open]);
 
   // Clean up transient form state & hints whenever the modal closes
   useEffect(() => {
     if (!open) {
       setWebHint(null);
+      setPendingWebPath(null);
       setAccessToken("");
       setUserIdInput("");
       setApiKey("");
@@ -194,15 +244,30 @@ export function ZhudongLoginGate({
     }
   };
 
+  const siteReachable = siteStatusQuery.data?.reachable;
+  const siteLatency = siteStatusQuery.data?.latencyMs;
+  const turnstileState: "enabled" | "disabled" | "unknown" =
+    siteReachable === true &&
+    typeof siteStatusQuery.data?.status?.turnstileCheck === "boolean"
+      ? siteStatusQuery.data.status.turnstileCheck
+        ? "enabled"
+        : "disabled"
+      : "unknown";
+
   const handleOpenWebLogin = async (path: "/sign-in" | "/sign-up") => {
     if (isAuthSubmitting) return;
+    setPendingWebPath(path);
     try {
       const result = await openLoginMutation.mutateAsync(path);
       if (result.opened) {
         setWebHint(
           path === "/sign-up"
-            ? "已打开官网注册窗口：完成邮箱验证与注册后，页面会自动跳转至登录页，请使用新账号完成登录，登录成功后管家会自动同步账户并关闭窗口。"
-            : "已打开官方安全登录窗口：完成人机验证并登录后，管家会自动同步账户并关闭该窗口。",
+            ? "已打开官网注册窗口：完成安全滑块、邮箱验证与注册后，页面会自动跳转至登录页，请使用新账号完成登录，登录成功后管家会自动同步账户并关闭窗口。"
+            : turnstileState === "enabled"
+              ? "已打开官方安全登录窗口：完成人机验证并登录后，管家会自动同步账户并关闭该窗口。"
+              : turnstileState === "disabled"
+                ? "已打开官方安全登录窗口：输入账号密码直接登录后，管家会自动同步账户并关闭该窗口。"
+                : "已打开官方安全登录窗口：完成登录后，管家会自动同步账户并关闭该窗口。",
         );
         toast.info(
           path === "/sign-up"
@@ -214,6 +279,8 @@ export function ZhudongLoginGate({
       toast.error("打开安全登录窗口失败", {
         description: extractErrorMessage(error) || undefined,
       });
+    } finally {
+      setPendingWebPath(null);
     }
   };
 
@@ -289,9 +356,6 @@ export function ZhudongLoginGate({
       localSubmitRef.current = false;
     }
   };
-
-  const siteReachable = siteStatusQuery.data?.reachable;
-  const siteLatency = siteStatusQuery.data?.latencyMs;
 
   const handleClose = () => {
     if (!allowSkip || isAuthSubmitting) return;
@@ -393,7 +457,7 @@ export function ZhudongLoginGate({
                           : "bg-warning",
                     )}
                   />
-                  zzz.wbzai.cn
+                  {ZHUDONG_SITE_HOST}
                 </span>
                 <span className="tabular-nums">
                   {siteStatusQuery.isLoading
@@ -477,10 +541,14 @@ export function ZhudongLoginGate({
                     <p className="m-0 text-caption leading-relaxed text-fg-2">
                       将打开独立内置窗口前往{" "}
                       <span className="font-mono text-fg-1">
-                        zzz.wbzai.cn/sign-in
+                        {ZHUDONG_SITE_HOST}/sign-in
                       </span>
-                      。您可以在窗口中自然完成 Cloudflare Turnstile
-                      人机验证，登录成功后管家会自动捕获会话并关闭窗口。
+                      。
+                      {turnstileState === "enabled"
+                        ? "您可以在窗口中自然完成 Cloudflare Turnstile 人机验证，登录成功后管家会自动捕获会话并关闭窗口。"
+                        : turnstileState === "disabled"
+                          ? "登录免人机验证、输入账号密码即可秒登，登录成功后管家会自动捕获会话并关闭窗口。"
+                          : "在弹出的官方窗口中完成登录后，管家会自动捕获会话并关闭窗口。"}
                     </p>
                   </div>
 
@@ -511,7 +579,8 @@ export function ZhudongLoginGate({
                       disabled={isAuthSubmitting}
                       onClick={() => void handleOpenWebLogin("/sign-in")}
                     >
-                      {openLoginMutation.isPending ? (
+                      {openLoginMutation.isPending &&
+                      pendingWebPath === "/sign-in" ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
                       ) : (
                         <Globe className="h-4 w-4" />
@@ -528,12 +597,21 @@ export function ZhudongLoginGate({
                       disabled={isAuthSubmitting}
                       onClick={() => void handleOpenWebLogin("/sign-up")}
                     >
-                      <UserPlus className="h-4 w-4" />
+                      {openLoginMutation.isPending &&
+                      pendingWebPath === "/sign-up" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <UserPlus className="h-4 w-4" />
+                      )}
                       还没有账号？前往注册（新用户赠 ¥1 体验额度）
                     </Button>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/80 bg-subtle/60 px-3 py-2 text-[12px] text-fg-2">
-                      <span>弹窗内人机验证慢或失败？</span>
+                      <span>
+                        {turnstileState === "enabled"
+                          ? "弹窗内人机验证慢或失败？"
+                          : "内置窗口加载慢或登录异常？"}
+                      </span>
                       <button
                         type="button"
                         disabled={isAuthSubmitting}
@@ -561,7 +639,10 @@ export function ZhudongLoginGate({
                       </h3>
                       <p className="m-0 text-caption leading-relaxed text-fg-2">
                         在系统浏览器登录官网「个人设置 →
-                        系统访问令牌」生成令牌粘贴到下方即可，完全不受弹窗人机验证影响。
+                        系统访问令牌」生成令牌粘贴到下方即可，
+                        {turnstileState === "enabled"
+                          ? "完全不受弹窗人机验证影响。"
+                          : "无需使用内置登录窗口。"}
                       </p>
                     </div>
                     <Button
@@ -685,7 +766,7 @@ export function ZhudongLoginGate({
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            {ZHUDONG_FALLBACK_GROUPS.map((g) => (
+                            {apiKeyGroupOptions.map((g) => (
                               <SelectItem key={g.name} value={g.name}>
                                 {g.name} ({g.ratioText})
                               </SelectItem>

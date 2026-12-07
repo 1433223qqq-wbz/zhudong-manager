@@ -35,6 +35,8 @@ import {
   DEFAULT_QUOTA_PER_UNIT,
   formatCny,
   zhudongApi,
+  type ZhudongAppSyncStatus,
+  type ZhudongBridgedProvider,
   type ZhudongDesktopInstallerAppId,
   type ZhudongInjectRequest,
   type ZhudongToken,
@@ -47,6 +49,7 @@ import {
   ZHUDONG_DOCS_URL,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_QQ_GROUP,
+  ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
   type ZhudongAppSpec,
   type ZhudongManagedAppId,
@@ -60,6 +63,7 @@ import {
   useZhudongDesktopClients,
   useZhudongDesktopInstaller,
   useZhudongInjectProvider,
+  useZhudongMigrateLegacyProviders,
   useZhudongPricing,
   useZhudongRestartAndOpenApp,
   useZhudongSession,
@@ -103,8 +107,8 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 import { cn } from "@/lib/utils";
 
 interface MyAiAppsViewProps {
-  initialAppId?: AppId;
-  focusRequest?: { app: AppId; nonce: number } | null;
+  initialAppId?: ZhudongManagedAppId;
+  focusRequest?: { app: ZhudongManagedAppId; nonce: number } | null;
   onFocusHandled?: () => void;
   onOpenLogin: () => void;
   onOpenTutorial: () => void;
@@ -133,6 +137,39 @@ const DOMESTIC_POPULAR_ORDER: readonly ZhudongManagedAppId[] = [
   "pi",
   "omp",
 ];
+
+function getLinkedBatchApps(appId: ZhudongManagedAppId): ZhudongManagedAppId[] {
+  const target = ZHUDONG_APPS.find((a) => a.id === appId);
+  if (!target) return [appId];
+  const configAppId = getZhudongConfigAppId(target);
+  return ZHUDONG_APPS.filter(
+    (a) => getZhudongConfigAppId(a) === configAppId,
+  ).map((a) => a.id);
+}
+
+function getActiveZhudongProvider(
+  sync: ZhudongAppSyncStatus | undefined,
+): ZhudongBridgedProvider | undefined {
+  if (!sync) return undefined;
+  if (sync.activeProviderId) {
+    const exact = sync.zhudongProviders.find(
+      (p) => p.id === sync.activeProviderId,
+    );
+    if (exact) return exact;
+  }
+  return sync.zhudongProviders.find((p) => p.isActive || p.inLiveConfig);
+}
+
+function isAppActiveLegacyDomain(
+  sync: ZhudongAppSyncStatus | undefined,
+): boolean {
+  if (!sync?.isActive) return false;
+  const activeProvider = getActiveZhudongProvider(sync);
+  if (activeProvider?.usesLegacyDomain) return true;
+  return sync.zhudongProviders.some(
+    (p) => (p.isActive || p.inLiveConfig) && Boolean(p.usesLegacyDomain),
+  );
+}
 
 function getDomesticPriorityRank(appId: ZhudongManagedAppId): number {
   const idx = DOMESTIC_POPULAR_ORDER.indexOf(appId);
@@ -309,6 +346,7 @@ export function MyAiAppsView({
   const deleteTokenMutation = useZhudongDeleteToken();
   const injectMutation = useZhudongInjectProvider();
   const batchInjectMutation = useZhudongBatchInjectProviders();
+  const migrateLegacyMutation = useZhudongMigrateLegacyProviders();
   const switchOfficialMutation = useZhudongSwitchOfficial();
   const deactivateMutation = useZhudongDeactivateProvider();
   const restartAndOpenMutation = useZhudongRestartAndOpenApp();
@@ -406,13 +444,6 @@ export function MyAiAppsView({
     retry: false,
   });
 
-  const workbuddyStatusQuery = useQuery({
-    queryKey: ["config-status", "workbuddy"] as const,
-    queryFn: () => settingsApi.getConfigStatus("workbuddy"),
-    staleTime: 60_000,
-    retry: false,
-  });
-
   const desktopInstalledByApp = useMemo<
     Partial<Record<ZhudongManagedAppId, boolean>>
   >(
@@ -421,10 +452,7 @@ export function MyAiAppsView({
         desktopClientsQuery.data?.claudeDesktop ||
           claudeDesktopStatusQuery.data?.installed,
       ),
-      workbuddy: Boolean(
-        desktopClientsQuery.data?.workbuddy ||
-          workbuddyStatusQuery.data?.exists,
-      ),
+      workbuddy: Boolean(desktopClientsQuery.data?.workbuddy),
       dsh: Boolean(desktopClientsQuery.data?.dsh),
       "dsh-desktop": Boolean(desktopClientsQuery.data?.dshDesktop),
       codex: Boolean(desktopClientsQuery.data?.codex),
@@ -440,7 +468,6 @@ export function MyAiAppsView({
       desktopClientsQuery.data?.kimi,
       desktopClientsQuery.data?.opencode,
       desktopClientsQuery.data?.workbuddy,
-      workbuddyStatusQuery.data?.exists,
     ],
   );
 
@@ -478,9 +505,7 @@ export function MyAiAppsView({
     }
     const cliReady = installReports !== null;
     const desktopReady =
-      !desktopClientsQuery.isPending &&
-      !claudeDesktopStatusQuery.isLoading &&
-      !workbuddyStatusQuery.isLoading;
+      !desktopClientsQuery.isPending && !claudeDesktopStatusQuery.isLoading;
     if (!cliReady || !desktopReady) return;
     autoSelectedInitialRef.current = true;
     const topApp = sortedApps[0];
@@ -493,10 +518,42 @@ export function MyAiAppsView({
     installReports,
     selectedAppId,
     sortedApps,
-    workbuddyStatusQuery.isLoading,
   ]);
 
   const currentAppSync = syncByApp.get(selectedConfigAppId);
+  const currentActiveProvider = getActiveZhudongProvider(currentAppSync);
+  const currentAppActiveLegacy = isAppActiveLegacyDomain(currentAppSync);
+  const currentAppLegacyEndpoint = currentActiveProvider?.usesLegacyDomain
+    ? currentActiveProvider.endpoint
+    : currentAppSync?.zhudongProviders.find(
+        (p) => (p.isActive || p.inLiveConfig) && p.usesLegacyDomain,
+      )?.endpoint;
+
+  const legacyDomainApps = useMemo(
+    () =>
+      (syncStatusQuery.data ?? []).filter(
+        (item) =>
+          item.hasLegacyDomain ||
+          item.zhudongProviders.some((p) => p.usesLegacyDomain),
+      ),
+    [syncStatusQuery.data],
+  );
+
+  const legacyDomainAppNames = useMemo(() => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const item of legacyDomainApps) {
+      const matched = ZHUDONG_APPS.find(
+        (a) => getZhudongConfigAppId(a) === item.app,
+      );
+      const label = matched?.shortName ?? item.app;
+      if (!seen.has(label)) {
+        seen.add(label);
+        names.push(label);
+      }
+    }
+    return names;
+  }, [legacyDomainApps]);
 
   const hasLivePricing = pricingQuery.data?.source === "live";
   const hasLiveGroupFilter =
@@ -619,6 +676,20 @@ export function MyAiAppsView({
       liveModels: pricingQuery.data?.models,
     });
 
+  const getExpectedProviderIdForToken = (token: ZhudongToken): string => {
+    return token.id > 0
+      ? `zhudong-tok-${token.id}`
+      : `zhudong-quick-${selectedConfigAppId}`;
+  };
+
+  const getTokenBridgedProvider = (
+    token: ZhudongToken,
+  ): ZhudongBridgedProvider | undefined => {
+    if (!currentAppSync) return undefined;
+    const expectedId = getExpectedProviderIdForToken(token);
+    return currentAppSync.zhudongProviders.find((p) => p.id === expectedId);
+  };
+
   const getSelectedModelForCard = (
     cardKey: string,
     app: ZhudongAppSpec,
@@ -628,13 +699,21 @@ export function MyAiAppsView({
     const options = getModelOptionsFor(app, group, token);
     const chosen = selectedModels[cardKey];
     if (chosen && options.includes(chosen)) return chosen;
+    if (token && currentAppSync) {
+      const expectedId = getExpectedProviderIdForToken(token);
+      const matchedProvider = currentAppSync.zhudongProviders.find(
+        (p) =>
+          p.id === expectedId &&
+          (p.isActive ||
+            p.inLiveConfig ||
+            currentAppSync.activeProviderId === expectedId),
+      );
+      const configuredModel = matchedProvider?.model?.trim();
+      if (configuredModel && options.includes(configuredModel)) {
+        return configuredModel;
+      }
+    }
     return options[0] ?? app.defaultModel;
-  };
-
-  const getExpectedProviderIdForToken = (token: ZhudongToken): string => {
-    return token.id > 0
-      ? `zhudong-tok-${token.id}`
-      : `zhudong-quick-${selectedConfigAppId}`;
   };
 
   const isTokenActiveInCurrentApp = (token: ZhudongToken): boolean => {
@@ -720,7 +799,8 @@ export function MyAiAppsView({
     hasPendingDeactivateCurrentApp ||
     quickCreating ||
     switchOfficialMutation.isPending ||
-    batchInjectMutation.isPending;
+    batchInjectMutation.isPending ||
+    migrateLegacyMutation.isPending;
 
   const hasRecommendedGroupToken = useMemo(() => {
     const targetGroups =
@@ -881,13 +961,15 @@ export function MyAiAppsView({
       toast.error("请输入密钥名称");
       return;
     }
-    const cny = Number.parseFloat(newTokenBudgetCny);
-    const remainQuota = newTokenUnlimited
-      ? undefined
-      : Math.max(
-          1,
-          Math.round((Number.isFinite(cny) ? cny : 10) * quotaPerUnit),
-        );
+    let remainQuota: number | undefined;
+    if (!newTokenUnlimited) {
+      const cny = Number.parseFloat(newTokenBudgetCny.trim());
+      if (!Number.isFinite(cny) || cny <= 0) {
+        toast.error("请输入大于 0 的有效额度金额（元）");
+        return;
+      }
+      remainQuota = Math.max(1, Math.round(cny * quotaPerUnit));
+    }
 
     createSubmittingRef.current = true;
     try {
@@ -902,10 +984,14 @@ export function MyAiAppsView({
       setCreateOpen(false);
 
       if (injectAfterCreate) {
+        const resolvedGroup = created.group || newTokenGroup || "default";
+        const createdWithGroup = created.group
+          ? created
+          : { ...created, group: resolvedGroup };
         const model =
-          getModelOptionsFor(selectedApp, created.group, created)[0] ??
+          getModelOptionsFor(selectedApp, resolvedGroup, createdWithGroup)[0] ??
           selectedApp.defaultModel;
-        await handleInjectToken(created, model);
+        await handleInjectToken(createdWithGroup, model);
       }
     } catch (error) {
       toast.error("创建密钥失败", {
@@ -1102,7 +1188,9 @@ export function MyAiAppsView({
               : undefined) ??
             enabledTokens[0];
           if (match) {
-            next[app.id] = match.id;
+            for (const linkedId of getLinkedBatchApps(app.id)) {
+              next[linkedId] = match.id;
+            }
             changed = true;
           }
         }
@@ -1136,7 +1224,11 @@ export function MyAiAppsView({
           : undefined) ??
         enabledTokens[0];
       if (match) {
-        defaults[app.id] = match.id;
+        for (const linkedId of getLinkedBatchApps(app.id)) {
+          if (defaults[linkedId] === undefined) {
+            defaults[linkedId] = match.id;
+          }
+        }
       }
     }
     setBatchTokenByApp(defaults);
@@ -1157,6 +1249,48 @@ export function MyAiAppsView({
     if (!token) return appSpec.defaultModel;
     const group = token.group || "default";
     return getModelOptionsFor(appSpec, group, token)[0] ?? appSpec.defaultModel;
+  };
+
+  const batchUniqueConfigCount = useMemo(() => {
+    const set = new Set<AppId>();
+    for (const appId of batchSelectedApps) {
+      const spec = ZHUDONG_APPS.find((a) => a.id === appId);
+      if (spec) set.add(getZhudongConfigAppId(spec));
+    }
+    return set.size;
+  }, [batchSelectedApps]);
+
+  const bothDshBatchSelected =
+    batchSelectedApps.includes("dsh") &&
+    batchSelectedApps.includes("dsh-desktop");
+
+  const handleMigrateLegacyDomains = async () => {
+    if (migrateLegacyMutation.isPending) return;
+    try {
+      const report = await migrateLegacyMutation.mutateAsync();
+      if (report.failedCount === 0 && report.migratedCount > 0) {
+        toast.success(
+          `已完成域名迁移：已更新 ${report.migratedCount} 项配置至 ${ZHUDONG_SITE_HOST}`,
+        );
+      } else if (report.failedCount > 0 && report.migratedCount > 0) {
+        toast.warning(
+          `部分配置迁移完成（成功 ${report.migratedCount}，失败 ${report.failedCount}）`,
+          {
+            description: report.errors.join("；") || undefined,
+          },
+        );
+      } else if (report.failedCount > 0) {
+        toast.error("域名迁移失败", {
+          description: report.errors.join("；") || undefined,
+        });
+      } else {
+        toast.info("未发现需要迁移的旧域名配置");
+      }
+    } catch (error) {
+      toast.error("一键迁移旧域名失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
   };
 
   const handleConfirmBatchInject = async () => {
@@ -1209,7 +1343,9 @@ export function MyAiAppsView({
         (r) => r.activated || r.proxyRouted,
       ).length;
       toast.success(
-        `全家桶配置完成：已写入 ${results.length} 款应用（激活 ${okCount} 款）`,
+        batchUniqueConfigCount < batchSelectedApps.length
+          ? `全家桶配置完成：已写入 ${results.length} 份配置（覆盖 ${batchSelectedApps.length} 款客户端，激活 ${okCount} 份）`
+          : `全家桶配置完成：已写入 ${results.length} 款应用（激活 ${okCount} 款）`,
       );
       setBatchOpen(false);
     } catch (error) {
@@ -1222,8 +1358,8 @@ export function MyAiAppsView({
   };
 
   const handleRestartAndOpenApp = async () => {
+    if (restartingAppId !== null || restartAndOpenMutation.isPending) return;
     const targetApp = selectedApp;
-    if (restartingAppId === targetApp.id) return;
     setRestartingAppId(targetApp.id);
     try {
       const result = await restartAndOpenMutation.mutateAsync(targetApp.id);
@@ -1375,6 +1511,45 @@ export function MyAiAppsView({
         className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-4"
       >
         <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5">
+          {/* 0. Legacy Domain Migration Banner */}
+          {legacyDomainApps.length > 0 && (
+            <section
+              aria-label="旧域名迁移提醒"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-warning/45 bg-warning-soft px-4 py-3 text-warning-text"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[13px] font-semibold">
+                    检测到 {legacyDomainApps.length}{" "}
+                    款客户端配置仍在使用旧域名（将于 12 月 10
+                    日停用），建议立即迁移至新域名 {ZHUDONG_SITE_HOST}
+                  </div>
+                  {legacyDomainAppNames.length > 0 && (
+                    <div className="text-[12px] opacity-90">
+                      待迁移客户端：{legacyDomainAppNames.join("、")}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="solid"
+                size="compact"
+                disabled={migrateLegacyMutation.isPending}
+                onClick={() => void handleMigrateLegacyDomains()}
+                className="shrink-0"
+              >
+                {migrateLegacyMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                一键迁移全部至 {ZHUDONG_SITE_HOST}
+              </Button>
+            </section>
+          )}
+
           {/* 1. Horizontal Scrollable 12-App Selector Strip */}
           <section aria-label="AI 应用切换栏" className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1397,6 +1572,7 @@ export function MyAiAppsView({
               {sortedApps.map((app) => {
                 const isSelected = app.id === selectedAppId;
                 const sync = syncByApp.get(getZhudongConfigAppId(app));
+                const activeLegacy = isAppActiveLegacyDomain(sync);
                 const toolVer = app.toolName
                   ? toolVersionByName.get(app.toolName)
                   : undefined;
@@ -1446,8 +1622,15 @@ export function MyAiAppsView({
                         </span>
                         {sync?.isActive && (
                           <span
-                            title="已启用诛冬API"
-                            className="h-2 w-2 shrink-0 rounded-full bg-success shadow-[0_0_0_3px_var(--success-soft)]"
+                            title={
+                              activeLegacy ? "旧域名待迁移" : "已启用诛冬API"
+                            }
+                            className={cn(
+                              "h-2 w-2 shrink-0 rounded-full",
+                              activeLegacy
+                                ? "bg-warning shadow-[0_0_0_3px_var(--warning-soft)]"
+                                : "bg-success shadow-[0_0_0_3px_var(--success-soft)]",
+                            )}
                           />
                         )}
                       </div>
@@ -1490,9 +1673,15 @@ export function MyAiAppsView({
                         {sync?.isActive && (
                           <>
                             <span>·</span>
-                            <span className="font-medium text-action-text">
-                              诛冬生效
-                            </span>
+                            {activeLegacy ? (
+                              <span className="font-medium text-warning-text">
+                                旧域名待迁移
+                              </span>
+                            ) : (
+                              <span className="font-medium text-action-text">
+                                诛冬生效
+                              </span>
+                            )}
                           </>
                         )}
                       </div>
@@ -1524,13 +1713,23 @@ export function MyAiAppsView({
                       {selectedApp.protocol}
                     </span>
                     {currentAppSync?.isActive ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2.5 py-0.5 text-[11px] font-semibold text-success-text">
-                        <Check className="h-3 w-3" />
-                        诛冬线路生效中
-                        {currentAppSync.activeProviderName
-                          ? ` · ${currentAppSync.activeProviderName}`
-                          : ""}
-                      </span>
+                      currentAppActiveLegacy ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2.5 py-0.5 text-[11px] font-semibold text-warning-text">
+                          <AlertTriangle className="h-3 w-3" />
+                          旧域名待迁移
+                          {currentAppSync.activeProviderName
+                            ? ` · ${currentAppSync.activeProviderName}`
+                            : ""}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2.5 py-0.5 text-[11px] font-semibold text-success-text">
+                          <Check className="h-3 w-3" />
+                          诛冬线路生效中
+                          {currentAppSync.activeProviderName
+                            ? ` · ${currentAppSync.activeProviderName}`
+                            : ""}
+                        </span>
+                      )
                     ) : currentAppSync?.isOfficialActive ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] font-medium text-fg-2">
                         <Shield className="h-3 w-3" />
@@ -1716,7 +1915,9 @@ export function MyAiAppsView({
                   type="button"
                   variant="neutral"
                   size="compact"
-                  disabled={isRestartingCurrentApp}
+                  disabled={
+                    restartingAppId !== null || restartAndOpenMutation.isPending
+                  }
                   aria-busy={isRestartingCurrentApp}
                   title={`重启并打开 ${selectedApp.name}（使最新诛冬配置立即生效）`}
                   onClick={() => void handleRestartAndOpenApp()}
@@ -1816,6 +2017,21 @@ export function MyAiAppsView({
                 <span className="hidden text-fg-3 md:inline">
                   {selectedApp.endpointNote}
                 </span>
+                {currentAppActiveLegacy && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-warning/40 bg-warning-soft px-2 py-0.5 text-[11.5px] font-medium text-warning-text">
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    {currentAppLegacyEndpoint ? (
+                      <>
+                        当前实际生效旧域名：
+                        <span className="font-mono">
+                          {currentAppLegacyEndpoint}
+                        </span>
+                      </>
+                    ) : (
+                      `当前实际生效旧域名，请迁移至 ${ZHUDONG_SITE_HOST}`
+                    )}
+                  </span>
+                )}
               </div>
 
               {supportsLocalProxy && isAuthenticated && (
@@ -2037,6 +2253,10 @@ export function MyAiAppsView({
                           !usableGroupNameSet.has(token.group),
                       );
                       const isActive = isTokenActiveInCurrentApp(token);
+                      const tokenProvider = getTokenBridgedProvider(token);
+                      const isTokenLegacy = Boolean(
+                        isActive && tokenProvider?.usesLegacyDomain,
+                      );
                       const cardKey = `${selectedConfigAppId}:tok-${token.id}`;
                       const modelOptions = getModelOptionsFor(
                         selectedApp,
@@ -2081,12 +2301,18 @@ export function MyAiAppsView({
                                   推荐线路
                                 </span>
                               )}
-                              {isActive && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success-text">
-                                  <Check className="h-3 w-3" />
-                                  使用中
-                                </span>
-                              )}
+                              {isActive &&
+                                (isTokenLegacy ? (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning-text">
+                                    <AlertTriangle className="h-3 w-3" />
+                                    旧域名待迁移
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success-text">
+                                    <Check className="h-3 w-3" />
+                                    使用中
+                                  </span>
+                                ))}
                               {isDisabledToken && (
                                 <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
                                   已禁用/耗尽
@@ -2155,7 +2381,10 @@ export function MyAiAppsView({
 
                           <div className="flex flex-wrap items-center gap-2">
                             <Select
-                              value={selectedModel}
+                              disabled={modelOptions.length === 0}
+                              value={
+                                modelOptions.length > 0 ? selectedModel : ""
+                              }
                               onValueChange={(value) =>
                                 setSelectedModels((prev) => ({
                                   ...prev,
@@ -2167,7 +2396,7 @@ export function MyAiAppsView({
                                 aria-label={`为 ${token.name} 选择默认模型`}
                                 className="h-control-sm w-[195px] font-mono text-[12px]"
                               >
-                                <SelectValue />
+                                <SelectValue placeholder="该分组暂无可用模型" />
                               </SelectTrigger>
                               <SelectContent>
                                 {modelOptions.map((m) => (
@@ -2398,8 +2627,8 @@ export function MyAiAppsView({
                 </span>
                 <Input
                   type="number"
-                  min="1"
-                  step="1"
+                  min="0.01"
+                  step="any"
                   value={newTokenBudgetCny}
                   onChange={(e) => setNewTokenBudgetCny(e.target.value)}
                 />
@@ -2532,12 +2761,18 @@ export function MyAiAppsView({
                       badgeClassName="bg-surface"
                     />
                     <div>
-                      <div className="text-body font-semibold text-fg-1">
-                        {app.name}
+                      <div className="flex flex-wrap items-center gap-1.5 text-body font-semibold text-fg-1">
+                        <span>{app.name}</span>
+                        {bothDshBatchSelected &&
+                          (app.id === "dsh" || app.id === "dsh-desktop") && (
+                            <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] font-medium text-fg-2">
+                              与 DSH Desktop / DeepSeek 共用 ~/.dsh 配置
+                            </span>
+                          )}
                       </div>
                       <div className="font-mono text-[11px] text-fg-3">
                         默认模型：{batchModel}
-                        {app.id === "dsh-desktop"
+                        {!bothDshBatchSelected && app.id === "dsh-desktop"
                           ? "（与 DeepSeek 桌面端共享配置）"
                           : ""}
                       </div>
@@ -2549,12 +2784,16 @@ export function MyAiAppsView({
                       value={String(
                         batchTokenByApp[app.id] ?? enabledTokens[0]?.id ?? "",
                       )}
-                      onValueChange={(value) =>
-                        setBatchTokenByApp((prev) => ({
-                          ...prev,
-                          [app.id]: Number(value),
-                        }))
-                      }
+                      onValueChange={(value) => {
+                        const nextTokenId = Number(value);
+                        setBatchTokenByApp((prev) => {
+                          const next = { ...prev, [app.id]: nextTokenId };
+                          for (const linkedId of getLinkedBatchApps(app.id)) {
+                            next[linkedId] = nextTokenId;
+                          }
+                          return next;
+                        });
+                      }}
                     >
                       <SelectTrigger className="h-control-sm w-[200px] text-[12px]">
                         <SelectValue placeholder="选择密钥" />
@@ -2574,7 +2813,9 @@ export function MyAiAppsView({
           </div>
           <DialogFooter>
             <span className="me-auto text-caption text-fg-3">
-              已选择 {batchSelectedApps.length} 款应用
+              {batchUniqueConfigCount < batchSelectedApps.length
+                ? `已选择 ${batchSelectedApps.length} 款应用（将写入 ${batchUniqueConfigCount} 份配置）`
+                : `已选择 ${batchSelectedApps.length} 款应用`}
             </span>
             <Button
               type="button"

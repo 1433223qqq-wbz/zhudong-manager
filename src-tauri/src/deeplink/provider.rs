@@ -17,6 +17,61 @@ use crate::AppType;
 use serde_json::json;
 use std::str::FromStr;
 
+fn rewrite_legacy_zhudong_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return trimmed.to_string();
+    }
+    if parsed
+        .host_str()
+        .is_some_and(crate::zhudong::types::is_legacy_zhudong_host)
+        && parsed.set_host(Some("zdai.xyz")).is_ok()
+    {
+        let rewritten = parsed.to_string();
+        if !trimmed.ends_with('/')
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+        {
+            return rewritten.trim_end_matches('/').to_string();
+        }
+        return rewritten;
+    }
+    trimmed.to_string()
+}
+
+fn rewrite_legacy_zhudong_request_urls(request: &mut DeepLinkImportRequest) {
+    if let Some(endpoint_str) = request.endpoint.as_ref() {
+        let rewritten = endpoint_str
+            .split(',')
+            .map(rewrite_legacy_zhudong_endpoint)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !rewritten.is_empty() {
+            request.endpoint = Some(rewritten);
+        }
+    }
+    if let Some(homepage) = request.homepage.as_ref() {
+        let rewritten = rewrite_legacy_zhudong_endpoint(homepage);
+        if !rewritten.is_empty() {
+            request.homepage = Some(rewritten);
+        }
+    }
+    if let Some(usage_base_url) = request.usage_base_url.as_ref() {
+        let rewritten = rewrite_legacy_zhudong_endpoint(usage_base_url);
+        if !rewritten.is_empty() {
+            request.usage_base_url = Some(rewritten);
+        }
+    }
+}
+
 /// Import a provider from a deep link request
 ///
 /// This function:
@@ -39,6 +94,7 @@ pub fn import_provider_from_deeplink(
 
     // Step 1: Merge config file if provided (v3.8+)
     let mut merged_request = parse_and_merge_config(&request)?;
+    rewrite_legacy_zhudong_request_urls(&mut merged_request);
 
     // Extract required fields (now as Option)
     let app_str = merged_request
@@ -1391,12 +1447,13 @@ fn decode_link_config(
 pub fn parse_and_merge_config(
     request: &DeepLinkImportRequest,
 ) -> Result<DeepLinkImportRequest, AppError> {
-    let Some(config_value) = decode_link_config(request)? else {
-        return Ok(request.clone());
-    };
-
-    // Extract values from config based on app type and merge with URL params
     let mut merged = request.clone();
+    let Some(config_value) = decode_link_config(request)? else {
+        if request.resource == "provider" {
+            rewrite_legacy_zhudong_request_urls(&mut merged);
+        }
+        return Ok(merged);
+    };
 
     // MCP, Skill and other resource types don't need config merging
     if request.resource != "provider" {
@@ -1421,6 +1478,7 @@ pub fn parse_and_merge_config(
         }
         "" => {
             // No app specified, skip merging
+            rewrite_legacy_zhudong_request_urls(&mut merged);
             return Ok(merged);
         }
         _ => {
@@ -1431,6 +1489,7 @@ pub fn parse_and_merge_config(
         }
     }
 
+    rewrite_legacy_zhudong_request_urls(&mut merged);
     Ok(merged)
 }
 
@@ -2121,5 +2180,35 @@ mod tests {
         let merged = parse_and_merge_config(&request).expect("zcode config merge should succeed");
         assert_eq!(merged.endpoint.as_deref(), Some("https://zcode.example/v1"));
         assert_eq!(merged.api_key.as_deref(), Some("sk-zcode"));
+    }
+
+    #[test]
+    fn parse_and_merge_config_rewrites_legacy_zhudong_endpoints() {
+        let request = DeepLinkImportRequest {
+            version: "v1".to_string(),
+            resource: "provider".to_string(),
+            app: Some("claude".to_string()),
+            name: Some("Zhudong".to_string()),
+            endpoint: Some("https://zzz.wbzai.cn,https://ZZZ.WBZAI.CN/v1".to_string()),
+            homepage: Some("https://zzz.wbzai.cn".to_string()),
+            usage_base_url: Some("https://zzz.wbzai.cn/v1".to_string()),
+            api_key: Some("sk-test".to_string()),
+            ..Default::default()
+        };
+
+        let merged = parse_and_merge_config(&request).expect("legacy zhudong link should parse");
+        assert_eq!(
+            merged.endpoint.as_deref(),
+            Some("https://zdai.xyz,https://zdai.xyz/v1")
+        );
+        assert_eq!(merged.homepage.as_deref(), Some("https://zdai.xyz"));
+        assert_eq!(
+            merged.usage_base_url.as_deref(),
+            Some("https://zdai.xyz/v1")
+        );
+        assert_eq!(
+            rewrite_legacy_zhudong_endpoint("https://other.example.com/v1"),
+            "https://other.example.com/v1"
+        );
     }
 }

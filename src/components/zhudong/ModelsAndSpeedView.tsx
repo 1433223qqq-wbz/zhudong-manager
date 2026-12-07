@@ -86,7 +86,7 @@ function guessTargetAppForVendor(vendor: string): AppId {
   if (vendor === "DeepSeek") return "dsh";
   if (vendor === "Moonshot Kimi") return "kimi";
   if (vendor === "Google") return "gemini";
-  if (vendor === "xAI") return "grokbuild";
+  if (vendor === "xAI") return "opencode";
   return "opencode";
 }
 
@@ -376,14 +376,22 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     const runId = ++speedTestRunIdRef.current;
     speedTestingRef.current = true;
     try {
-      const firstEnabledToken = tokensQuery.data?.items.find(
+      const enabledTokens = (tokensQuery.data?.items ?? []).filter(
         (t) => t.status === 1 && Boolean(t.key),
       );
+      const usableGroupNames = new Set(groups.map((g) => g.name));
+      const firstEnabledToken =
+        (hasLiveGroupFilter && usableGroupNames.size > 0
+          ? enabledTokens.find(
+              (t) => Boolean(t.group) && usableGroupNames.has(t.group),
+            )
+          : undefined) ?? enabledTokens[0];
       const shouldProbeKey =
         session?.authMode === "api_key" ||
         (Boolean(session?.authenticated) && Boolean(firstEnabledToken?.key));
       let probeKeyArg =
         session?.authMode === "api_key" ? undefined : firstEnabledToken?.key;
+      let revealError: string | undefined;
       if (
         probeKeyArg &&
         (probeKeyArg.includes("*") || probeKeyArg.includes("•")) &&
@@ -392,14 +400,24 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       ) {
         try {
           probeKeyArg = await zhudongApi.revealTokenKey(firstEnabledToken.id);
-        } catch {
-          // 保留原值交由 probeApiKey 返回明确错误提示
+          if (
+            !probeKeyArg ||
+            probeKeyArg.includes("*") ||
+            probeKeyArg.includes("•")
+          ) {
+            revealError = "未能获取完整明文密钥，无法执行密钥探测";
+            probeKeyArg = undefined;
+          }
+        } catch (error) {
+          revealError =
+            extractErrorMessage(error) || "获取明文密钥失败，无法执行密钥探测";
+          probeKeyArg = undefined;
         }
       }
 
       const [statusRes, probeRes] = await Promise.allSettled([
         siteStatusQuery.refetch(),
-        shouldProbeKey
+        shouldProbeKey && !revealError
           ? probeMutation.mutateAsync(probeKeyArg)
           : Promise.resolve(null),
       ]);
@@ -420,8 +438,9 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       const siteLatency = reachable ? (statusData?.latencyMs ?? null) : null;
       const errorMsg = statusData?.error || statusError;
       const keyRes = probeRes.status === "fulfilled" ? probeRes.value : null;
-      const keyProbeError =
-        shouldProbeKey && !keyRes?.valid
+      const keyProbeError = revealError
+        ? revealError
+        : shouldProbeKey && !keyRes?.valid
           ? probeRes.status === "rejected"
             ? extractErrorMessage(probeRes.reason) || "API Key 探测请求失败"
             : keyRes?.message || "当前 API Key 鉴权未通过或不可用"

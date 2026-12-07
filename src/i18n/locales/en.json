@@ -4182,8 +4182,8 @@
   },
   "backgroundTask": {
     "updateCheckFailed": {
-      "title": "Couldn't check for CC Switch updates",
-      "description": "At startup Zhudong AI Manager contacts zzz.wbzai.cn to look for a new version, and this time it failed: {{detail}}. Nothing else is affected; if your network or firewall blocks it, you can ignore this."
+      "title": "Couldn't check for Zhudong AI Manager updates",
+      "description": "At startup Zhudong AI Manager contacts zdai.xyz to look for a new version, and this time it failed: {{detail}}. Nothing else is affected; if your network or firewall blocks it, you can ignore this."
     },
     "modelsDevSyncFailed": {
       "title": "Couldn't sync model pricing",
@@ -4582,7 +4582,15 @@
       "qoder": "One-click install (official standalone installer, no npm required)",
       "qodercn": "One-click install (official standalone installer, China edition; no npm required)"
     },
-    "checkUpdateFailed": "Failed to check for tool updates. Please try again later."
+    "checkUpdateFailed": "Failed to check for tool updates. Please try again later.",
+    "progress": {
+      "uninstalling": "Uninstalling",
+      "upgrading": "Upgrading",
+      "installing": "Downloading & installing",
+      "queued": "Queued",
+      "processing": "Processing...",
+      "preparing": "Preparing..."
+    }
   },
   "appPage": {
     "moreActions": "More actions for {{name}}",

@@ -15,9 +15,9 @@ Only the latest release of **Zhudong AI Manager (诛冬AI管家)** receives secu
 
 ## Threat Model / 威胁模型
 
-Zhudong AI Manager is a local desktop application. It manages configuration files for AI coding CLIs on the user's own machine and connects to the Zhudong API gateway (`https://zzz.wbzai.cn`) for optional account authentication, token/quota management, and signed client updates. There is no multi-user privilege separation from the local OS user who runs it.
+Zhudong AI Manager is a local desktop application. It manages configuration files for AI coding CLIs on the user's own machine and connects to the Zhudong API gateway (`https://zdai.xyz`) for optional account authentication, token/quota management, and signed client updates. There is no multi-user privilege separation from the local OS user who runs it.
 
-诛冬AI管家是一个本地桌面应用，用于管理本机上各 AI 编程 CLI 的配置文件，并对接诛冬 API 网关（`https://zzz.wbzai.cn`）提供可选的账户登录、密钥与额度管理以及签名客户端更新。本应用与运行它的本地系统用户之间不存在权限隔离。
+诛冬AI管家是一个本地桌面应用，用于管理本机上各 AI 编程 CLI 的配置文件，并对接诛冬 API 网关（`https://zdai.xyz`）提供可选的账户登录、密钥与额度管理以及签名客户端更新。本应用与运行它的本地系统用户之间不存在权限隔离。
 
 It also runs a **local HTTP proxy** whose listen address and port are user-configurable and **may be bound to a non-loopback interface**. Requests arriving at that listener are untrusted input and are in scope — see Scope below.
 
@@ -79,7 +79,7 @@ Inputs that genuinely cross a trust boundary:
 - Remote data rendered or acted upon by the renderer (model pricing, avatars) / 渲染进程展示或据以行动的远程数据（模型定价、头像）
 - Live config files on disk that a third party can write / 磁盘上可被第三方写入的 live 配置文件
 - Any path by which credentials (API keys, access tokens, session cookies) reach logs, telemetry, or shared config snippets / 凭据（API Key、Access Token、会话 Cookie）进入日志、遥测或共享配置片段的任何路径
-- The build, release, signing, and updater pipeline (`https://zzz.wbzai.cn`) / 构建、发布、签名与更新链路（`https://zzz.wbzai.cn`）
+- The build, release, signing, and updater pipeline (`https://zdai.xyz`) / 构建、发布、签名与更新链路（`https://zdai.xyz`）
 
 ### Out of scope / 不在范围内
 
@@ -157,6 +157,6 @@ Severity is scored with CVSS (v3.1 or v4.0), and the vector will reflect any req
 
 ## Security Updates / 安全更新
 
-Security fixes are released as patch versions and announced via [GitHub Releases](https://github.com/1433223qqq-wbz/zhudong-manager/releases) and the official portal [https://zzz.wbzai.cn](https://zzz.wbzai.cn). We recommend always updating to the latest version.
+Security fixes are released as patch versions and announced via [GitHub Releases](https://github.com/1433223qqq-wbz/zhudong-manager/releases) and the official portal [https://zdai.xyz](https://zdai.xyz). We recommend always updating to the latest version.
 
-安全修复通过补丁版本发布，并通过 [GitHub Releases](https://github.com/1433223qqq-wbz/zhudong-manager/releases) 及官方网站 [https://zzz.wbzai.cn](https://zzz.wbzai.cn) 发布更新。建议始终更新到最新版本。
+安全修复通过补丁版本发布，并通过 [GitHub Releases](https://github.com/1433223qqq-wbz/zhudong-manager/releases) 及官方网站 [https://zdai.xyz](https://zdai.xyz) 发布更新。建议始终更新到最新版本。

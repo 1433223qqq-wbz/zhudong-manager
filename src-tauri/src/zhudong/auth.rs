@@ -67,7 +67,7 @@ fn is_allowed_login_https_url(url: &url::Url, allowed_host: &str) -> bool {
     if !allowed.is_empty() && host == allowed {
         return true;
     }
-    if host == "wbzai.cn" || host.ends_with(".wbzai.cn") {
+    if host == "zdai.xyz" || host.ends_with(".zdai.xyz") {
         return true;
     }
     if host == "cloudflare.com"
@@ -93,7 +93,7 @@ fn is_allowed_login_https_url(url: &url::Url, allowed_host: &str) -> bool {
     )
 }
 
-/// RFC 6265 域名后缀匹配（剥离 Cookie 域名前导 `.`，兼容 macOS WKWebView 返回 `.zzz.wbzai.cn` / `.wbzai.cn`）
+/// RFC 6265 域名后缀匹配（剥离 Cookie 域名前导 `.`，兼容 macOS WKWebView 返回 `.zdai.xyz` / `.sub.zdai.xyz`）
 pub(crate) fn cookie_domain_matches(cookie_domain: Option<&str>, target_host: &str) -> bool {
     let Some(raw_domain) = cookie_domain else {
         return false;
@@ -119,6 +119,9 @@ pub(crate) fn cookie_domain_matches(cookie_domain: Option<&str>, target_host: &s
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host.as_str());
     if host_unwrapped.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if !dom.contains('.') {
         return false;
     }
     host.ends_with(&format!(".{dom}"))
@@ -335,15 +338,19 @@ async fn ensure_web_session_auth(
     force_refresh: bool,
     failed_access_token: Option<&str>,
 ) -> Result<ZhudongAuth, String> {
-    if !force_refresh {
-        if let Some(cache) = state.get_web_token_cache(expected_generation) {
-            if cache.bearer_refresh_unsupported {
-                return Ok(ZhudongAuth::WebSession {
+    if let Some(cache) = state.get_web_token_cache(expected_generation) {
+        if cache.bearer_refresh_unsupported {
+            return if force_refresh {
+                Err("网页登录会话已失效，请重新登录诛冬API".to_string())
+            } else {
+                Ok(ZhudongAuth::WebSession {
                     cookie,
                     access_token: None,
                     user_id,
-                });
-            }
+                })
+            };
+        }
+        if !force_refresh {
             if let Some(token) = cache.access_token {
                 let now = chrono::Utc::now().timestamp();
                 if cache
@@ -368,12 +375,16 @@ async fn ensure_web_session_auth(
     // 持锁二次检查：若并发请求中已有同伴刚完成刷新，直接复用新鲜 Bearer Token，绝不重复消费 Refresh Cookie
     let cached_before = state.get_web_token_cache(expected_generation);
     if let Some(ref cache) = cached_before {
-        if cache.bearer_refresh_unsupported && !force_refresh {
-            return Ok(ZhudongAuth::WebSession {
-                cookie,
-                access_token: None,
-                user_id,
-            });
+        if cache.bearer_refresh_unsupported {
+            return if force_refresh {
+                Err("网页登录会话已失效，请重新登录诛冬API".to_string())
+            } else {
+                Ok(ZhudongAuth::WebSession {
+                    cookie,
+                    access_token: None,
+                    user_id,
+                })
+            };
         }
         if let Some(ref token) = cache.access_token {
             let now = chrono::Utc::now().timestamp();
@@ -428,11 +439,15 @@ async fn ensure_web_session_auth(
         }
         WebAuthRefreshResult::Unsupported => {
             state.set_web_token_cache(expected_generation, None, None, None, true);
-            Ok(ZhudongAuth::WebSession {
-                cookie: latest_cookie,
-                access_token: None,
-                user_id,
-            })
+            if force_refresh {
+                Err("网页登录会话已失效，请重新登录诛冬API".to_string())
+            } else {
+                Ok(ZhudongAuth::WebSession {
+                    cookie: latest_cookie,
+                    access_token: None,
+                    user_id,
+                })
+            }
         }
         WebAuthRefreshResult::Unauthorized => {
             state.clear_web_token_cache();
@@ -573,10 +588,26 @@ pub fn emit_auth_changed(app: &AppHandle, snapshot: &ZhudongSessionSnapshot) {
 }
 
 fn cancel_login_poll_and_close_window(app: &AppHandle, state: &ZhudongState) {
-    state.login_poll_generation.fetch_add(1, Ordering::SeqCst);
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let cancel_gen = state.login_poll_generation.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(webview) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
-        let _ = webview.clear_all_browsing_data();
-        let _ = webview.close();
+        let _ = webview.hide();
+        #[cfg(target_os = "macos")]
+        {
+            // macOS 登录窗使用 incognito nonPersistentDataStore，直接关闭即自动销毁且绝不触碰主窗口存储
+            let _ = webview.close();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = webview.clear_all_browsing_data();
+            let poll_gen = state.login_poll_generation.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if poll_gen.load(Ordering::SeqCst) == cancel_gen {
+                    let _ = webview.close();
+                }
+            });
+        }
     }
 }
 
@@ -650,6 +681,9 @@ pub async fn open_login_window(
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| is_allowed_login_nav_url(url, &allowed_host))
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+
+        #[cfg(target_os = "macos")]
+        let builder = builder.incognito(true);
 
         #[cfg(not(target_os = "macos"))]
         let builder = if let Some(profile_dir) = _login_profile_dir {
@@ -955,10 +989,14 @@ async fn poll_login_window(
                 );
                 emit_auth_changed(&app, &snapshot);
                 let _ = app.emit(WEB_LOGIN_COMPLETED_EVENT, &snapshot);
-                // 先瞬间隐藏窗口提升体验，再清理 WebView2 残留登录 Cookie，避免下次切换账号自动回登旧号
+                // 先瞬间隐藏窗口提升体验；非 macOS 清理独立数据目录残留 Cookie，避免下次切换账号自动回登旧号
+                // （macOS 使用 incognito nonPersistentDataStore，关闭窗口即自动销毁且绝不触碰主窗口存储）
                 let _ = webview.hide();
-                let _ = webview.clear_all_browsing_data();
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = webview.clear_all_browsing_data();
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
                 let _ = webview.close();
                 return;
             }
@@ -1382,10 +1420,10 @@ mod tests {
             "about:blank",
             "about:srcdoc",
             "blob:https://challenges.cloudflare.com/abc-123",
-            "blob:https://zzz.wbzai.cn/frame-1",
-            "https://zzz.wbzai.cn/sign-in",
-            "https://sub.wbzai.cn/oauth",
-            "https://wbzai.cn/",
+            "blob:https://zdai.xyz/frame-1",
+            "https://zdai.xyz/sign-in",
+            "https://sub.zdai.xyz/oauth",
+            "https://zdai.xyz/",
             "https://custom.example.com/login",
             "https://challenges.cloudflare.com/turnstile/v0",
             "https://cdn.cloudflare.com/script.js",
@@ -1410,20 +1448,20 @@ mod tests {
         for bad in [
             "about:settings",
             "blob:https://evil.example.com/phish",
-            "blob:http://zzz.wbzai.cn/frame",
-            "http://zzz.wbzai.cn/sign-in",
+            "blob:http://zdai.xyz/frame",
+            "http://zdai.xyz/sign-in",
             "file:///etc/passwd",
             "javascript:alert(1)",
             "data:text/html,<h1>hi</h1>",
             "https://evil.example.com/phish",
-            "https://evilwbzai.cn/sign-in",
+            "https://evilzdai.xyz/sign-in",
             "https://evilcloudflare.com/turnstile",
             "https://evil.github.com/login",
             "https://127.0.0.1/admin",
         ] {
             let parsed = url::Url::parse(bad).unwrap();
             assert!(
-                !is_allowed_login_nav_url(&parsed, "zzz.wbzai.cn"),
+                !is_allowed_login_nav_url(&parsed, "zdai.xyz"),
                 "must block {bad}"
             );
         }
@@ -1431,23 +1469,59 @@ mod tests {
 
     #[test]
     fn cookie_domain_matches_rfc6265_suffixes_and_rejects_spoofs() {
-        assert!(cookie_domain_matches(Some("zzz.wbzai.cn"), "zzz.wbzai.cn"));
-        assert!(cookie_domain_matches(Some(".zzz.wbzai.cn"), "zzz.wbzai.cn"));
-        assert!(cookie_domain_matches(Some(".wbzai.cn"), "zzz.wbzai.cn"));
-        assert!(cookie_domain_matches(Some("wbzai.cn"), "ZZZ.WBZAI.CN"));
-        assert!(!cookie_domain_matches(Some("wbzai.cn"), "evilwbzai.cn"));
-        assert!(!cookie_domain_matches(
-            Some("sub.zzz.wbzai.cn"),
-            "zzz.wbzai.cn"
-        ));
+        assert!(cookie_domain_matches(Some("zdai.xyz"), "zdai.xyz"));
+        assert!(cookie_domain_matches(Some(".zdai.xyz"), "zdai.xyz"));
+        assert!(cookie_domain_matches(Some(".zdai.xyz"), "sub.zdai.xyz"));
+        assert!(cookie_domain_matches(Some("zdai.xyz"), "SUB.ZDAI.XYZ"));
+        assert!(!cookie_domain_matches(Some("zdai.xyz"), "evilzdai.xyz"));
+        assert!(!cookie_domain_matches(Some(".xyz"), "zdai.xyz"));
+        assert!(!cookie_domain_matches(Some("xyz"), "zdai.xyz"));
+        assert!(!cookie_domain_matches(Some("sub.zdai.xyz"), "zdai.xyz"));
         assert!(!cookie_domain_matches(
             Some("other.example.com"),
-            "zzz.wbzai.cn"
+            "zdai.xyz"
         ));
-        assert!(!cookie_domain_matches(Some("."), "zzz.wbzai.cn"));
-        assert!(!cookie_domain_matches(None, "zzz.wbzai.cn"));
+        assert!(!cookie_domain_matches(Some("."), "zdai.xyz"));
+        assert!(!cookie_domain_matches(None, "zdai.xyz"));
         assert!(cookie_domain_matches(Some("127.0.0.1"), "127.0.0.1"));
         assert!(!cookie_domain_matches(Some(".0.0.1"), "127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn ensure_web_session_auth_short_circuits_force_refresh_when_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ZhudongState::new(dir.path().to_path_buf());
+        let session_gen = state.current_session_generation();
+        state.set_web_token_cache(session_gen, None, None, None, true);
+
+        let auth = ensure_web_session_auth(
+            &state,
+            "https://zdai.xyz",
+            500_000,
+            Some(1),
+            "session=abc".into(),
+            session_gen,
+            false,
+            None,
+        )
+        .await
+        .expect("non-forced call should fall back to legacy cookie session");
+        assert!(auth.is_web_session());
+        assert_eq!(auth.web_access_token(), None);
+
+        let err = ensure_web_session_auth(
+            &state,
+            "https://zdai.xyz",
+            500_000,
+            Some(1),
+            "session=abc".into(),
+            session_gen,
+            true,
+            None,
+        )
+        .await
+        .expect_err("forced refresh when unsupported must return session-expired immediately");
+        assert!(err.contains("失效"));
     }
 
     #[test]

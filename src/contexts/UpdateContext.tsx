@@ -170,7 +170,6 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const result = await checkForUpdate({ timeout: 30000 });
-        lastCheckedAtRef.current = Date.now();
 
         if (result.status === "available") {
           setHasUpdate(true);
@@ -193,6 +192,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         setError(extractErrorMessage(err) || "检查更新失败");
         throw err; // 抛出错误让调用方处理
       } finally {
+        lastCheckedAtRef.current = Date.now();
         checkInFlightRef.current = null;
         setIsChecking(false);
       }

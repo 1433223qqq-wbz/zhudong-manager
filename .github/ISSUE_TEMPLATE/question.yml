@@ -10,8 +10,8 @@ body:
       label: Self Checks / 自检
       options:
         - label: |
-            I have read the [README](https://github.com/1433223qqq-wbz/zhudong-manager#readme) and [official docs](https://zzz.wbzai.cn).
-            我已阅读 [README 说明](https://github.com/1433223qqq-wbz/zhudong-manager#快速上手) 与[官方文档](https://zzz.wbzai.cn)。
+            I have read the [README](https://github.com/1433223qqq-wbz/zhudong-manager#readme) and [official docs](https://zdai.xyz).
+            我已阅读 [README 说明](https://github.com/1433223qqq-wbz/zhudong-manager#快速上手) 与[官方文档](https://zdai.xyz)。
           required: true
         - label: |
             I have searched for [existing issues](https://github.com/1433223qqq-wbz/zhudong-manager/issues), including closed ones.
@@ -83,6 +83,6 @@ body:
       description: |
         OS, Zhudong AI Manager version, and any relevant details.
         操作系统、诛冬AI管家版本及其他相关信息。
-      placeholder: "e.g. Windows 11, Zhudong AI Manager 0.1.6"
+      placeholder: "e.g. Windows 11, Zhudong AI Manager 0.1.18"
     validations:
       required: false

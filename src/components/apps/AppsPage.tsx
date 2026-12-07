@@ -344,7 +344,7 @@ interface DesktopInstallerController {
   isDetectingDesktopClients?: boolean;
   openingApp?: string | null;
   onRestartAndOpen?: (app: ZhudongDesktopInstallerAppId) => Promise<void>;
-  onRefreshDesktopClients?: () => Promise<void>;
+  onRefreshDesktopClients?: () => Promise<ZhudongDesktopClientsStatus | void>;
   labels?: Partial<DesktopInstallerLabels>;
 }
 
@@ -870,10 +870,7 @@ export function AppsPage({
           featured: true,
           installed: desktopInstaller?.isDetectingDesktopClients
             ? null
-            : Boolean(
-                desktopInstaller?.desktopClients?.workbuddy ||
-                  workbuddyStatus?.exists,
-              ),
+            : Boolean(desktopInstaller?.desktopClients?.workbuddy),
           busy: workbuddyInstallerBusy,
           progress: workbuddyInstallerProgress,
         },
@@ -1054,7 +1051,7 @@ export function AppsPage({
               )}
               {workbuddyInstallerBusy
                 ? installerLabels.downloading
-                : workbuddyStatus?.exists
+                : desktopInstaller?.desktopClients?.workbuddy
                   ? installerLabels.redownloadInstaller
                   : installerLabels.downloadInstaller}
             </Button>
@@ -1224,7 +1221,15 @@ export function AppsPage({
                 checkingUpdatesRef.current = true;
                 setIsCheckingUpdates(true);
                 try {
-                  const [summary, clientHasUpdate] = await Promise.all([
+                  const [
+                    summary,
+                    clientHasUpdate,
+                    ,
+                    desktopStatusRes,
+                    ,
+                    ,
+                    refreshedDesktopClients,
+                  ] = await Promise.all([
                     tools.checkForUpdates(),
                     onCheckClientUpdate
                       ? onCheckClientUpdate().catch(() => false)
@@ -1237,7 +1242,7 @@ export function AppsPage({
                       ? desktopInstaller
                           .onRefreshDesktopClients()
                           .catch(() => undefined)
-                      : Promise.resolve(),
+                      : Promise.resolve(undefined),
                   ]);
                   if (!mountedRef.current) return;
                   if (clientHasUpdate) {
@@ -1245,13 +1250,32 @@ export function AppsPage({
                       closeButton: true,
                     });
                   }
+                  const latestDesktopClients =
+                    refreshedDesktopClients ?? desktopInstaller?.desktopClients;
+                  const latestClaudeDesktopInstalled = Boolean(
+                    latestDesktopClients?.claudeDesktop ||
+                      desktopStatusRes?.data?.installed ||
+                      desktopStatus?.installed,
+                  );
+                  const installedDesktopCount = showDesktopInstallers
+                    ? [
+                        Boolean(latestDesktopClients?.workbuddy),
+                        Boolean(latestDesktopClients?.dsh),
+                        Boolean(latestDesktopClients?.dshDesktop),
+                        Boolean(latestDesktopClients?.codex),
+                        Boolean(latestDesktopClients?.kimi),
+                        Boolean(latestDesktopClients?.opencode),
+                        latestClaudeDesktopInstalled,
+                      ].filter(Boolean).length
+                    : 0;
+                  const effectiveInstalledCount = Math.max(
+                    summary.installedCount,
+                    installedDesktopCount,
+                  );
                   if (summary.probeFailed) {
-                    toast.error(
-                      t("appsPage.checkUpdateFailed", {
-                        defaultValue: "检查工具更新失败，请稍后重试",
-                      }),
-                      { closeButton: true },
-                    );
+                    toast.error(t("appsPage.checkUpdateFailed"), {
+                      closeButton: true,
+                    });
                   } else if (summary.updatableCount > 0) {
                     toast.info(
                       t("appsPage.checkUpdatesFound", {
@@ -1259,10 +1283,10 @@ export function AppsPage({
                       }),
                       { closeButton: true },
                     );
-                  } else if (summary.installedCount > 0) {
+                  } else if (effectiveInstalledCount > 0) {
                     toast.success(
                       t("appsPage.checkUpdatesUpToDate", {
-                        count: summary.installedCount,
+                        count: effectiveInstalledCount,
                       }),
                       { closeButton: true },
                     );
@@ -1274,12 +1298,9 @@ export function AppsPage({
                 } catch (error) {
                   console.error("[AppsPage] Failed to check updates", error);
                   if (mountedRef.current) {
-                    toast.error(
-                      t("appsPage.checkUpdateFailed", {
-                        defaultValue: "检查工具更新失败，请稍后重试",
-                      }),
-                      { closeButton: true },
-                    );
+                    toast.error(t("appsPage.checkUpdateFailed"), {
+                      closeButton: true,
+                    });
                   }
                 } finally {
                   checkingUpdatesRef.current = false;
@@ -1992,10 +2013,10 @@ function ToolRow({
       : undefined;
   const progressActionLabel =
     busyAction === "uninstall"
-      ? "正在卸载"
+      ? t("appsPage.progress.uninstalling")
       : busyAction === "update"
-        ? "正在升级"
-        : "正在下载安装";
+        ? t("appsPage.progress.upgrading")
+        : t("appsPage.progress.installing");
   const progressBar = isBusy ? (
     <div className="space-y-1.5 rounded-control border border-border bg-subtle px-3 py-2">
       <div className="flex items-center justify-between gap-2 text-caption">
@@ -2007,10 +2028,10 @@ function ToolRow({
         ) : (
           <span className="text-fg-3">
             {progress?.stage === "queued"
-              ? "排队中"
+              ? t("appsPage.progress.queued")
               : progress?.stage === "running"
-                ? "处理中..."
-                : "准备中..."}
+                ? t("appsPage.progress.processing")
+                : t("appsPage.progress.preparing")}
           </span>
         )}
       </div>

@@ -34,7 +34,10 @@ import {
   getSessionBalanceCny,
   type ZhudongDesktopInstallerAppId,
 } from "@/lib/api/zhudong";
-import { ZHUDONG_APP_MAP } from "@/config/zhudongCatalog";
+import {
+  ZHUDONG_APP_MAP,
+  type ZhudongManagedAppId,
+} from "@/config/zhudongCatalog";
 import { useUpdate } from "@/contexts/UpdateContext";
 import { getCurrentVersion } from "@/lib/updater";
 import {
@@ -212,7 +215,8 @@ function ZhudongAppsPageWithInstallers({
   );
 
   const handleRefreshDesktopClients = useCallback(async () => {
-    await desktopClientsQuery.refetch();
+    const res = await desktopClientsQuery.refetch();
+    return res.data;
   }, [desktopClientsQuery]);
 
   return (
@@ -238,7 +242,7 @@ interface ZhudongShellProps {
   envBanner?: ReactNode;
   externalNavRequest?: {
     page?: ZhudongPage;
-    app?: AppId;
+    app?: ZhudongManagedAppId;
     nonce: number;
   } | null;
   onExternalNavHandled?: () => void;
@@ -291,7 +295,7 @@ export function ZhudongShell({
 
   const [page, setPage] = useState<ZhudongPage>(readInitialPage);
   const [focusRequest, setFocusRequest] = useState<{
-    app: AppId;
+    app: ZhudongManagedAppId;
     nonce: number;
   } | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -570,9 +574,9 @@ export function ZhudongShell({
     onSwitchToExpert(options);
   };
 
-  const handleJumpToApp = (appId: AppId) => {
+  const handleJumpToApp = (appId: ZhudongManagedAppId) => {
     if (!ZHUDONG_APP_MAP[appId]) {
-      handleSwitchToExpert({ app: appId });
+      handleSwitchToExpert({ app: appId as AppId });
       return;
     }
     if (navBlocked) {

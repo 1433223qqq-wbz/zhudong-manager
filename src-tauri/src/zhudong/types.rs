@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// 默认诛冬API 站点根地址
-pub const DEFAULT_BASE_URL: &str = "https://zzz.wbzai.cn";
+pub const DEFAULT_BASE_URL: &str = "https://zdai.xyz";
+/// 历史已迁移的旧站点主机名（仅用于自动迁移与旧配置识别）
+pub const LEGACY_ZHUDONG_HOSTS: &[&str] = &["zzz.wbzai.cn"];
 /// 默认每 ¥1 对应的配额数（new-api `quota_per_unit`）
 pub const DEFAULT_QUOTA_PER_UNIT: i64 = 500_000;
 /// 网页安全登录弹窗的 Tauri 窗口标签（必须在 lib.rs 中豁免退出与状态持久化）
@@ -92,11 +94,11 @@ impl Default for ZhudongSiteStatus {
             system_name: "诛冬API".to_string(),
             version: String::new(),
             email_verification: true,
-            turnstile_check: true,
+            turnstile_check: false,
             quota_per_unit: DEFAULT_QUOTA_PER_UNIT,
             display_in_currency: true,
             enable_online_topup: true,
-            top_up_link: format!("{DEFAULT_BASE_URL}/wallet"),
+            top_up_link: format!("{DEFAULT_BASE_URL}/console/topup"),
             server_address: DEFAULT_BASE_URL.to_string(),
         }
     }
@@ -352,6 +354,8 @@ pub struct ZhudongAppSyncStatus {
     pub active_provider_name: Option<String>,
     pub is_official_active: bool,
     pub zhudong_providers: Vec<ZhudongBridgedProvider>,
+    #[serde(default)]
+    pub has_legacy_domain: bool,
 }
 
 /// 某个应用下由诛冬桥接的供应商条目
@@ -364,6 +368,22 @@ pub struct ZhudongBridgedProvider {
     pub is_active: bool,
     pub in_live_config: bool,
     pub api_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub uses_legacy_domain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// 历史旧域名供应商迁移结果报告
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongLegacyMigrationReport {
+    pub migrated_count: usize,
+    pub failed_count: usize,
+    pub migrated_apps: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 /// 向目标 AI 应用一键注入/更新诛冬供应商入参
@@ -515,7 +535,41 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// 规范化站点根地址：去除末尾斜杠与 `/v1`，严格要求 `https://` 且禁止内网/回环/凭据/查询参数。
+/// 判断主机名是否属于已退役的诛冬历史域名（去空白、去末尾 `.`、忽略大小写）
+pub fn is_legacy_zhudong_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    LEGACY_ZHUDONG_HOSTS
+        .iter()
+        .any(|legacy| *legacy == normalized)
+}
+
+/// 判断主机名是否属于已知诛冬官方站点（现役 `zdai.xyz` 或历史旧域名）
+pub fn is_known_zhudong_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    normalized == "zdai.xyz" || is_legacy_zhudong_host(&normalized)
+}
+
+/// 将历史诛冬站点根地址规范迁移至现役 `DEFAULT_BASE_URL`；非历史根地址仅去除首尾空白与末尾斜杠。
+pub fn canonicalize_zhudong_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && matches!(parsed.path(), "" | "/" | "/v1" | "/v1/")
+            && parsed.host_str().is_some_and(is_legacy_zhudong_host)
+        {
+            return DEFAULT_BASE_URL.to_string();
+        }
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+/// 规范化站点根地址：去除末尾斜杠与 `/v1`，自动将历史诛冬域名规范为现役域名，
+/// 严格要求 `https://` 且禁止内网/回环/凭据/查询参数。
 pub fn normalize_base_url(raw: Option<&str>) -> Result<String, String> {
     let trimmed = raw
         .map(str::trim)
@@ -571,7 +625,7 @@ pub fn normalize_base_url(raw: Option<&str>) -> Result<String, String> {
     if let Some(stripped) = normalized.strip_suffix("/v1") {
         normalized = stripped.trim_end_matches('/').to_string();
     }
-    Ok(normalized)
+    Ok(canonicalize_zhudong_base_url(&normalized))
 }
 
 /// 校验站内相对路径（防止开放重定向与跨源跳转）。
@@ -691,7 +745,7 @@ pub fn sanitize_slug(input: &str) -> String {
 }
 
 // ============================================================================
-// 内置权威兜底目录：13 商业分组 + 35 活跃模型（与 zzz.wbzai.cn/docs 同步）
+// 内置权威兜底目录：13 商业分组 + 35 活跃模型（与 zdai.xyz/docs 同步）
 // ============================================================================
 
 /// 13 个诛冬商业分组兜底列表
@@ -1304,9 +1358,9 @@ mod tests {
     #[test]
     fn validate_same_origin_path_blocks_cross_origin_and_traversal() {
         let ok = validate_same_origin_path(DEFAULT_BASE_URL, Some("/sign-in")).unwrap();
-        assert_eq!(ok.as_str(), "https://zzz.wbzai.cn/sign-in");
+        assert_eq!(ok.as_str(), "https://zdai.xyz/sign-in");
         let default = validate_same_origin_path(DEFAULT_BASE_URL, None).unwrap();
-        assert_eq!(default.as_str(), "https://zzz.wbzai.cn/sign-in");
+        assert_eq!(default.as_str(), "https://zdai.xyz/sign-in");
 
         for bad in [
             "https://evil.example/sign-in",
@@ -1328,8 +1382,16 @@ mod tests {
         assert_eq!(normalize_base_url(None).unwrap(), DEFAULT_BASE_URL);
         assert_eq!(normalize_base_url(Some("")).unwrap(), DEFAULT_BASE_URL);
         assert_eq!(
+            normalize_base_url(Some("https://zdai.xyz/v1/")).unwrap(),
+            "https://zdai.xyz"
+        );
+        assert_eq!(
+            normalize_base_url(Some("https://zzz.wbzai.cn")).unwrap(),
+            "https://zdai.xyz"
+        );
+        assert_eq!(
             normalize_base_url(Some("https://zzz.wbzai.cn/v1/")).unwrap(),
-            "https://zzz.wbzai.cn"
+            "https://zdai.xyz"
         );
         assert_eq!(
             normalize_base_url(Some("https://api.example.com:8443/sub/v1")).unwrap(),
@@ -1341,12 +1403,13 @@ mod tests {
         );
 
         for bad in [
+            "http://zdai.xyz",
+            "ftp://zdai.xyz",
+            "https://user:pass@zdai.xyz",
+            "https://user@zdai.xyz",
+            "https://zdai.xyz?token=1",
+            "https://zdai.xyz#frag",
             "http://zzz.wbzai.cn",
-            "ftp://zzz.wbzai.cn",
-            "https://user:pass@zzz.wbzai.cn",
-            "https://user@zzz.wbzai.cn",
-            "https://zzz.wbzai.cn?token=1",
-            "https://zzz.wbzai.cn#frag",
             "https://localhost",
             "https://api.localhost",
             "https://printer.local",
@@ -1373,6 +1436,49 @@ mod tests {
                 "must reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_zhudong_host_helpers_and_canonicalization() {
+        assert!(is_legacy_zhudong_host("zzz.wbzai.cn"));
+        assert!(is_legacy_zhudong_host("  ZZZ.WBZAI.CN. "));
+        assert!(!is_legacy_zhudong_host("zdai.xyz"));
+        assert!(!is_legacy_zhudong_host("evilzzz.wbzai.cn"));
+
+        assert!(is_known_zhudong_host("zdai.xyz"));
+        assert!(is_known_zhudong_host("ZDAI.XYZ."));
+        assert!(is_known_zhudong_host("zzz.wbzai.cn"));
+        assert!(!is_known_zhudong_host("other.example.com"));
+
+        assert_eq!(
+            canonicalize_zhudong_base_url("https://zzz.wbzai.cn"),
+            "https://zdai.xyz"
+        );
+        assert_eq!(
+            canonicalize_zhudong_base_url("https://ZZZ.WBZAI.CN/"),
+            "https://zdai.xyz"
+        );
+        assert_eq!(
+            canonicalize_zhudong_base_url("https://zzz.wbzai.cn/v1"),
+            "https://zdai.xyz"
+        );
+        assert_eq!(
+            canonicalize_zhudong_base_url("https://zzz.wbzai.cn/v1/"),
+            "https://zdai.xyz"
+        );
+        assert_eq!(
+            canonicalize_zhudong_base_url("https://zzz.wbzai.cn:8443/"),
+            "https://zzz.wbzai.cn:8443"
+        );
+        assert_eq!(
+            canonicalize_zhudong_base_url("https://custom.example.com/"),
+            "https://custom.example.com"
+        );
+
+        let default_status = ZhudongSiteStatus::default();
+        assert!(!default_status.turnstile_check);
+        assert_eq!(default_status.top_up_link, "https://zdai.xyz/console/topup");
+        assert_eq!(default_status.server_address, "https://zdai.xyz");
     }
 
     #[test]

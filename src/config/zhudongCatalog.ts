@@ -2,16 +2,15 @@ import type { AppId } from "@/lib/api/types";
 import type { ZhudongDesktopInstallerAppId } from "@/lib/api/zhudong";
 import type { ToolName } from "@/components/apps/useToolManagement";
 
-export const ZHUDONG_SITE_ORIGIN = "https://zzz.wbzai.cn";
-export const ZHUDONG_OPENAI_BASE = "https://zzz.wbzai.cn/v1";
-export const ZHUDONG_DOCS_URL = "https://zzz.wbzai.cn/docs";
-export const ZHUDONG_CONSOLE_URL = "https://zzz.wbzai.cn/console";
-export const ZHUDONG_TOPUP_URL = "https://zzz.wbzai.cn/console/topup";
-export const ZHUDONG_TOKEN_URL = "https://zzz.wbzai.cn/console/token";
-export const ZHUDONG_TUTORIAL_VIDEO_URL =
-  "https://zzz.wbzai.cn/client/tutorial.mp4";
-export const ZHUDONG_TUTORIAL_PAGE_URL =
-  "https://zzz.wbzai.cn/client/#tutorial";
+export const ZHUDONG_SITE_HOST = "zdai.xyz";
+export const ZHUDONG_SITE_ORIGIN = "https://zdai.xyz";
+export const ZHUDONG_OPENAI_BASE = `${ZHUDONG_SITE_ORIGIN}/v1`;
+export const ZHUDONG_DOCS_URL = `${ZHUDONG_SITE_ORIGIN}/docs`;
+export const ZHUDONG_CONSOLE_URL = `${ZHUDONG_SITE_ORIGIN}/console`;
+export const ZHUDONG_TOPUP_URL = `${ZHUDONG_SITE_ORIGIN}/console/topup`;
+export const ZHUDONG_TOKEN_URL = `${ZHUDONG_SITE_ORIGIN}/console/token`;
+export const ZHUDONG_TUTORIAL_VIDEO_URL = `${ZHUDONG_SITE_ORIGIN}/client/tutorial.mp4`;
+export const ZHUDONG_TUTORIAL_PAGE_URL = `${ZHUDONG_SITE_ORIGIN}/client/#tutorial`;
 export const ZHUDONG_QQ_GROUP = "534440158";
 export const ZHUDONG_SHELL_STORAGE_KEY = "zhudong-shell-mode";
 
@@ -111,7 +110,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     endpoint: ZHUDONG_OPENAI_BASE,
     endpointNote:
       "推荐绑定 deepseek 或 deepseek官key 分组，配置与 DSH Desktop 实时互通",
-    recommendedGroups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    recommendedGroups: [
+      "deepseek",
+      "deepseek官key",
+      "deepseek不限量破J卡专属",
+      "deepseek不限量卡专属",
+    ],
     defaultModel: "deepseek-v4-pro",
     suggestedModels: ["deepseek-v4-pro", "deepseek-v4.1-flash"],
     supportsOfficialSwitch: false,
@@ -134,7 +138,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     endpoint: ZHUDONG_OPENAI_BASE,
     endpointNote:
       "自动写入 ~/.dsh（含自定义 Profile 与独立数据目录），配置后点「重启并打开」立即生效",
-    recommendedGroups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    recommendedGroups: [
+      "deepseek",
+      "deepseek官key",
+      "deepseek不限量破J卡专属",
+      "deepseek不限量卡专属",
+    ],
     defaultModel: "deepseek-v4-pro",
     suggestedModels: ["deepseek-v4-pro", "deepseek-v4.1-flash"],
     supportsOfficialSwitch: false,
@@ -481,7 +490,11 @@ export function resolveGroupModelOptions(params: {
     for (const source of sources) {
       if (!source) continue;
       for (const m of source) {
-        if (m.id && m.groups.includes(trimmedGroup) && !seen.has(m.id)) {
+        if (
+          m.id &&
+          m.groups.some((g) => g.trim() === trimmedGroup) &&
+          !seen.has(m.id)
+        ) {
           seen.add(m.id);
           matched.push(m.id);
         }
@@ -511,6 +524,21 @@ export function resolveGroupModelOptions(params: {
     }
 
     const liveIds = new Set(liveModels.map((m) => m.id).filter(Boolean));
+    if (trimmedGroup !== "") {
+      if (trimmedGroup === "default") {
+        const filteredSuggested: string[] = [];
+        const seen = new Set<string>();
+        for (const id of app.suggestedModels) {
+          if (id && liveIds.has(id) && !seen.has(id)) {
+            seen.add(id);
+            filteredSuggested.push(id);
+          }
+        }
+        return prioritizeAppModelsWithin(filteredSuggested, app);
+      }
+      return [];
+    }
+
     const fallback: string[] = [];
     const seen = new Set<string>();
     const pushUnique = (id: string) => {
@@ -635,6 +663,13 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     ratioText: "0.35x 低谷 / 0.7x 高峰",
     numericRatio: 0.35,
     note: "官方原生 Key，工作日峰谷自动切换，周末及节假日全天低谷",
+    highlight: false,
+    category: "DeepSeek",
+  },
+  {
+    name: "deepseek不限量破J卡专属",
+    ratioText: "套餐计费",
+    note: "配合 DeepSeek 不限量订阅卡专属通道",
     highlight: false,
     category: "DeepSeek",
   },
@@ -962,7 +997,12 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     id: "deepseek-v4.1-flash",
     vendor: "DeepSeek",
     protocol: "OpenAI Chat",
-    groups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    groups: [
+      "deepseek",
+      "deepseek官key",
+      "deepseek不限量破J卡专属",
+      "deepseek不限量卡专属",
+    ],
     billing: "group",
     inPrice: 0,
     outPrice: 0,
@@ -972,7 +1012,12 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     id: "deepseek-v4-pro",
     vendor: "DeepSeek",
     protocol: "OpenAI Chat",
-    groups: ["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+    groups: [
+      "deepseek",
+      "deepseek官key",
+      "deepseek不限量破J卡专属",
+      "deepseek不限量卡专属",
+    ],
     billing: "token",
     inPrice: 1.08,
     outPrice: 3.24,

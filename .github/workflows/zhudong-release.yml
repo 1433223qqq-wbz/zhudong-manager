@@ -18,7 +18,7 @@ on:
       updater_base_url:
         description: '生成 latest-nginx.json 时使用的自建静态下载前缀'
         required: false
-        default: 'https://zzz.wbzai.cn/client'
+        default: 'https://zdai.xyz/client'
 
 permissions:
   contents: read
@@ -50,21 +50,21 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
           RAW_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          TAURI_VERSION=$(node -e "const fs = require('node:fs'); const c = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')); process.stdout.write(String(c.version || '').trim())")
-          UPDATER_PUBKEY=$(node -e "const fs = require('node:fs'); const c = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')); process.stdout.write(String(c.plugins?.updater?.pubkey || '').trim())")
-          PKG_VERSION=$(node -e "const fs = require('node:fs'); const p = JSON.parse(fs.readFileSync('package.json', 'utf8')); process.stdout.write(String(p.version || '').trim())")
-          CARGO_VERSION=$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' src-tauri/Cargo.toml | head -n1)
+          TAURI_VERSION=$(node -e 'const fs = require("node:fs"); const c = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8").replace(/^\uFEFF/, "")); process.stdout.write(String(c.version || "").trim());')
+          UPDATER_PUBKEY=$(node -e 'const fs = require("node:fs"); const c = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8").replace(/^\uFEFF/, "")); process.stdout.write(String(c.plugins?.updater?.pubkey || "").trim());')
+          PKG_VERSION=$(node -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync("package.json", "utf8").replace(/^\uFEFF/, "")); process.stdout.write(String(p.version || "").trim());')
+          CARGO_VERSION=$(node -e 'const fs = require("node:fs"); const sec = fs.readFileSync("src-tauri/Cargo.toml", "utf8").replace(/^\uFEFF/, "").split(/^\[/m).find((s) => /^package\]\s*$/.test(s.split(/\r?\n/, 1)[0])); const m = sec && sec.match(/^version\s*=\s*"([^"]+)"/m); process.stdout.write(m ? m[1].trim() : "");')
+          CARGO_LOCK_VERSION=$(node -e 'const fs = require("node:fs"); const blocks = fs.readFileSync("src-tauri/Cargo.lock", "utf8").replace(/^\uFEFF/, "").split(/^\[\[package\]\]\s*$/m); const pkg = blocks.find((b) => /^name\s*=\s*"cc-switch"\s*$/m.test(b)); const m = pkg && pkg.match(/^version\s*=\s*"([^"]+)"\s*$/m); process.stdout.write(m ? m[1].trim() : "");')
 
           if [ -z "$TAURI_VERSION" ]; then
             echo "::error file=src-tauri/tauri.conf.json::version 不能为空"
             exit 1
           fi
 
-          if [ -n "$RAW_KEY" ]; then
+          if [ -n "${RAW_KEY:-}" ]; then
             UPDATER_SIGNING="true"
             if [ -z "$UPDATER_PUBKEY" ]; then
               echo "::error file=src-tauri/tauri.conf.json::已配置 TAURI_SIGNING_PRIVATE_KEY，但 plugins.updater.pubkey 为空！请先将公钥写入 src-tauri/tauri.conf.json，否则客户端无法验签更新包。"
@@ -76,30 +76,45 @@ jobs:
             echo "⚠️ 未配置 TAURI_SIGNING_PRIVATE_KEY，本次仅构建安装包，跳过更新签名"
           fi
 
+          TRIMMED_INPUT_TAG="${INPUT_TAG:-}"
+          TRIMMED_INPUT_TAG="${TRIMMED_INPUT_TAG#"${TRIMMED_INPUT_TAG%%[![:space:]]*}"}"
+          TRIMMED_INPUT_TAG="${TRIMMED_INPUT_TAG%"${TRIMMED_INPUT_TAG##*[![:space:]]}"}"
+
           if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
             SAFE_TAG="${REF_NAME//\//-}"
+            if [[ "$SAFE_TAG" != v* ]]; then
+              echo "::error::发布标签 '${SAFE_TAG}' 必须以 'v' 开头（例如 v${TAURI_VERSION}）"
+              exit 1
+            fi
             VERSION="${SAFE_TAG#v}"
-          elif [ -n "$INPUT_TAG" ]; then
-            SAFE_TAG="${INPUT_TAG//\//-}"
+          elif [ -n "$TRIMMED_INPUT_TAG" ]; then
+            if [[ "$TRIMMED_INPUT_TAG" == */* ]]; then
+              echo "::error::release_tag ('${TRIMMED_INPUT_TAG}') 不能包含 '/'"
+              exit 1
+            fi
+            if [[ "$TRIMMED_INPUT_TAG" == v* ]]; then
+              SAFE_TAG="$TRIMMED_INPUT_TAG"
+            else
+              SAFE_TAG="v${TRIMMED_INPUT_TAG}"
+              echo "ℹ️ release_tag '${TRIMMED_INPUT_TAG}' 缺少前缀 'v'，已自动规范化为 '${SAFE_TAG}'"
+            fi
             VERSION="${SAFE_TAG#v}"
           else
             VERSION="$TAURI_VERSION"
             SAFE_TAG="v${TAURI_VERSION}"
           fi
 
-          if { [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; } || [ "$PUBLISH_RELEASE" = "true" ] || [ -n "$INPUT_TAG" ]; then
-            if [ "$VERSION" != "$TAURI_VERSION" ]; then
-              echo "::error file=src-tauri/tauri.conf.json::发布版本 (${VERSION}，来自 ${SAFE_TAG}) 与 src-tauri/tauri.conf.json 中的 version (${TAURI_VERSION}) 不一致！继续发布会导致客户端陷入无限更新循环。"
-              exit 1
-            fi
-            if [ "$PKG_VERSION" != "$TAURI_VERSION" ] || [ "$CARGO_VERSION" != "$TAURI_VERSION" ]; then
-              echo "::error::版本不同步：tauri.conf.json=${TAURI_VERSION}, package.json=${PKG_VERSION}, Cargo.toml=${CARGO_VERSION}"
-              exit 1
-            fi
-          fi
-
           if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
             echo "::error::解析出的版本号 '${VERSION}' 不是合法的 SemVer（来自 tag='${SAFE_TAG}'）"
+            exit 1
+          fi
+
+          if [ "$VERSION" != "$TAURI_VERSION" ]; then
+            echo "::error file=src-tauri/tauri.conf.json::发布版本 (${VERSION}，来自 ${SAFE_TAG}) 与 src-tauri/tauri.conf.json 中的 version (${TAURI_VERSION}) 不一致！继续发布会导致客户端陷入无限更新循环。"
+            exit 1
+          fi
+          if [ "$PKG_VERSION" != "$TAURI_VERSION" ] || [ "$CARGO_VERSION" != "$TAURI_VERSION" ] || [ "$CARGO_LOCK_VERSION" != "$TAURI_VERSION" ]; then
+            echo "::error::版本不同步：tauri.conf.json=${TAURI_VERSION}, package.json=${PKG_VERSION}, Cargo.toml=${CARGO_VERSION}, Cargo.lock(cc-switch)=${CARGO_LOCK_VERSION}"
             exit 1
           fi
 
@@ -170,7 +185,7 @@ jobs:
           $extraArgs = @()
           if ($env:UPDATER_SIGNING -eq 'true') {
             $overridePath = Join-Path $env:RUNNER_TEMP 'tauri-updater-enable.json'
-            '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Path $overridePath -Encoding UTF8
+            '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Path $overridePath -Encoding utf8NoBOM
             $extraArgs += @('--config', $overridePath)
           }
           $tauriArgs = @('tauri', 'build', '--bundles', 'nsis,msi') + $extraArgs
@@ -382,9 +397,10 @@ jobs:
             echo "❌ 未找到 Developer ID Application 证书身份" >&2
             exit 1
           fi
+          echo "::add-mask::$IDENTITY"
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
           echo "enabled=true" >> "$GITHUB_OUTPUT"
-          echo "✅ 已导入 Apple 签名证书: $IDENTITY"
+          echo "✅ 已导入 Apple 签名证书"
 
       - name: Build macOS app (${{ matrix.target }})
         shell: bash
@@ -524,7 +540,7 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
           UPDATER_SIGNING: ${{ needs.preflight.outputs.updater_signing }}
-          NGINX_BASE_URL: ${{ inputs.updater_base_url || 'https://zzz.wbzai.cn/client' }}
+          NGINX_BASE_URL: ${{ inputs.updater_base_url || 'https://zdai.xyz/client' }}
         run: |
           set -euo pipefail
           (
@@ -548,11 +564,21 @@ jobs:
           const tag = process.env.TAG;
           const version = process.env.VERSION;
           const updaterSigning = process.env.UPDATER_SIGNING === 'true';
-          const rawNginxBase = (process.env.NGINX_BASE_URL || 'https://zzz.wbzai.cn/client').trim();
+          const rawNginxBase = (process.env.NGINX_BASE_URL || 'https://zdai.xyz/client').trim();
           const nginxBase = rawNginxBase.replace(/\/+$/, '');
           const nginxBaseRe = /^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._/-]*)?$/;
-          if (!nginxBaseRe.test(nginxBase) || nginxBase.includes('..')) {
-            console.error(`::error::非法的 NGINX_BASE_URL: '${rawNginxBase}'（必须匹配 ^https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._/-]*)?$）`);
+          const nginxAfterScheme = nginxBase.slice('https://'.length);
+          if (!nginxBaseRe.test(nginxBase) || nginxBase.includes('..') || nginxAfterScheme.includes('//')) {
+            console.error(
+              `::error::非法的 NGINX_BASE_URL: '${rawNginxBase}'（必须匹配 ^https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._/-]*)?$，且不能包含 '..' 或连续斜杠 '//'）`,
+            );
+            process.exit(1);
+          }
+          const parsedNginxBase = new URL(nginxBase);
+          if (parsedNginxBase.pathname.endsWith(`/${tag}`)) {
+            console.error(
+              `::error::NGINX_BASE_URL 不应以 '/${tag}' 结尾（当前值: '${rawNginxBase}'），否则会生成重复路径 '${nginxBase}/${tag}/...'`,
+            );
             process.exit(1);
           }
           const ghBase = `https://github.com/${repo}/releases/download/${tag}`;
@@ -671,7 +697,7 @@ jobs:
           body: |
             ## 诛冬AI管家 ${{ needs.preflight.outputs.tag }}
 
-            **诛冬API 桌面端一体化 AI 编程工具管家** · 官网：[https://zzz.wbzai.cn](https://zzz.wbzai.cn)
+            **诛冬API 桌面端一体化 AI 编程工具管家** · 官网：[https://zdai.xyz](https://zdai.xyz)
 
             ### 下载安装包
 
@@ -683,7 +709,7 @@ jobs:
 
             > 说明：
             > - `.app.tar.gz`、`.sig`、`latest.json` 为 Tauri 自动更新专用文件，普通用户无需手动下载。
-            > - `latest-nginx.json` 已预配置 `https://zzz.wbzai.cn/client/${{ needs.preflight.outputs.tag }}/...` 下载路径，可直接重命名为 `latest.json` 上传至官网 Nginx 静态目录。
+            > - `latest-nginx.json` 已预配置 `${{ inputs.updater_base_url || 'https://zdai.xyz/client' }}/${{ needs.preflight.outputs.tag }}/...` 下载路径，可直接重命名为 `latest.json` 上传至官网 Nginx 静态目录。
             > - 如 macOS 安装包未经过 Apple 公证、首次打开提示“已损坏”或“无法验证开发者”，请在终端执行：`xattr -cr /Applications/诛冬AI管家.app`。
           files: release-assets/*
         env:

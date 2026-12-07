@@ -200,6 +200,9 @@ export interface ZhudongBridgedProvider {
   isActive: boolean;
   inLiveConfig: boolean;
   apiFormat: string | null;
+  endpoint?: string | null;
+  usesLegacyDomain?: boolean;
+  model?: string | null;
 }
 
 export interface ZhudongAppSyncStatus {
@@ -211,7 +214,15 @@ export interface ZhudongAppSyncStatus {
   activeProviderId: string | null;
   activeProviderName: string | null;
   isOfficialActive: boolean;
+  hasLegacyDomain?: boolean;
   zhudongProviders: ZhudongBridgedProvider[];
+}
+
+export interface ZhudongLegacyMigrationReport {
+  migratedCount: number;
+  failedCount: number;
+  migratedApps: string[];
+  errors: string[];
 }
 
 export interface ZhudongInjectRequest {
@@ -434,6 +445,12 @@ export const zhudongApi = {
     return await invoke<ZhudongInjectResult[]>(
       "zhudong_batch_inject_providers",
       { requests },
+    );
+  },
+
+  async migrateLegacyProviders(): Promise<ZhudongLegacyMigrationReport> {
+    return await invoke<ZhudongLegacyMigrationReport>(
+      "zhudong_migrate_legacy_providers",
     );
   },
 

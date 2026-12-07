@@ -4111,8 +4111,8 @@
   },
   "backgroundTask": {
     "updateCheckFailed": {
-      "title": "CC Switch güncellemeleri denetlenemedi",
-      "description": "Zhudong AI Manager başlangıçta yeni sürüm olup olmadığını zzz.wbzai.cn'ye sorar; bu sefer başarısız oldu: {{detail}}. Diğer özellikler etkilenmez; ağınız ya da güvenlik duvarınız bunu engelliyorsa yok sayabilirsiniz."
+      "title": "Zhudong AI Manager güncellemeleri denetlenemedi",
+      "description": "Zhudong AI Manager başlangıçta yeni sürüm olup olmadığını zdai.xyz'ye sorar; bu sefer başarısız oldu: {{detail}}. Diğer özellikler etkilenmez; ağınız ya da güvenlik duvarınız bunu engelliyorsa yok sayabilirsiniz."
     },
     "modelsDevSyncFailed": {
       "title": "Model fiyatları eşitlenemedi",
@@ -4511,7 +4511,15 @@
     "workbuddyHelp": "WorkBuddy bir masaüstü uygulamasıdır; buradan kurulamaz veya yükseltilemez, kendini günceller. Zhudong AI Manager ona yapılandırma dosyası (~/.workbuddy/models.json) üzerinden bağlanır.",
     "agyDesktopHelp": "Antigravity Desktop kendini günceller; buradan kurulamaz veya kaldırılamaz. ~/.gemini/config altındaki MCP, Skills ve istem yapılandırmasını Antigravity CLI ile ve kenar çubuğundaki aynı Antigravity girişini paylaşır.",
     "zcodeHelp": "ZCode bir masaüstü uygulamasıdır; buradan kurulamaz veya güncellenemez, kendini günceller. Zhudong AI Manager ona yapılandırma dosyası (~/.zcode/v2/provider_config.json) üzerinden bağlanır.",
-    "checkUpdateFailed": "Araç güncellemeleri denetlenemedi. Lütfen daha sonra tekrar deneyin."
+    "checkUpdateFailed": "Araç güncellemeleri denetlenemedi. Lütfen daha sonra tekrar deneyin.",
+    "progress": {
+      "uninstalling": "Kaldırılıyor",
+      "upgrading": "Yükseltiliyor",
+      "installing": "İndiriliyor ve yükleniyor",
+      "queued": "Sırada",
+      "processing": "İşleniyor...",
+      "preparing": "Hazırlanıyor..."
+    }
   },
   "appPage": {
     "moreActions": "{{name}} için diğer işlemler",

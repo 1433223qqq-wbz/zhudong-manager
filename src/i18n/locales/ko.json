@@ -4182,8 +4182,8 @@
   },
   "backgroundTask": {
     "updateCheckFailed": {
-      "title": "CC Switch 업데이트를 확인하지 못했습니다",
-      "description": "Zhudong AI Manager는 시작할 때 zzz.wbzai.cn에 새 버전이 있는지 확인하는데, 이번에는 실패했습니다: {{detail}}. 다른 기능에는 영향이 없습니다. 네트워크나 방화벽에서 막은 경우라면 무시해도 됩니다."
+      "title": "Zhudong AI Manager 업데이트를 확인하지 못했습니다",
+      "description": "Zhudong AI Manager는 시작할 때 zdai.xyz에 새 버전이 있는지 확인하는데, 이번에는 실패했습니다: {{detail}}. 다른 기능에는 영향이 없습니다. 네트워크나 방화벽에서 막은 경우라면 무시해도 됩니다."
     },
     "modelsDevSyncFailed": {
       "title": "모델 요금을 동기화하지 못했습니다",
@@ -4582,7 +4582,15 @@
       "qoder": "원클릭 설치(공식 독립 설치 프로그램 사용, npm 불필요)",
       "qodercn": "원클릭 설치(공식 독립 설치 프로그램·중국판 사용, npm 불필요)"
     },
-    "checkUpdateFailed": "도구 업데이트 확인에 실패했습니다. 잠시 후 다시 시도하세요."
+    "checkUpdateFailed": "도구 업데이트 확인에 실패했습니다. 잠시 후 다시 시도하세요.",
+    "progress": {
+      "uninstalling": "제거 중",
+      "upgrading": "업그레이드 중",
+      "installing": "다운로드 및 설치 중",
+      "queued": "대기 중",
+      "processing": "처리 중...",
+      "preparing": "준비 중..."
+    }
   },
   "appPage": {
     "moreActions": "{{name}}에 대한 추가 작업",

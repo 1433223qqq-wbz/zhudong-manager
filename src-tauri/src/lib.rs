@@ -1313,7 +1313,30 @@ pub fn run() {
             app.manage(app_state);
             app.manage(services::kimi_oauth::KimiOAuthManager::default());
             app.manage(commands::QoderAuthState::default());
-            app.manage(zhudong::ZhudongState::new(crate::config::get_app_config_dir()));
+            let zhudong_state = zhudong::ZhudongState::new(crate::config::get_app_config_dir());
+            if zhudong_state.store.migrate_legacy_base_url_if_needed() {
+                log::info!(
+                    "[Zhudong] 已自动将本地会话站点域名迁移至 {}",
+                    zhudong::types::DEFAULT_BASE_URL
+                );
+            }
+            {
+                let report = zhudong::bridge::migrate_legacy_domain_providers(
+                    app.state::<AppState>().inner(),
+                );
+                if report.migrated_count > 0 || report.failed_count > 0 {
+                    log::info!(
+                        "[Zhudong] 启动旧域名供应商迁移完成: migrated={}, failed={}, apps={:?}",
+                        report.migrated_count,
+                        report.failed_count,
+                        report.migrated_apps
+                    );
+                }
+                for err in &report.errors {
+                    log::warn!("[Zhudong] 启动旧域名供应商迁移告警: {err}");
+                }
+            }
+            app.manage(zhudong_state);
 
             // 初始化 SkillService
             let skill_service = SkillService::new();
@@ -2039,6 +2062,7 @@ pub fn run() {
             zhudong::commands::zhudong_download_and_launch_installer,
             zhudong::commands::zhudong_detect_desktop_clients,
             zhudong::commands::zhudong_reveal_token_key,
+            zhudong::commands::zhudong_migrate_legacy_providers,
         ]);
 
     let app = builder

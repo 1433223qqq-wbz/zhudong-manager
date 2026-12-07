@@ -73,4 +73,68 @@ describe("resolveGroupModelOptions", () => {
     });
     expect(offline).toEqual(["glm-5.3"]);
   });
+
+  it("matches whitespace-padded group names in both m.groups and group input", () => {
+    const paddedLiveModels = [
+      { id: "诛冬", groups: [" 诛冬重型破甲 "] },
+      { id: "gpt-6.2-sol", groups: ["ChatGPTpro"] },
+    ] as const;
+
+    expect(
+      resolveGroupModelOptions({
+        app: workbuddy,
+        group: "  诛冬重型破甲  ",
+        hasLivePricing: true,
+        liveModels: paddedLiveModels,
+      }),
+    ).toEqual(["诛冬"]);
+  });
+
+  it("returns empty list instead of cross-group live models when a dedicated group has 0 live models", () => {
+    const result = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "已下架专属分组",
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(result).toEqual([]);
+  });
+
+  it("still honors token modelLimits when a dedicated group has 0 live models", () => {
+    const result = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "空专属分组",
+      token: {
+        modelLimitsEnabled: true,
+        modelLimits: "custom-model-a, custom-model-b",
+      },
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(result).toEqual(["custom-model-a", "custom-model-b"]);
+  });
+
+  it("only falls back to liveModels when group is empty, and filters suggestedModels for default group", () => {
+    const defaultResult = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "default",
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(defaultResult).toEqual([
+      "gpt-6.2-sol",
+      "deepseek-v4-pro",
+      "glm-5.3",
+      "claude-sonnet-5-5",
+    ]);
+    expect(defaultResult).not.toContain("诛冬");
+
+    const emptyGroupResult = resolveGroupModelOptions({
+      app: { defaultModel: "unlisted-default", suggestedModels: [] },
+      group: "",
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(emptyGroupResult).toEqual(liveModels.map((m) => m.id));
+  });
 });

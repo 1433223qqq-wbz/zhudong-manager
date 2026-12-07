@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn parse_accepts_zhudong_scheme_alongside_ccswitch() {
-        let zhudong_link = "zhudong://v1/import?resource=provider&app=claude&name=Zhudong&endpoint=https%3A%2F%2Fzzz.wbzai.cn&apiKey=sk-zhudong-test";
+        let zhudong_link = "zhudong://v1/import?resource=provider&app=claude&name=Zhudong&endpoint=https%3A%2F%2Fzdai.xyz&apiKey=sk-zhudong-test";
         let req = parse_deeplink_url(zhudong_link).expect("zhudong:// scheme should be accepted");
         assert_eq!(req.version, "v1");
         assert_eq!(req.resource, "provider");

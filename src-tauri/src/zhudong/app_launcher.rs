@@ -520,8 +520,11 @@ fn kill_windows_process_tree(process_name: &str) {
     let mut cmd = Command::new(super::node_runtime::system32_exe("taskkill.exe"));
     cmd.args(["/IM", &format!("{process_name}.exe"), "/T", "/F"])
         .creation_flags(CREATE_NO_WINDOW);
-    let _ = run_helper_command_with_timeout(cmd, Duration::from_secs(5));
-    std::thread::sleep(Duration::from_millis(700));
+    if run_helper_command_with_timeout(cmd, Duration::from_secs(5))
+        .is_some_and(|out| out.status.success())
+    {
+        std::thread::sleep(Duration::from_millis(700));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -908,6 +911,7 @@ fn is_plausible_desktop_exe_name(file_name: &str, expected_exe_name: &str) -> bo
     lower == expected_lower
         || lower == format!("{expected_stem} desktop.exe")
         || lower == format!("{expected_stem}-desktop.exe")
+        || (expected_lower == "workbuddy.exe" && lower == "workbuddy-app.exe")
         || (expected_lower == "deepseek harness.exe"
             && matches!(lower.as_str(), "deepseek-harness.exe" | "deepseek.exe"))
         || (expected_lower == "dsh next.exe"
@@ -1049,7 +1053,12 @@ fn discover_windows_desktop_via_powershell(
         if let Some(exe_str) = line.strip_prefix("EXE:") {
             let path = PathBuf::from(exe_str.trim());
             if is_plausible_desktop_exe(&path, spec.exe_name) && !is_windowsapps_path(&path) {
-                return Some(WindowsDesktopTarget::Exe(path));
+                let resolved = if spec.app_id == "workbuddy" {
+                    resolve_workbuddy_launcher_exe(&path)
+                } else {
+                    path
+                };
+                return Some(WindowsDesktopTarget::Exe(resolved));
             }
         } else if let Some(app_id) = line.strip_prefix("APPID:") {
             let trimmed = app_id.trim();
@@ -1323,6 +1332,11 @@ fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn escape_applescript_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 #[cfg(target_os = "macos")]
 fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchResult>, String> {
     use std::process::Command;
@@ -1332,14 +1346,32 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
     };
 
     let bundle_path = find_macos_app_bundle(&spec);
-    let effective_app_name = bundle_path
+    let bundle_stem = bundle_path
         .as_deref()
         .and_then(|p| p.file_stem())
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(spec.app_name);
-    let was_running = macos_is_app_running(effective_app_name)
-        || (effective_app_name != spec.app_name && macos_is_app_running(spec.app_name));
+        .filter(|s| !s.is_empty());
+    let mut candidate_app_names: Vec<&str> = Vec::new();
+    if let Some(stem) = bundle_stem {
+        candidate_app_names.push(stem);
+    }
+    if !candidate_app_names.contains(&spec.app_name) {
+        candidate_app_names.push(spec.app_name);
+    }
+    if app_id == "dsh-desktop" {
+        for alt in ["DSH Desktop", "DSH Desktop Beta"] {
+            if !candidate_app_names.contains(&alt) {
+                candidate_app_names.push(alt);
+            }
+        }
+    }
+
+    let running_app_name = candidate_app_names
+        .iter()
+        .copied()
+        .find(|name| macos_is_app_running(name));
+    let effective_app_name = bundle_stem.or(running_app_name).unwrap_or(spec.app_name);
+    let was_running = running_app_name.is_some();
 
     if bundle_path.is_none() && !was_running {
         if spec.allow_cli_fallback {
@@ -1352,17 +1384,19 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
     }
 
     let restarted = if was_running {
+        let quit_target = running_app_name.unwrap_or(effective_app_name);
+        let escaped_name = escape_applescript_string(quit_target);
         let mut quit_cmd = Command::new("/usr/bin/osascript");
         quit_cmd.args([
             "-e",
-            &format!("tell application \"{}\" to quit", effective_app_name),
+            &format!("tell application \"{escaped_name}\" to quit"),
         ]);
         let _ = run_helper_command_with_timeout(quit_cmd, Duration::from_secs(4));
         std::thread::sleep(Duration::from_millis(800));
 
-        if macos_is_app_running(effective_app_name) {
+        if macos_is_app_running(quit_target) {
             let mut kill_cmd = Command::new("/usr/bin/pkill");
-            kill_cmd.args(["-x", effective_app_name]);
+            kill_cmd.args(["-x", quit_target]);
             let _ = run_helper_command_with_timeout(kill_cmd, Duration::from_secs(3));
             std::thread::sleep(Duration::from_millis(400));
         }
@@ -1382,18 +1416,18 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
         open_ok(&[bundle.as_os_str()])
             || open_ok(&[
                 std::ffi::OsStr::new("-a"),
-                std::ffi::OsStr::new(spec.app_name),
+                std::ffi::OsStr::new(effective_app_name),
             ])
     } else if let Some(bundle_id) = spec.bundle_id {
         open_ok(&[std::ffi::OsStr::new("-b"), std::ffi::OsStr::new(bundle_id)])
             || open_ok(&[
                 std::ffi::OsStr::new("-a"),
-                std::ffi::OsStr::new(spec.app_name),
+                std::ffi::OsStr::new(effective_app_name),
             ])
     } else {
         open_ok(&[
             std::ffi::OsStr::new("-a"),
-            std::ffi::OsStr::new(spec.app_name),
+            std::ffi::OsStr::new(effective_app_name),
         ])
     };
 
@@ -1405,8 +1439,9 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
     }
 
     let target_label = bundle_path
+        .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{}.app", spec.app_name));
+        .unwrap_or_else(|| format!("{effective_app_name}.app"));
     let message = if restarted {
         format!("已重启并打开 {}（最新诛冬配置已生效）", spec.display_name)
     } else {
@@ -1491,13 +1526,19 @@ foreach ($rp in $regPaths) {\n\
   foreach ($item in (Get-ItemProperty $rp)) {\n\
     $dn = [string]$item.DisplayName\n\
     if (-not $dn) { continue }\n\
-    if (-not $found['workbuddy'] -and ($dn -like '*WorkBuddy*')) { $found['workbuddy'] = $true }\n\
-    if (-not $found['dsh'] -and ($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')) { $found['dsh'] = $true }\n\
-    if (-not $found['dsh-desktop'] -and ($dn -like '*DSH NEXT*' -or $dn -like '*DSH Desktop*')) { $found['dsh-desktop'] = $true }\n\
-    if (-not $found['codex'] -and ($dn -like '*OpenAI Codex*' -or $dn -eq 'Codex' -or $dn -like 'Codex Desktop*')) { $found['codex'] = $true }\n\
-    if (-not $found['kimi'] -and ($dn -like '*Kimi Code*' -or $dn -like 'KimiCode*')) { $found['kimi'] = $true }\n\
-    if (-not $found['opencode'] -and ($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')) { $found['opencode'] = $true }\n\
-    if (-not $found['claude-desktop'] -and ($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')) { $found['claude-desktop'] = $true }\n\
+    $regId = $null\n\
+    if (-not $found['workbuddy'] -and ($dn -like '*WorkBuddy*')) { $regId = 'workbuddy' }\n\
+    elseif (-not $found['dsh'] -and ($dn -like '*DeepSeek Harness*' -or $dn -eq 'DeepSeek' -or $dn -like 'DeepSeek Desktop*')) { $regId = 'dsh' }\n\
+    elseif (-not $found['dsh-desktop'] -and ($dn -like '*DSH NEXT*' -or $dn -like '*DSH Desktop*')) { $regId = 'dsh-desktop' }\n\
+    elseif (-not $found['codex'] -and ($dn -like '*OpenAI Codex*' -or $dn -eq 'Codex' -or $dn -like 'Codex Desktop*')) { $regId = 'codex' }\n\
+    elseif (-not $found['kimi'] -and ($dn -like '*Kimi Code*' -or $dn -like 'KimiCode*')) { $regId = 'kimi' }\n\
+    elseif (-not $found['opencode'] -and ($dn -eq 'OpenCode' -or $dn -like 'OpenCode Desktop*')) { $regId = 'opencode' }\n\
+    elseif (-not $found['claude-desktop'] -and ($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')) { $regId = 'claude-desktop' }\n\
+    if (-not $regId) { continue }\n\
+    $loc = ([string]$item.InstallLocation).Trim().Trim('\"')\n\
+    $icon = if ($item.DisplayIcon) { ([string]$item.DisplayIcon).Split(',')[0].Trim().Trim('\"') } else { '' }\n\
+    $hasValidPath = ($loc -and (Test-Path -LiteralPath $loc)) -or ($icon -and (Test-Path -LiteralPath $icon -PathType Leaf))\n\
+    if ($hasValidPath) { $found[$regId] = $true }\n\
   }\n\
 }\n\
 if (-not $found['claude-desktop'] -or -not $found['codex']) {\n\
@@ -2293,10 +2334,10 @@ fn parse_dsh_desktop_spec_from_url(
     let version = infer_dsh_desktop_version_from_name(last_segment);
     let safe_ver = sanitize_version_for_filename(version.as_deref());
     let ext = infer_installer_extension(&parsed, os);
-    let filename = match (os, arch) {
-        ("windows", _) => format!("DSH-Desktop-{safe_ver}-x64-Setup.{ext}"),
-        ("macos", "aarch64") => format!("DSH-Desktop-{safe_ver}-arm64.{ext}"),
-        ("macos", _) => format!("DSH-Desktop-{safe_ver}-x64.{ext}"),
+    let arch_tag = if arch == "aarch64" { "arm64" } else { "x64" };
+    let filename = match os {
+        "windows" => format!("DSH-Desktop-{safe_ver}-{arch_tag}-Setup.{ext}"),
+        "macos" => format!("DSH-Desktop-{safe_ver}-{arch_tag}.{ext}"),
         _ => format!("DSH-Desktop-{safe_ver}.{ext}"),
     };
     Ok(ResolvedInstallerSpec {
@@ -2407,10 +2448,10 @@ fn parse_dsh_desktop_github_release(
         .or_else(|| infer_dsh_desktop_version_from_name(&picked.name));
     let safe_ver = sanitize_version_for_filename(version.as_deref());
     let ext = infer_installer_extension(&parsed_url, os);
-    let filename = match (os, arch) {
-        ("windows", _) => format!("DSH-Desktop-{safe_ver}-x64-Setup.{ext}"),
-        ("macos", "aarch64") => format!("DSH-Desktop-{safe_ver}-arm64.{ext}"),
-        ("macos", _) => format!("DSH-Desktop-{safe_ver}-x64.{ext}"),
+    let arch_tag = if arch == "aarch64" { "arm64" } else { "x64" };
+    let filename = match os {
+        "windows" => format!("DSH-Desktop-{safe_ver}-{arch_tag}-Setup.{ext}"),
+        "macos" => format!("DSH-Desktop-{safe_ver}-{arch_tag}.{ext}"),
         _ => format!("DSH-Desktop-{safe_ver}.{ext}"),
     };
     let sha256sums_url = meta
@@ -3676,6 +3717,14 @@ files:\n\
             "WorkBuddy.exe",
             "WorkBuddy.exe"
         ));
+        assert!(is_plausible_desktop_exe_name(
+            "WorkBuddy-app.exe",
+            "WorkBuddy.exe"
+        ));
+        assert_eq!(
+            escape_applescript_string(r#"App "Test" \Name"#),
+            r#"App \"Test\" \\Name"#
+        );
         assert!(is_plausible_desktop_exe_name("claude.exe", "Claude.exe"));
         assert!(is_plausible_desktop_exe_name(
             "OpenCode Desktop.exe",
@@ -3772,6 +3821,17 @@ files:\n\
         .unwrap();
         assert_eq!(ms_spec.version.as_deref(), Some("2.0.24-next"));
         assert_eq!(ms_spec.filename, "DSH-Desktop-2.0.24-next-x64-Setup.exe");
+
+        let ms_arm_spec = parse_dsh_desktop_spec_from_url(
+            "https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/DSH-NEXT-2.0.24-next-arm64-Setup.exe",
+            "windows",
+            "aarch64",
+        )
+        .unwrap();
+        assert_eq!(
+            ms_arm_spec.filename,
+            "DSH-Desktop-2.0.24-next-arm64-Setup.exe"
+        );
 
         let release_json = r#"{
             "tag_name": "v2.0.24-next",

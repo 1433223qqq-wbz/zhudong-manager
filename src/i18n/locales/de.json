@@ -4182,8 +4182,8 @@
   },
   "backgroundTask": {
     "updateCheckFailed": {
-      "title": "Suche nach CC Switch-Updates fehlgeschlagen",
-      "description": "Beim Start fragt Zhudong AI Manager zzz.wbzai.cn nach einer neuen Version, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter; blockiert dein Netzwerk oder deine Firewall die Anfrage, kannst du das ignorieren."
+      "title": "Suche nach Zhudong AI Manager-Updates fehlgeschlagen",
+      "description": "Beim Start fragt Zhudong AI Manager zdai.xyz nach einer neuen Version, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter; blockiert dein Netzwerk oder deine Firewall die Anfrage, kannst du das ignorieren."
     },
     "modelsDevSyncFailed": {
       "title": "Modellpreise konnten nicht synchronisiert werden",
@@ -4582,7 +4582,15 @@
       "qoder": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, kein npm erforderlich)",
       "qodercn": "Ein-Klick-Installation (offizielles eigenständiges Installationsprogramm, China-Edition, kein npm erforderlich)"
     },
-    "checkUpdateFailed": "Prüfung auf Tool-Updates fehlgeschlagen. Bitte versuchen Sie es später erneut."
+    "checkUpdateFailed": "Prüfung auf Tool-Updates fehlgeschlagen. Bitte versuchen Sie es später erneut.",
+    "progress": {
+      "uninstalling": "Wird deinstalliert",
+      "upgrading": "Wird aktualisiert",
+      "installing": "Wird heruntergeladen und installiert",
+      "queued": "In der Warteschlange",
+      "processing": "Wird verarbeitet...",
+      "preparing": "Wird vorbereitet..."
+    }
   },
   "appPage": {
     "moreActions": "Weitere Aktionen für {{name}}",
