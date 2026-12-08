@@ -119,17 +119,73 @@ impl ProxyService {
             });
         }
 
-        // 4. 创建并启动服务器
+        // 4. 创建并启动服务器；若默认/已保存端口被占用或被系统保留（如 Windows os error 10048/10013），
+        // 自动探测并切换至空闲端口并回写持久化配置，避免 Claude Desktop 等本地路由接入卡死。
         let app_handle = self.app_handle.read().await.clone();
-        let server = ProxyServer::new(config.clone(), self.db.clone(), app_handle);
-        let info = server
-            .start()
-            .await
-            .map_err(|e| format!("启动代理服务器失败: {e}"))?;
-        if let Err(e) = self
-            .persist_ephemeral_listen_port_if_needed(&config, info.port)
-            .await
-        {
+        let (server, info, switched_port) = {
+            let primary_server =
+                ProxyServer::new(config.clone(), self.db.clone(), app_handle.clone());
+            match primary_server.try_start().await {
+                Ok(info) => (primary_server, info, false),
+                Err((first_err, true)) if config.listen_port != 0 => {
+                    log::warn!(
+                        "代理监听端口 {}:{} 绑定冲突（{first_err}），开始自动探测空闲端口",
+                        config.listen_address,
+                        config.listen_port
+                    );
+                    let mut candidates: Vec<u16> = (1u16..=30)
+                        .filter_map(|offset| config.listen_port.checked_add(offset))
+                        .collect();
+                    candidates.push(0);
+
+                    let mut started: Option<(ProxyServer, ProxyServerInfo)> = None;
+                    let mut last_err = first_err.to_string();
+                    for candidate_port in candidates {
+                        let mut fallback_config = config.clone();
+                        fallback_config.listen_port = candidate_port;
+                        let candidate_server =
+                            ProxyServer::new(fallback_config, self.db.clone(), app_handle.clone());
+                        match candidate_server.try_start().await {
+                            Ok(info) => {
+                                log::warn!(
+                                    "代理默认端口 {} 被占用，已自动切换至空闲端口 {}",
+                                    config.listen_port,
+                                    info.port
+                                );
+                                started = Some((candidate_server, info));
+                                break;
+                            }
+                            Err((err, true)) => {
+                                last_err = err.to_string();
+                            }
+                            Err((err, false)) => {
+                                last_err = err.to_string();
+                                break;
+                            }
+                        }
+                    }
+
+                    match started {
+                        Some((server, info)) => (server, info, true),
+                        None => {
+                            return Err(format!(
+                                "启动代理服务器失败: 默认端口 {} 被占用且自动切换空闲端口失败（{last_err}）",
+                                config.listen_port
+                            ));
+                        }
+                    }
+                }
+                Err((err, _)) => return Err(format!("启动代理服务器失败: {err}")),
+            }
+        };
+
+        let persist_result = if switched_port {
+            self.persist_resolved_listen_port(info.port).await
+        } else {
+            self.persist_ephemeral_listen_port_if_needed(&config, info.port)
+                .await
+        };
+        if let Err(e) = persist_result {
             let _ = server.stop().await;
             return Err(e);
         }
@@ -149,13 +205,19 @@ impl ProxyService {
         if config.listen_port != 0 {
             return Ok(());
         }
+        self.persist_resolved_listen_port(actual_port).await
+    }
 
+    async fn persist_resolved_listen_port(&self, actual_port: u16) -> Result<(), String> {
         // 端口是全局字段，不能通过旧接口回写各应用独立的重试和超时配置。
         let mut resolved_config = self
             .db
             .get_global_proxy_config()
             .await
             .map_err(|e| format!("获取全局代理配置失败: {e}"))?;
+        if resolved_config.listen_port == actual_port {
+            return Ok(());
+        }
         resolved_config.listen_port = actual_port;
         self.db
             .update_global_proxy_config(resolved_config)
@@ -808,6 +870,37 @@ mod tests {
         let again = db.get_global_proxy_config().await.unwrap();
         assert!(!service.update_global_config(&again).await.unwrap());
         assert!(service.is_running().await);
+        service.stop().await.unwrap();
+        drop(blocker);
+    }
+
+    /// 自动启动代理时若默认/已保存端口被占用（如 Windows os error 10048），自动切换至空闲端口并持久化。
+    #[tokio::test]
+    async fn start_auto_falls_back_to_free_port_when_configured_port_is_taken() {
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken_port = blocker.local_addr().unwrap().port();
+
+        let mut global = db.get_global_proxy_config().await.unwrap();
+        global.listen_address = "127.0.0.1".to_string();
+        global.listen_port = taken_port;
+        db.update_global_proxy_config(global).await.unwrap();
+
+        let info = service
+            .start()
+            .await
+            .expect("start should automatically fall back to a free port");
+        assert_ne!(info.port, taken_port);
+        assert_ne!(info.port, 0);
+        assert_eq!(
+            db.get_global_proxy_config().await.unwrap().listen_port,
+            info.port,
+            "自动回退后的空闲端口应回写持久化"
+        );
+        let (proxy_url, _) = service.build_proxy_urls().await.unwrap();
+        assert_eq!(proxy_url, format!("http://127.0.0.1:{}", info.port));
+
         service.stop().await.unwrap();
         drop(blocker);
     }

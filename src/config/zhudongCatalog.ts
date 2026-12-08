@@ -77,9 +77,9 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     shortName: "WorkBuddy",
     tagline: "腾讯官方桌面端 AI 办公与代码助手，下载安装后自动接入诛冬线路",
     protocol: "OpenAI 兼容",
-    endpoint: ZHUDONG_OPENAI_BASE,
+    endpoint: `${ZHUDONG_OPENAI_BASE}/chat/completions`,
     endpointNote:
-      "自动写入 WorkBuddy models.json（兼容 .workbuddy 与 .workbuddy-ai），配置后点「重启并打开」生效；在模型列表底部查看自定义模型",
+      "自动写入 WorkBuddy models.json 完整 /v1/chat/completions 端点（兼容新旧版本及 .workbuddy / .workbuddy-ai），配置后点「重启并打开」生效",
     recommendedGroups: [
       "ChatGPT【企业】pro",
       "deepseek",

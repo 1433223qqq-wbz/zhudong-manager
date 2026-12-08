@@ -4479,15 +4479,18 @@ async fn claude_desktop_upgrade_that_cannot_attach_points_desktop_back_at_offici
     .expect("old version writes the mapping card");
     assert!(desktop_profile().get("inferenceGatewayApiKey").is_some());
 
-    // 端口被占，路由起不来。
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let mut proxy = state.db.get_global_proxy_config().await.expect("busy port");
-    proxy.listen_port = busy.local_addr().unwrap().port();
+    // 监听地址不可绑定，路由起不来（模拟无法自动换端口恢复的致命绑定失败）。
+    let mut proxy = state
+        .db
+        .get_global_proxy_config()
+        .await
+        .expect("invalid addr");
+    proxy.listen_address = "invalid-bind-address".to_string();
     state
         .db
         .update_global_proxy_config(proxy)
         .await
-        .expect("busy port");
+        .expect("invalid addr");
 
     startup(&state).await;
 

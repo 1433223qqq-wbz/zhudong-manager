@@ -106,12 +106,19 @@ impl ProxyServer {
     }
 
     pub async fn start(&self) -> Result<ProxyServerInfo, ProxyError> {
+        self.try_start().await.map_err(|(err, _)| err)
+    }
+
+    /// 尝试启动代理服务器，并在失败时标明是否属于端口冲突（`AddrInUse` / Windows `10048`
+    /// 或保留端口 `PermissionDenied` / Windows `10013`），便于自动换端口重试。
+    pub(crate) async fn try_start(&self) -> Result<ProxyServerInfo, (ProxyError, bool)> {
         // 检查是否已在运行
         if self.shutdown_tx.read().await.is_some() {
-            return Err(ProxyError::AlreadyRunning);
+            return Err((ProxyError::AlreadyRunning, false));
         }
 
-        let addr = listen_socket_addr(&self.config.listen_address, self.config.listen_port)?;
+        let addr = listen_socket_addr(&self.config.listen_address, self.config.listen_port)
+            .map_err(|e| (e, false))?;
 
         // 创建关闭通道
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -120,15 +127,25 @@ impl ProxyServer {
         let app = self.build_router();
 
         // 绑定监听器
-        let listener = tokio::net::TcpListener::bind(&addr)
-            .await
-            .map_err(|e| ProxyError::BindFailed(e.to_string()))?;
+        let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
+            let is_port_conflict = matches!(
+                e.kind(),
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            );
+            (ProxyError::BindFailed(e.to_string()), is_port_conflict)
+        })?;
         let local_addr = listener
             .local_addr()
-            .map_err(|e| ProxyError::BindFailed(e.to_string()))?;
+            .map_err(|e| (ProxyError::BindFailed(e.to_string()), false))?;
         let actual_port = local_addr.port();
 
         log::info!("[{}] 代理服务器启动于 {local_addr}", log_srv::STARTED);
+
+        // 同步运行时配置中的真实监听端口（覆盖 listen_port == 0 的动态分配场景）
+        {
+            let mut runtime_cfg = self.state.config.write().await;
+            runtime_cfg.listen_port = actual_port;
+        }
 
         // 更新全局代理端口，用于系统代理检测；并登记活跃监听器以阻止内部请求回打自身代理
         crate::proxy::http_client::set_proxy_port(actual_port);

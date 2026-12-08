@@ -138,7 +138,7 @@ pub fn endpoint_for_app(base_url: &str, app_type: &AppType, api_format: &str) ->
             }
         }
         AppType::Gemini | AppType::Agy => root.to_string(),
-        AppType::WorkBuddy => format!("{root}/v1"),
+        AppType::WorkBuddy => format!("{root}/v1/chat/completions"),
         AppType::Codebuddy => format!("{root}/v1/chat/completions"),
         // OpenCode 的 @ai-sdk/anthropic 追加 `/messages` 而非 `/v1/messages`，因此 Anthropic 与 OpenAI 均需保留 `/v1`
         AppType::OpenCode => {
@@ -3510,15 +3510,18 @@ mod tests {
     }
 
     #[test]
-    fn workbuddy_endpoint_ends_at_v1() {
+    fn workbuddy_endpoint_uses_full_chat_completions_url() {
         assert_eq!(
             endpoint_for_app(DEFAULT_BASE_URL, &AppType::WorkBuddy, "openai_chat"),
-            "https://zdai.xyz/v1"
+            "https://zdai.xyz/v1/chat/completions"
         );
         let req = sample_request("workbuddy", "deepseek");
         let (provider, _, _) =
             build_bridged_provider(&AppType::WorkBuddy, DEFAULT_BASE_URL, &req).unwrap();
-        assert_eq!(provider.settings_config["url"], "https://zdai.xyz/v1");
+        assert_eq!(
+            provider.settings_config["url"],
+            "https://zdai.xyz/v1/chat/completions"
+        );
         crate::workbuddy_config::validate_provider(&provider.settings_config).unwrap();
     }
 
