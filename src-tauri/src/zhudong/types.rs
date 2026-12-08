@@ -1,4 +1,4 @@
-//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 13 分组 / 35 模型兜底目录。
+//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 18 分组 / 37 模型兜底目录。
 
 use serde::{Deserialize, Serialize};
 
@@ -745,49 +745,17 @@ pub fn sanitize_slug(input: &str) -> String {
 }
 
 // ============================================================================
-// 内置权威兜底目录：13 商业分组 + 35 活跃模型（与 zdai.xyz/docs 同步）
+// 内置权威兜底目录：18 分组（14 商业分组 + 4 订阅卡分组）+ 37 活跃模型（与 zdai.xyz 同步）
 // ============================================================================
 
-/// 13 个诛冬商业分组兜底列表
+/// 18 个诛冬分组兜底列表（14 个商业分组 + 4 个 DeepSeek 不限量订阅卡分组）
 pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
     vec![
-        ZhudongGroupInfo {
-            name: "deepseek".into(),
-            ratio: 0.12,
-            ratio_label: "0.12x".into(),
-            description: "支持 DeepSeek 全系模型，高缓存命中".into(),
-            highlight: true,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek官key".into(),
-            ratio: 0.35,
-            ratio_label: "0.35x 低谷 / 0.7x 高峰".into(),
-            description: "官方原生 Key，工作日峰谷自动切换倍率，周末及法定节假日全天低谷".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek不限量卡专属".into(),
-            ratio: 1.0,
-            ratio_label: "套餐计费".into(),
-            description: "配合 DeepSeek 不限量订阅卡使用".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "Claude Code官方纯血max".into(),
-            ratio: 1.0,
-            ratio_label: "按模型倍率".into(),
-            description: "官方满血号池，支持 1M 上下文与最高 95% 缓存".into(),
-            highlight: true,
-            usable: true,
-        },
         ZhudongGroupInfo {
             name: "Claude Code官方纯血max-可外接".into(),
             ratio: 1.38,
             ratio_label: "1.38x".into(),
-            description: "官方满血号池，支持直接外接 Claude Code 及主流 AI 桌面客户端".into(),
+            description: "官方满血号池，支持1M上下文，95%缓存，微注防封提示词，可外接".into(),
             highlight: true,
             usable: true,
         },
@@ -795,7 +763,15 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             name: "Claude Kiro 正价满智商".into(),
             ratio: 0.32,
             ratio_label: "0.32x".into(),
-            description: "Kiro 官号号池，稳定高缓存".into(),
+            description: "KIRO官号号池，智商在线，满血缓存85%左右".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "Claude Kiro 科研".into(),
+            ratio: 0.66,
+            ratio_label: "0.66x".into(),
+            description: "KIRO官号号池，智商在线 科研".into(),
             highlight: false,
             usable: true,
         },
@@ -803,7 +779,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             name: "ChatGPT【企业】propmax".into(),
             ratio: 0.22,
             ratio_label: "0.22x".into(),
-            description: "ChatGPT 企业级线路，全模型满配".into(),
+            description: "ChatGPT 企业级满配线路，全模型不降智".into(),
             highlight: true,
             usable: true,
         },
@@ -811,7 +787,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             name: "ChatGPT【企业】pro".into(),
             ratio: 0.20,
             ratio_label: "0.20x".into(),
-            description: "ChatGPT 企业线路，全模型稳定输出".into(),
+            description: "ChatGPT 企业线路，全模型不降智".into(),
             highlight: false,
             usable: true,
         },
@@ -819,24 +795,48 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             name: "ChatGPTpro".into(),
             ratio: 0.16,
             ratio_label: "0.16x".into(),
-            description: "高性价比 ChatGPT Pro 线路".into(),
+            description: "高性价比 ChatGPT Pro 线路，全模型不降智".into(),
             highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "ChatGPT【特惠】".into(),
-            ratio: 0.06,
-            ratio_label: "0.06x".into(),
-            description: "超低倍率特惠体验线路".into(),
-            highlight: true,
             usable: true,
         },
         ZhudongGroupInfo {
             name: "GPT生图".into(),
             ratio: 1.0,
             ratio_label: "按次计费".into(),
-            description: "单张约 ¥0.06–0.08，支持 gpt-image-2 / 2.5 / 2.6 系列".into(),
+            description: "单张0.05-0.07元，支持 gpt-image-2 / 2.5 / 2.6 系列".into(),
             highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek".into(),
+            ratio: 0.12,
+            ratio_label: "0.12x".into(),
+            description: "支持 DeepSeek 模型，等同于官 Key，日常95+缓存".into(),
+            highlight: true,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek科研".into(),
+            ratio: 0.18,
+            ratio_label: "0.18x".into(),
+            description: "激活词：猪猪侠，自带科研功能".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek官key".into(),
+            ratio: 0.35,
+            ratio_label: "0.35x 低谷 / 0.7x 高峰".into(),
+            description: "官方原生 Key，低谷0.35倍率 高峰0.7倍率 自动调换倍率".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "MiniMax官key无限制".into(),
+            ratio: 0.60,
+            ratio_label: "0.60x".into(),
+            description: "官方直连无限制 MiniMax-M4 自带科研".into(),
+            highlight: true,
             usable: true,
         },
         ZhudongGroupInfo {
@@ -851,7 +851,47 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             name: "GLM".into(),
             ratio: 0.12,
             ratio_label: "0.12x".into(),
-            description: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash".into(),
+            description: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash，正常缓存".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "诛冬重型科研".into(),
+            ratio: 1.0,
+            ratio_label: "按次 ¥0.005".into(),
+            description: "单次调用0.005，激活词诛冬，专属科研模型".into(),
+            highlight: true,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek不限量科研卡专属".into(),
+            ratio: 1.0,
+            ratio_label: "套餐计费".into(),
+            description: "配合 DeepSeek 不限量科研订阅卡使用".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek不限量卡专属".into(),
+            ratio: 1.0,
+            ratio_label: "套餐计费".into(),
+            description: "配合 DeepSeek 不限量订阅卡使用".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek低速高并发不限量科研卡专属".into(),
+            ratio: 1.0,
+            ratio_label: "套餐计费".into(),
+            description: "配合 DeepSeek 低速高并发不限量科研订阅卡使用".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "deepseek低速高并发不限量卡专属".into(),
+            ratio: 1.0,
+            ratio_label: "套餐计费".into(),
+            description: "配合 DeepSeek 低速高并发不限量订阅卡使用".into(),
             highlight: false,
             usable: true,
         },
@@ -893,7 +933,7 @@ fn mk_model(
     }
 }
 
-/// 35 个诛冬活跃模型兜底目录
+/// 37 个诛冬活跃模型兜底目录
 pub fn fallback_models() -> Vec<ZhudongModelInfo> {
     vec![
         // Anthropic Claude (15)
@@ -901,7 +941,12 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-opus-5-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "Claude Kiro 科研",
+                "default",
+            ],
             "token",
             1.28,
             6.4,
@@ -911,7 +956,12 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-sonnet-5-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "Claude Kiro 科研",
+                "default",
+            ],
             "token",
             0.64,
             3.2,
@@ -921,7 +971,12 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-sonnet-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "Claude Kiro 科研",
+                "default",
+            ],
             "token",
             0.64,
             3.2,
@@ -931,17 +986,60 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-opus-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Kiro 正价满智商"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "Claude Kiro 科研",
+                "default",
+            ],
             "token",
             1.6,
             8.0,
             "",
         ),
         mk_model(
+            "claude-fable-5-1",
+            "Anthropic",
+            "Anthropic / OpenAI",
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 科研",
+                "default",
+            ],
+            "token",
+            13.8,
+            69.0,
+            "",
+        ),
+        mk_model(
+            "claude-fable-5-2",
+            "Anthropic",
+            "Anthropic / OpenAI",
+            &["Claude Code官方纯血max-可外接"],
+            "token",
+            11.04,
+            55.2,
+            "长文",
+        ),
+        mk_model(
+            "claude-fable-5",
+            "Anthropic",
+            "Anthropic / OpenAI",
+            &["Claude Code官方纯血max-可外接"],
+            "token",
+            13.8,
+            69.0,
+            "",
+        ),
+        mk_model(
             "claude-opus-4-8",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             1.6,
             8.0,
@@ -951,7 +1049,11 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-opus-4-7",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             1.6,
             8.0,
@@ -961,7 +1063,11 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-opus-4-6",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             1.6,
             8.0,
@@ -971,7 +1077,11 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-opus-4-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             1.6,
             8.0,
@@ -981,17 +1091,11 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-sonnet-4-6",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Code官方纯血max-可外接"],
-            "token",
-            0.96,
-            4.8,
-            "",
-        ),
-        mk_model(
-            "claude-sonnet-4-5",
-            "Anthropic",
-            "Anthropic / OpenAI",
-            &["Claude Code官方纯血max-可外接"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             0.96,
             4.8,
@@ -1001,7 +1105,11 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-haiku-5-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["default", "Claude Code官方纯血max-可外接"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             0.032,
             0.16,
@@ -1011,48 +1119,37 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "claude-haiku-4-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["default"],
+            &[
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "default",
+            ],
             "token",
             0.32,
             1.6,
             "",
         ),
         mk_model(
-            "claude-fable-5-2",
+            "claude-sonnet-4-5",
             "Anthropic",
             "Anthropic / OpenAI",
-            &["Claude Kiro 正价满智商"],
+            &["Claude Kiro 正价满智商", "default"],
             "token",
-            11.04,
-            55.2,
-            "长文",
-        ),
-        mk_model(
-            "claude-fable-5-1",
-            "Anthropic",
-            "Anthropic / OpenAI",
-            &["Claude Kiro 正价满智商"],
-            "token",
-            13.8,
-            69.0,
+            0.96,
+            4.8,
             "",
         ),
-        mk_model(
-            "claude-fable-5",
-            "Anthropic",
-            "Anthropic / OpenAI",
-            &["Claude Kiro 正价满智商"],
-            "token",
-            13.8,
-            69.0,
-            "",
-        ),
-        // OpenAI GPT & Image (13)
+        // OpenAI GPT (7)
         mk_model(
             "gpt-6.2-sol",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &["ChatGPT【特惠】", "ChatGPTpro"],
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
             "token",
             0.12,
             0.6,
@@ -1062,37 +1159,57 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-6.2-astra",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &["ChatGPT【企业】propmax", "ChatGPT【企业】pro"],
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
             "token",
             0.48,
             2.4,
             "旗舰",
         ),
         mk_model(
-            "gpt-6-astra",
-            "OpenAI",
-            "OpenAI Chat / Responses",
-            &["ChatGPT【企业】pro", "ChatGPT【企业】propmax"],
-            "token",
-            0.6,
-            3.0,
-            "",
-        ),
-        mk_model(
             "gpt-6.1-sol",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &["ChatGPT【特惠】"],
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
             "token",
             0.12,
             0.6,
             "",
         ),
         mk_model(
+            "gpt-6-astra",
+            "OpenAI",
+            "OpenAI Chat / Responses",
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
+            "token",
+            0.6,
+            3.0,
+            "",
+        ),
+        mk_model(
             "gpt-6-sol",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &["ChatGPTpro"],
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
             "token",
             0.12,
             0.6,
@@ -1102,7 +1219,12 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-5.6-sol",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &["ChatGPTpro"],
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
             "token",
             0.24,
             1.2,
@@ -1112,17 +1234,23 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-5.6-terra",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &["ChatGPT【特惠】"],
+            &[
+                "ChatGPT【企业】propmax",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
             "token",
             0.12,
             0.72,
             "",
         ),
+        // OpenAI Image (6)
         mk_model(
             "gpt-image-2.6-sunburst",
             "OpenAI",
             "OpenAI Images",
-            &["GPT生图"],
+            &["GPT生图", "default"],
             "per_call",
             0.0635,
             0.0,
@@ -1132,7 +1260,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-image-2.6-flare",
             "OpenAI",
             "OpenAI Images",
-            &["GPT生图"],
+            &["GPT生图", "default"],
             "per_call",
             0.0635,
             0.0,
@@ -1142,7 +1270,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-image-2.5-sunburst",
             "OpenAI",
             "OpenAI Images",
-            &["GPT生图"],
+            &["GPT生图", "default"],
             "per_call",
             0.0635,
             0.0,
@@ -1152,7 +1280,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-image-2.5-flare",
             "OpenAI",
             "OpenAI Images",
-            &["GPT生图"],
+            &["GPT生图", "default"],
             "per_call",
             0.0635,
             0.0,
@@ -1162,7 +1290,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-image-2.5",
             "OpenAI",
             "OpenAI Images",
-            &["GPT生图"],
+            &["GPT生图", "default"],
             "per_call",
             0.0803,
             0.0,
@@ -1172,7 +1300,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "gpt-image-2",
             "OpenAI",
             "OpenAI Images",
-            &["GPT生图"],
+            &["GPT生图", "default"],
             "per_call",
             0.0635,
             0.0,
@@ -1183,7 +1311,16 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "deepseek-v4.1-flash",
             "DeepSeek",
             "OpenAI Chat",
-            &["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+            &[
+                "deepseek",
+                "deepseek科研",
+                "deepseek官key",
+                "deepseek不限量卡专属",
+                "deepseek不限量科研卡专属",
+                "deepseek低速高并发不限量卡专属",
+                "deepseek低速高并发不限量科研卡专属",
+                "default",
+            ],
             "group",
             0.0,
             0.0,
@@ -1193,7 +1330,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "deepseek-v4-pro",
             "DeepSeek",
             "OpenAI Chat",
-            &["deepseek", "deepseek官key", "deepseek不限量卡专属"],
+            &["deepseek官key", "default"],
             "token",
             1.08,
             3.24,
@@ -1204,7 +1341,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "glm-5.3",
             "智谱 GLM",
             "OpenAI Chat",
-            &["GLM"],
+            &["GLM", "default"],
             "token",
             0.96,
             3.36,
@@ -1214,7 +1351,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "glm-5.2",
             "智谱 GLM",
             "OpenAI Chat",
-            &["GLM"],
+            &["GLM", "default"],
             "token",
             0.96,
             3.36,
@@ -1224,7 +1361,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "glm-5.3-flash",
             "智谱 GLM",
             "OpenAI Chat",
-            &["GLM"],
+            &["GLM", "default"],
             "token",
             0.096,
             0.336,
@@ -1232,24 +1369,46 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
         ),
         // Moonshot Kimi (2)
         mk_model(
+            "kimi-k3.1-pro",
+            "Moonshot Kimi",
+            "OpenAI Chat",
+            &["高稳kimi-k3", "default"],
+            "token",
+            1.04,
+            5.44,
+            "新",
+        ),
+        mk_model(
             "kimi-k3",
             "Moonshot Kimi",
             "OpenAI Chat",
-            &["高稳kimi-k3"],
+            &["高稳kimi-k3", "default"],
             "token",
             1.6,
             8.0,
             "高稳",
         ),
+        // MiniMax (1)
         mk_model(
-            "kimi-k3.1-pro",
-            "Moonshot Kimi",
-            "OpenAI Chat",
-            &["高稳kimi-k3"],
+            "MiniMax-M4",
+            "MiniMax",
+            "OpenAI / Anthropic",
+            &["MiniMax官key无限制"],
             "token",
-            1.04,
-            5.44,
-            "新",
+            0.6,
+            2.4,
+            "科研",
+        ),
+        // Zhudong (1)
+        mk_model(
+            "诛冬",
+            "诛冬",
+            "OpenAI Chat",
+            &["诛冬重型科研"],
+            "per_call",
+            0.005,
+            0.0,
+            "科研",
         ),
     ]
 }
@@ -1279,6 +1438,8 @@ pub fn infer_vendor(model_id: &str) -> String {
         "通义千问".into()
     } else if lower.starts_with("minimax") || lower.starts_with("abab") {
         "MiniMax".into()
+    } else if model_id.contains("诛冬") {
+        "诛冬".into()
     } else {
         "其他".into()
     }
@@ -1482,19 +1643,52 @@ mod tests {
     }
 
     #[test]
-    fn fallback_pricing_has_13_groups_and_35_models() {
+    fn fallback_pricing_has_18_groups_and_37_models() {
         let snapshot = fallback_pricing_snapshot();
         assert_eq!(snapshot.source, "fallback");
-        assert_eq!(snapshot.groups.len(), 13);
-        assert_eq!(snapshot.models.len(), 35);
+        assert_eq!(snapshot.groups.len(), 18);
+        assert_eq!(snapshot.models.len(), 37);
         assert!(snapshot.groups.iter().any(|g| g.name == "deepseek"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "deepseek科研"));
         assert!(snapshot
             .groups
             .iter()
             .any(|g| g.name == "Claude Code官方纯血max-可外接"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "Claude Kiro 科研"));
+        assert!(snapshot
+            .groups
+            .iter()
+            .any(|g| g.name == "MiniMax官key无限制"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "诛冬重型科研"));
+        assert!(!snapshot
+            .groups
+            .iter()
+            .any(|g| g.name == "Claude Code官方纯血max"));
+        assert!(!snapshot.groups.iter().any(|g| g.name == "ChatGPT【特惠】"));
+
         assert!(snapshot.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
         assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.2-astra"));
-        assert!(snapshot.models.iter().any(|m| m.id == "deepseek-v4-pro"));
+        assert!(snapshot.models.iter().any(|m| m.id == "MiniMax-M4"));
+        assert!(snapshot.models.iter().any(|m| m.id == "诛冬"));
+
+        let ds_pro = snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4-pro")
+            .unwrap();
+        assert_eq!(ds_pro.groups, ["deepseek官key", "default"]);
+
+        let ds_flash = snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4.1-flash")
+            .unwrap();
+        assert!(ds_flash.groups.iter().any(|g| g == "deepseek"));
+        assert!(ds_flash.groups.iter().any(|g| g == "deepseek科研"));
+        assert!(ds_flash.groups.iter().any(|g| g == "deepseek官key"));
+
+        assert_eq!(infer_vendor("MiniMax-M4"), "MiniMax");
+        assert_eq!(infer_vendor("诛冬"), "诛冬");
     }
 
     #[test]

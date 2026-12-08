@@ -83,6 +83,6 @@ body:
       description: |
         OS, Zhudong AI Manager version, and any relevant details.
         操作系统、诛冬AI管家版本及其他相关信息。
-      placeholder: "e.g. Windows 11, Zhudong AI Manager 0.1.18"
+      placeholder: "e.g. Windows 11, Zhudong AI Manager 0.1.19"
     validations:
       required: false

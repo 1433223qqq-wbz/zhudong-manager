@@ -1631,7 +1631,7 @@ impl ZhudongClient {
     }
 
     /// 获取定价与商业分组目录：并发拉取在线 `/api/pricing` + `/api/user/self/groups` + `/api/user/models`
-    /// 并与内置 13 分组 / 35 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
+    /// 并与内置 18 分组 / 37 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
     pub async fn fetch_pricing(
         base_url: &str,
         auth: Option<&ZhudongAuth>,
@@ -2442,7 +2442,7 @@ fn fallback_with_usable_groups(
     snap
 }
 
-/// 将在线 `/api/pricing` 数据与 13 商业分组 / 35 模型兜底合并（纯函数，便于单测）
+/// 将在线 `/api/pricing` 数据与 18 分组 / 37 模型兜底合并（纯函数，便于单测）
 pub fn merge_pricing_snapshot(
     live_pricing: Option<&Value>,
     usable_groups: Option<&HashMap<String, (f64, String)>>,
@@ -2561,7 +2561,7 @@ pub fn merge_pricing_snapshot(
         }
     }
 
-    // 若在线未返回任何分组，则回填权威 13 分组
+    // 若在线未返回任何分组，则回填权威 18 分组
     if groups.is_empty() {
         groups = fallback_group_list;
     }
@@ -2748,13 +2748,13 @@ mod tests {
     fn merge_pricing_snapshot_falls_back_when_live_absent_or_unauth() {
         let snap = merge_pricing_snapshot(None, None, &[]);
         assert_eq!(snap.source, "fallback");
-        assert_eq!(snap.groups.len(), 13);
-        assert_eq!(snap.models.len(), 35);
+        assert_eq!(snap.groups.len(), 18);
+        assert_eq!(snap.models.len(), 37);
 
         let unauth = json!({ "success": false, "message": "无权进行此操作，未登录" });
         let snap2 = merge_pricing_snapshot(Some(&unauth), None, &[]);
         assert_eq!(snap2.source, "fallback");
-        assert_eq!(snap2.groups.len(), 13);
+        assert_eq!(snap2.groups.len(), 18);
     }
 
     #[test]
@@ -3199,7 +3199,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             opus.groups,
-            ["Claude Code官方纯血max", "Claude Code官方纯血max-可外接"]
+            [
+                "Claude Code官方纯血max-可外接",
+                "Claude Kiro 正价满智商",
+                "Claude Kiro 科研",
+                "default"
+            ]
         );
 
         let custom = snap

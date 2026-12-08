@@ -69,8 +69,17 @@ pub const DEFAULT_SYNC_APPS: &[&str] = &[
 /// 按应用与分组推荐默认模型
 pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
     let lower = group.to_ascii_lowercase();
+    if group.contains("诛冬") {
+        return "诛冬";
+    }
+    if lower.contains("minimax") {
+        return "MiniMax-M4";
+    }
     if lower.contains("deepseek") {
-        return "deepseek-v4-pro";
+        if lower.contains("官key") || lower.contains("official") {
+            return "deepseek-v4-pro";
+        }
+        return "deepseek-v4.1-flash";
     }
     if lower.contains("glm") {
         return "glm-5.3";
@@ -95,7 +104,7 @@ pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
         AppType::Claude | AppType::ClaudeDesktop => "claude-sonnet-5-5",
         AppType::Codex | AppType::GrokBuild => "gpt-6.2-astra",
         AppType::Gemini | AppType::Agy => "gemini-2.5-pro",
-        AppType::Dsh => "deepseek-v4-pro",
+        AppType::Dsh => "deepseek-v4.1-flash",
         AppType::Kimi => "kimi-k3.1-pro",
         _ => "claude-sonnet-5-5",
     }
@@ -3366,7 +3375,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("build failed for {app}: {e}"));
 
             if app_type == AppType::Codebuddy {
-                assert_eq!(provider.id, "deepseek-v4-pro", "{app}");
+                assert_eq!(provider.id, "deepseek-v4.1-flash", "{app}");
             } else {
                 assert_eq!(provider.id, "zhudong-tok-99", "{app}");
             }
@@ -4177,5 +4186,70 @@ mod tests {
             .unwrap()
             .readable
             .is_empty());
+    }
+
+    #[test]
+    fn recommended_model_for_matches_live_groups_and_deepseek_split() {
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek科研"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek不限量科研卡专属"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek不限量卡专属"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek低速高并发不限量科研卡专属"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek低速高并发不限量卡专属"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "deepseek官key"),
+            "deepseek-v4-pro"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "default"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::OpenCode, "MiniMax官key无限制"),
+            "MiniMax-M4"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::OpenCode, "诛冬重型科研"),
+            "诛冬"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Claude, "Claude Kiro 科研"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Claude, "Claude Code官方纯血max-可外接"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Codex, "ChatGPT【企业】propmax"),
+            "gpt-6.2-astra"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::OpenCode, "GPT生图"),
+            "gpt-image-2.6-sunburst"
+        );
+        assert_eq!(recommended_model_for(&AppType::Pi, "GLM"), "glm-5.3");
+        assert_eq!(
+            recommended_model_for(&AppType::Kimi, "高稳kimi-k3"),
+            "kimi-k3.1-pro"
+        );
     }
 }

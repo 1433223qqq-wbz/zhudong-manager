@@ -654,7 +654,7 @@ export function useZhudongDesktopInstaller(enabled = true) {
         return true;
       } catch (err) {
         clearDesktopInstallerApp(app);
-        toast.error("下载或启动安装包失败", {
+        toast.error("下载或安装官方客户端失败", {
           description: extractErrorMessage(err) || undefined,
         });
         return false;

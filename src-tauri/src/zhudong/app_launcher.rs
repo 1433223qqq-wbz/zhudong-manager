@@ -1924,6 +1924,35 @@ async fn download_and_launch_installer_inner(
 
     let final_path = finalize_installer_file(download_dir, &spec.filename, part_path).await?;
 
+    #[cfg(target_os = "windows")]
+    if is_msix_installer_path(&final_path) {
+        emit_installer_progress(
+            app,
+            app_id,
+            "launching",
+            format!("正在通过 Windows 原生包管理器安装 {}...", spec.display_name),
+            Some(95),
+        );
+        install_windows_msix_package(app, app_id, spec.display_name, &final_path).await?;
+        let message = if app_id == "codex" {
+            "已完成 Codex 桌面端安装！现在可以直接点击「重启并打开」启动（开始菜单中显示为 ChatGPT / Codex）"
+                .to_string()
+        } else {
+            format!(
+                "已完成 {} 安装，现在可以直接点击「重启并打开」启动",
+                spec.display_name
+            )
+        };
+        emit_installer_progress(app, app_id, "done", message.clone(), Some(100));
+        return Ok(ZhudongInstallerResult {
+            app: app_id.to_string(),
+            version: spec.version,
+            installer_path: final_path.to_string_lossy().into_owned(),
+            launched: true,
+            message,
+        });
+    }
+
     emit_installer_progress(
         app,
         app_id,
@@ -1937,19 +1966,10 @@ async fn download_and_launch_installer_inner(
         .await
         .map_err(|e| format!("启动安装向导任务失败: {e}"))??;
 
-    let is_msix = spec.filename.to_ascii_lowercase().ends_with(".msix")
-        || spec.filename.to_ascii_lowercase().ends_with(".msixbundle");
-    let message = if is_msix {
-        format!(
-            "已启动 {} 官方安装向导，请在弹出窗口点击「安装」完成安装（安装后在开始菜单或桌面显示为 ChatGPT / Codex）",
-            spec.display_name
-        )
-    } else {
-        format!(
-            "已启动 {} 安装向导，请在弹出的窗口中自选安装位置完成安装",
-            spec.display_name
-        )
-    };
+    let message = format!(
+        "已启动 {} 安装向导，请在弹出的窗口中自选安装位置完成安装",
+        spec.display_name
+    );
     emit_installer_progress(app, app_id, "done", message.clone(), Some(100));
 
     Ok(ZhudongInstallerResult {
@@ -3095,6 +3115,337 @@ async fn finalize_installer_file(
     .map_err(|e| format!("保存安装包任务失败: {e}"))?
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_msix_installer_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("msix") || ext.eq_ignore_ascii_case("msixbundle")
+        })
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MsixErrorDiagnosis {
+    user_message: String,
+    should_open_store_fallback: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_msix_error_snippet(raw_error: &str) -> String {
+    let collapsed = raw_error
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= 220 {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(217).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn diagnose_windows_msix_install_error(
+    display_name: &str,
+    raw_error: &str,
+    user_cancelled_uac: bool,
+) -> MsixErrorDiagnosis {
+    let upper = raw_error.to_ascii_uppercase();
+    let lower = raw_error.to_ascii_lowercase();
+
+    if user_cancelled_uac
+        || raw_error.contains("1223")
+        || lower.contains("canceled by the user")
+        || lower.contains("cancelled by the user")
+        || raw_error.contains("操作已被用户取消")
+    {
+        return MsixErrorDiagnosis {
+            user_message: format!(
+                "已取消 Windows 管理员授权。{display_name} 安装包包含系统沙盒服务，需要管理员权限才能安装；请重新点击并在系统弹窗中点击「是」"
+            ),
+            should_open_store_fallback: false,
+        };
+    }
+
+    if upper.contains("0X80070422") {
+        return MsixErrorDiagnosis {
+            user_message: "Windows 应用部署服务被禁用（0x80070422）。请在开始菜单搜索 services.msc，启动「AppX Deployment Service (AppXSVC)」与「Microsoft Store Install Service」后重试"
+                .to_string(),
+            should_open_store_fallback: false,
+        };
+    }
+
+    if upper.contains("0X80073CF3") {
+        return MsixErrorDiagnosis {
+            user_message: format!(
+                "当前系统缺少 {display_name} 所需的 Windows 运行库依赖（0x80073CF3），已为您打开 Microsoft Store 商店页，请直接在商店内点击「获取 / 安装」自动补齐依赖"
+            ),
+            should_open_store_fallback: true,
+        };
+    }
+
+    if upper.contains("0X80073CFF") {
+        return MsixErrorDiagnosis {
+            user_message: "系统策略限制了离线应用包安装（0x80073CFF），请在 Windows「设置 → 系统 → 开发者选项」中开启开发人员模式，或直接在已打开的 Microsoft Store 商店页中安装"
+                .to_string(),
+            should_open_store_fallback: true,
+        };
+    }
+
+    if upper.contains("0X80073D02") {
+        return MsixErrorDiagnosis {
+            user_message: "检测到旧版 ChatGPT / Codex 仍在后台占用文件（0x80073D02），请先完全退出相关程序后重试"
+                .to_string(),
+            should_open_store_fallback: false,
+        };
+    }
+
+    if upper.contains("0X800B0109") {
+        return MsixErrorDiagnosis {
+            user_message: "系统证书链校验未通过（0x800B0109），请保持 Windows 系统更新正常，或直接在已打开的 Microsoft Store 商店页中安装"
+                .to_string(),
+            should_open_store_fallback: true,
+        };
+    }
+
+    let snippet = sanitize_msix_error_snippet(raw_error);
+    let user_message = if snippet.is_empty() {
+        format!("安装 {display_name} 失败，请重试或通过 Microsoft Store 商店页安装")
+    } else {
+        format!(
+            "安装 {display_name} 失败（{snippet}），请重试或直接在 Microsoft Store 商店页中安装"
+        )
+    };
+    MsixErrorDiagnosis {
+        user_message,
+        should_open_store_fallback: true,
+    }
+}
+
+#[cfg(target_os = "windows")]
+const MSIX_STAGE1_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[cfg(target_os = "windows")]
+const MSIX_STAGE2_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[cfg(target_os = "windows")]
+const CODEX_MICROSOFT_STORE_URI: &str = "ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS";
+
+#[cfg(target_os = "windows")]
+struct TempFilesCleanupGuard(Vec<PathBuf>);
+
+#[cfg(target_os = "windows")]
+impl Drop for TempFilesCleanupGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_windows_uri(uri: &str) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let _ = Command::new(super::node_runtime::system32_exe("cmd.exe"))
+        .args(["/D", "/C", "start", "", uri])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(target_os = "windows")]
+async fn install_windows_msix_package(
+    app: &AppHandle,
+    app_id: &str,
+    display_name: &str,
+    msix_path: &Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    // Stage 1: 非提权快速通道（无 restricted capabilities 时可直接完成，无需弹窗）
+    let stage1_path = msix_path.to_path_buf();
+    let stage1_res = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(windows_powershell_exe());
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-AppxPackage -LiteralPath $env:ZHUDONG_MSIX_PATH -ForceApplicationShutdown -ErrorAction Stop",
+        ])
+        .env("ZHUDONG_MSIX_PATH", &stage1_path)
+        .creation_flags(CREATE_NO_WINDOW);
+        run_helper_command_with_timeout(cmd, MSIX_STAGE1_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("执行 Windows 原生包安装任务失败: {e}"))?;
+
+    let mut stage1_err = String::new();
+    if let Some(out) = stage1_res {
+        if out.status.success() {
+            return Ok(());
+        }
+        stage1_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        log::info!(
+            "[app_launcher] 非提权安装 MSIX 未直接通过，准备拉起 UAC 管理员通道: {}",
+            sanitize_msix_error_snippet(&stage1_err)
+        );
+    }
+
+    // Stage 2: 自动提权 UAC 通道（用于含 packagedServices 等受限能力的官方 MSIX 包，如 Codex Desktop）
+    emit_installer_progress(
+        app,
+        app_id,
+        "launching",
+        format!("请在弹出的 Windows 管理员授权窗口点击「是」，继续安装 {display_name}..."),
+        Some(97),
+    );
+
+    let stage2_path = msix_path.to_path_buf();
+    let stage2_app_id = app_id.to_string();
+    let stage2_display_name = display_name.to_string();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("zhudong-msix-install-{run_id}.ps1"));
+        let status_path = temp_dir.join(format!("zhudong-msix-status-{run_id}.txt"));
+        let _cleanup = TempFilesCleanupGuard(vec![script_path.clone(), status_path.clone()]);
+
+        // 纯 ASCII 脚本，避免 Windows PowerShell 5.1 在中文代码页下的编码解析歧义
+        const ELEVATED_SCRIPT: &str = "\
+param([string]$MsixPath, [string]$StatusFile)\r\n\
+$ErrorActionPreference = 'Stop'\r\n\
+$ProgressPreference = 'SilentlyContinue'\r\n\
+try {\r\n\
+  if ($MsixPath -like '*Codex*' -or $MsixPath -like '*ChatGPT*') {\r\n\
+    Stop-Service -Name 'CodexSandboxService.OpenAI.Codex' -Force -ErrorAction SilentlyContinue\r\n\
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*\\WindowsApps\\OpenAI.Codex_*' } | Stop-Process -Force -ErrorAction SilentlyContinue\r\n\
+  }\r\n\
+  Unblock-File -LiteralPath $MsixPath -ErrorAction SilentlyContinue\r\n\
+  try {\r\n\
+    Add-AppxPackage -LiteralPath $MsixPath -ForceApplicationShutdown -ErrorAction Stop\r\n\
+  } catch {\r\n\
+    $firstErr = $_.Exception.Message\r\n\
+    if ($firstErr -match '0x80073CF0') {\r\n\
+      $ext = [System.IO.Path]::GetExtension($MsixPath)\r\n\
+      if (-not $ext) { $ext = '.msix' }\r\n\
+      $tempCopy = Join-Path $env:TEMP ('zhudong-msix-copy-' + $PID + $ext)\r\n\
+      try {\r\n\
+        Copy-Item -LiteralPath $MsixPath -Destination $tempCopy -Force\r\n\
+        Unblock-File -LiteralPath $tempCopy -ErrorAction SilentlyContinue\r\n\
+        Add-AppxPackage -LiteralPath $tempCopy -ForceApplicationShutdown -ErrorAction Stop\r\n\
+      } finally {\r\n\
+        Remove-Item -LiteralPath $tempCopy -Force -ErrorAction SilentlyContinue\r\n\
+      }\r\n\
+    } else {\r\n\
+      throw\r\n\
+    }\r\n\
+  }\r\n\
+  [System.IO.File]::WriteAllText($StatusFile, 'OK', [System.Text.UTF8Encoding]::new($false))\r\n\
+  exit 0\r\n\
+} catch {\r\n\
+  $msg = $_.Exception.Message\r\n\
+  if ($_.ErrorDetails -and $_.ErrorDetails.Message) {\r\n\
+    $msg = \"$msg | $($_.ErrorDetails.Message)\"\r\n\
+  }\r\n\
+  [System.IO.File]::WriteAllText($StatusFile, \"ERR:$msg\", [System.Text.UTF8Encoding]::new($false))\r\n\
+  exit 1\r\n\
+}\r\n";
+
+        std::fs::write(&script_path, ELEVATED_SCRIPT.as_bytes())
+            .map_err(|e| format!("写入临时安装脚本失败: {e}"))?;
+        let _ = std::fs::write(&status_path, b"");
+
+        let ps_exe = windows_powershell_exe();
+        const LAUNCHER_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\r\n\
+$ProgressPreference = 'SilentlyContinue'\r\n\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
+$q = { param([string]$s) '\"' + $s.Replace('\"', '\\\"') + '\"' }\r\n\
+try {\r\n\
+  $argList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',(& $q $env:ZHUDONG_SCRIPT_PATH),'-MsixPath',(& $q $env:ZHUDONG_MSIX_PATH),'-StatusFile',(& $q $env:ZHUDONG_STATUS_FILE))\r\n\
+  $p = Start-Process -FilePath $env:ZHUDONG_PS_EXE -ArgumentList $argList -Verb RunAs -PassThru -Wait\r\n\
+  if ($null -eq $p.ExitCode) { exit 0 } else { exit $p.ExitCode }\r\n\
+} catch {\r\n\
+  $code = if ($_.Exception -is [System.ComponentModel.Win32Exception]) { $_.Exception.NativeErrorCode } else { -1 }\r\n\
+  [Console]::Error.WriteLine(\"LAUNCH_ERR:${code}:$($_.Exception.Message)\")\r\n\
+  if ($code -eq 1223) { exit 1223 } else { exit 1 }\r\n\
+}\r\n";
+
+        let encoded_launcher = encode_powershell_utf16le_base64(LAUNCHER_SCRIPT);
+        let mut cmd = Command::new(&ps_exe);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded_launcher,
+        ])
+        .env("ZHUDONG_PS_EXE", &ps_exe)
+        .env("ZHUDONG_SCRIPT_PATH", &script_path)
+        .env("ZHUDONG_MSIX_PATH", &stage2_path)
+        .env("ZHUDONG_STATUS_FILE", &status_path)
+        .creation_flags(CREATE_NO_WINDOW);
+
+        let Some(out) = run_helper_command_with_timeout(cmd, MSIX_STAGE2_TIMEOUT) else {
+            return Err(format!(
+                "安装 {stage2_display_name} 超时，请确认未遗漏系统管理员授权弹窗后重试"
+            ));
+        };
+
+        let status_content = std::fs::read_to_string(&status_path).unwrap_or_default();
+        let trimmed_status = status_content.trim();
+        if trimmed_status == "OK" {
+            return Ok(());
+        }
+        let exit_code = out.status.code();
+        if exit_code == Some(0) && !trimmed_status.starts_with("ERR:") {
+            return Ok(());
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let user_cancelled_uac = stderr.contains("LAUNCH_ERR:1223:")
+            || (exit_code == Some(1223) && !stderr.contains("LAUNCH_ERR:"));
+
+        let raw_err = if let Some(err_detail) = trimmed_status.strip_prefix("ERR:") {
+            err_detail.trim().to_string()
+        } else if !stderr.is_empty() {
+            stderr
+        } else if !trimmed_status.is_empty() {
+            trimmed_status.to_string()
+        } else {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                stdout
+            } else {
+                stage1_err
+            }
+        };
+
+        let diag =
+            diagnose_windows_msix_install_error(&stage2_display_name, &raw_err, user_cancelled_uac);
+        if diag.should_open_store_fallback && stage2_app_id == "codex" {
+            open_windows_uri(CODEX_MICROSOFT_STORE_URI);
+        }
+        Err(diag.user_message)
+    })
+    .await
+    .map_err(|e| format!("执行管理员安装任务失败: {e}"))?
+}
+
 #[cfg(target_os = "windows")]
 fn launch_installer_file(installer_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -3873,5 +4224,105 @@ files:\n\
             Some("8047a82ea030da0616f69dcc2223394e1194033a3503ab45f15fd6abc8179803")
         );
         assert_eq!(parse_sha256sums_for_file(sums_body, "missing.exe"), None);
+    }
+
+    #[test]
+    fn is_msix_installer_path_matches_msix_and_msixbundle_case_insensitively() {
+        assert!(is_msix_installer_path(Path::new(
+            r"C:\Users\Alice\Downloads\Codex-Desktop-x64.msix"
+        )));
+        assert!(is_msix_installer_path(Path::new(
+            r"C:\Users\Alice\Downloads\ChatGPT-arm64.MSIX"
+        )));
+        assert!(is_msix_installer_path(Path::new(
+            "/tmp/AppPackage.MsixBundle"
+        )));
+        assert!(!is_msix_installer_path(Path::new(
+            r"C:\Users\Alice\Downloads\Claude-Setup-x64.exe"
+        )));
+        assert!(!is_msix_installer_path(Path::new("/tmp/Codex.dmg")));
+        assert!(!is_msix_installer_path(Path::new("/tmp/msix")));
+    }
+
+    #[test]
+    fn diagnose_windows_msix_install_error_maps_uac_and_all_hresult_codes() {
+        // 1. Explicit UAC cancellation flag
+        let uac_flag = diagnose_windows_msix_install_error("Codex 桌面端", "", true);
+        assert!(!uac_flag.should_open_store_fallback);
+        assert!(uac_flag.user_message.contains("已取消 Windows 管理员授权"));
+        assert!(uac_flag.user_message.contains("Codex 桌面端"));
+
+        // 2. UAC cancellation detected via error text (1223 / English / Chinese)
+        for msg in [
+            "LAUNCH_ERR:1223:The operation was canceled by the user.",
+            "The operation was canceled by the user.",
+            "操作已被用户取消。",
+        ] {
+            let diag = diagnose_windows_msix_install_error("Codex 桌面端", msg, false);
+            assert!(!diag.should_open_store_fallback, "msg={msg}");
+            assert!(
+                diag.user_message.contains("已取消 Windows 管理员授权"),
+                "msg={msg}"
+            );
+        }
+
+        // 3. 0x80070422 (AppXSVC disabled)
+        let svc = diagnose_windows_msix_install_error(
+            "Codex 桌面端",
+            "Deployment failed with HRESULT: 0x80070422, The service cannot be started",
+            false,
+        );
+        assert!(!svc.should_open_store_fallback);
+        assert!(svc.user_message.contains("0x80070422"));
+        assert!(svc.user_message.contains("AppXSVC"));
+
+        // 4. 0x80073CF3 (missing framework dependency, case-insensitive)
+        let dep = diagnose_windows_msix_install_error(
+            "Codex 桌面端",
+            "Add-AppxPackage : Deployment failed with HRESULT: 0x80073cf3, Package failed updates",
+            false,
+        );
+        assert!(dep.should_open_store_fallback);
+        assert!(dep.user_message.contains("0x80073CF3"));
+        assert!(dep.user_message.contains("Microsoft Store"));
+
+        // 5. 0x80073CFF (sideloading disabled)
+        let policy = diagnose_windows_msix_install_error(
+            "Codex 桌面端",
+            "HRESULT: 0x80073CFF sideloading policy",
+            false,
+        );
+        assert!(policy.should_open_store_fallback);
+        assert!(policy.user_message.contains("0x80073CFF"));
+        assert!(policy.user_message.contains("开发人员模式"));
+
+        // 6. 0x80073D02 (resources in use)
+        let in_use = diagnose_windows_msix_install_error(
+            "Codex 桌面端",
+            "error 0x80073D02: Unable to install because resources are in use",
+            false,
+        );
+        assert!(!in_use.should_open_store_fallback);
+        assert!(in_use.user_message.contains("0x80073D02"));
+
+        // 7. 0x800B0109 (untrusted certificate chain)
+        let cert = diagnose_windows_msix_install_error(
+            "Codex 桌面端",
+            "HRESULT 0x800B0109: untrusted root",
+            false,
+        );
+        assert!(cert.should_open_store_fallback);
+        assert!(cert.user_message.contains("0x800B0109"));
+
+        // 8. Default fallback: sanitizes multiline/long error snippet <= 220 chars and enables store fallback
+        let long_raw = format!("line1\r\n\tline2  {}", "X".repeat(300));
+        let fallback = diagnose_windows_msix_install_error("Codex 桌面端", &long_raw, false);
+        assert!(fallback.should_open_store_fallback);
+        assert!(!fallback.user_message.contains('\n'));
+        assert!(!fallback.user_message.contains('\r'));
+        assert!(fallback.user_message.contains("line1 line2"));
+        let snippet = sanitize_msix_error_snippet(&long_raw);
+        assert!(snippet.chars().count() <= 220);
+        assert!(snippet.ends_with("..."));
     }
 }

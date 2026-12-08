@@ -45,7 +45,13 @@ const BASE_VENDORS = [
   "Moonshot Kimi",
 ] as const;
 
-const EXTRA_VENDOR_ORDER = ["Google", "xAI", "通义千问", "MiniMax"] as const;
+const EXTRA_VENDOR_ORDER = [
+  "MiniMax",
+  "诛冬",
+  "Google",
+  "xAI",
+  "通义千问",
+] as const;
 
 const fallbackGroupMeta = new Map(
   ZHUDONG_FALLBACK_GROUPS.map((g) => [g.name, g]),
@@ -56,6 +62,7 @@ const fallbackModelMeta = new Map(
 
 function inferVendorFromModelId(id: string, liveVendor?: string): string {
   if (liveVendor && liveVendor.trim()) return liveVendor.trim();
+  if (id.includes("诛冬")) return "诛冬";
   const lower = id.toLowerCase();
   if (lower.startsWith("claude")) return "Anthropic";
   if (
@@ -85,6 +92,7 @@ function guessTargetAppForVendor(vendor: string): AppId {
   if (vendor === "OpenAI") return "codex";
   if (vendor === "DeepSeek") return "dsh";
   if (vendor === "Moonshot Kimi") return "kimi";
+  if (vendor === "MiniMax" || vendor === "诛冬") return "workbuddy";
   if (vendor === "Google") return "gemini";
   if (vendor === "xAI") return "opencode";
   return "opencode";
@@ -615,7 +623,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
             </div>
           </section>
 
-          {/* 13 Commercial Groups Grid */}
+          {/* Commercial Groups Grid */}
           <section className="space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="m-0 text-section text-fg-1">
