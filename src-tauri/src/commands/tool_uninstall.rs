@@ -752,10 +752,11 @@ fn wsl_plan_and_process(
 
 #[cfg(any(target_os = "windows", test))]
 fn wsl_probe_script(tool: &str) -> String {
+    let exe = super::tool_executable(tool);
     format!(
         "sh -c {}",
         shell_single_quote(&format!(
-            "entry=$(command -v {tool}) && real=$(readlink -f -- \"$entry\") && [ -f \"$real\" ] && printf '__CC_SWITCH_UNINSTALL__\\n%s\\n%s\\n' \"$entry\" \"$real\""
+            "entry=$(command -v {exe}) && real=$(readlink -f -- \"$entry\") && [ -f \"$real\" ] && printf '__CC_SWITCH_UNINSTALL__\\n%s\\n%s\\n' \"$entry\" \"$real\""
         ))
     )
 }
@@ -886,6 +887,7 @@ fn parse_wsl_installation(stdout: &str) -> Result<(String, String), String> {
 
 #[cfg(any(target_os = "windows", test))]
 fn wsl_uninstall_command(tool: &str, path: &str, real: &str) -> Result<String, String> {
+    let exe = super::tool_executable(tool);
     if real.contains("/Cellar/") || real.contains("/Caskroom/") {
         // WSL support is limited to verified npm prefixes and Hermes' own uninstaller.
         // A formula's libexec/node_modules must not fall through to npm.
@@ -904,7 +906,7 @@ fn wsl_uninstall_command(tool: &str, path: &str, real: &str) -> Result<String, S
             .find_map(|package| {
                 real.split_once(&format!("/lib/node_modules/{package}/"))
                     .filter(|(prefix, _)| {
-                        !prefix.is_empty() && path == format!("{prefix}/bin/{tool}")
+                        !prefix.is_empty() && path == format!("{prefix}/bin/{exe}")
                     })
                     .map(|(prefix, _)| (package, prefix))
             })
@@ -927,7 +929,7 @@ fn wsl_uninstall_command(tool: &str, path: &str, real: &str) -> Result<String, S
     // The outer shell may be fish. All POSIX syntax stays inside an explicit sh.
     // Recheck the target just before running; do not accept a dangling shim as success.
     let script = format!(
-        "entry={} && [ \"$(command -v {tool})\" = \"$entry\" ] && [ \"$(readlink -f -- \"$entry\")\" = {} ] && {removal} && {{ {{ [ ! -e \"$entry\" ] && [ ! -L \"$entry\" ]; }} || {{ echo 'Application is still installed' >&2; exit 1; }}; }}",
+        "entry={} && [ \"$(command -v {exe})\" = \"$entry\" ] && [ \"$(readlink -f -- \"$entry\")\" = {} ] && {removal} && {{ {{ [ ! -e \"$entry\" ] && [ ! -L \"$entry\" ]; }} || {{ echo 'Application is still installed' >&2; exit 1; }}; }}",
         shell_single_quote(path), shell_single_quote(real)
     );
     Ok(format!("sh -c {}", shell_single_quote(&script)))
@@ -1494,6 +1496,26 @@ mod tests {
         )
         .unwrap();
         assert!(openclaw.contains("uninstall --service --yes --non-interactive && npm uninstall"));
+
+        assert!(wsl_probe_script("qoder").contains("command -v qodercli"));
+        assert!(wsl_probe_script("qodercn").contains("command -v qoderclicn"));
+        let qoder = wsl_uninstall_command(
+            "qoder",
+            "/usr/local/bin/qodercli",
+            "/usr/local/lib/node_modules/@qoder-ai/qodercli/bin/qodercli.js",
+        )
+        .unwrap();
+        assert!(qoder.contains("command -v qodercli"));
+        assert!(qoder.contains("npm uninstall -g --prefix"));
+        assert!(qoder.contains(" @qoder-ai/qodercli "));
+        let qodercn = wsl_uninstall_command(
+            "qodercn",
+            "/usr/local/bin/qoderclicn",
+            "/usr/local/lib/node_modules/@qodercn-ai/qoderclicn/bin/qoderclicn.js",
+        )
+        .unwrap();
+        assert!(qodercn.contains("command -v qoderclicn"));
+        assert!(qodercn.contains(" @qodercn-ai/qoderclicn "));
     }
 
     #[test]

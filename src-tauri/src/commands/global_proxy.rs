@@ -106,21 +106,15 @@ pub struct ProxyTestResult {
 /// 使用多个测试目标，任一成功即认为代理可用。
 #[tauri::command]
 pub async fn test_proxy_url(url: String) -> Result<ProxyTestResult, String> {
-    if url.trim().is_empty() {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
         return Err("Proxy URL is empty".to_string());
     }
 
     let start = Instant::now();
 
-    // 构建带代理的临时客户端
-    let proxy = reqwest::Proxy::all(&url).map_err(|e| format!("Invalid proxy URL: {e}"))?;
-
-    let client = reqwest::Client::builder()
-        .proxy(proxy)
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Failed to build client: {e}"))?;
+    // 构建带代理的临时客户端（复用 rustls + 原生根证书 + scheme 校验 + 禁重定向）
+    let client = http_client::no_redirect_with_proxy(Some(trimmed), Duration::from_secs(10))?;
 
     // 使用多个测试目标，提高兼容性
     // 优先使用 httpbin（专门用于 HTTP 测试），回退到其他公共端点
@@ -138,7 +132,7 @@ pub async fn test_proxy_url(url: String) -> Result<ProxyTestResult, String> {
                 let latency = start.elapsed().as_millis() as u64;
                 log::debug!(
                     "[GlobalProxy] Test successful: {} -> {} via {} ({}ms)",
-                    http_client::mask_url(&url),
+                    http_client::mask_url(trimmed),
                     test_url,
                     resp.status(),
                     latency
@@ -164,7 +158,7 @@ pub async fn test_proxy_url(url: String) -> Result<ProxyTestResult, String> {
 
     log::debug!(
         "[GlobalProxy] Test failed: {} -> {} ({}ms)",
-        http_client::mask_url(&url),
+        http_client::mask_url(trimmed),
         error_msg,
         latency
     );

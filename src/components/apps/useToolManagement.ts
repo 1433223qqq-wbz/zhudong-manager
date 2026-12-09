@@ -324,6 +324,7 @@ let toolVersionRequestSequence = 0;
 // 强制重查另起一次，只有最新的那次可以写入。
 let inflightInstallations: Promise<void> | null = null;
 let installationLoadSequence = 0;
+let installReportsLoaded = false;
 const latestToolVersionRequests = new Map<string, number>();
 
 /**
@@ -475,7 +476,11 @@ function commitToolVersionResults(
 // 不联网。快速重挂、启动时的后台检查和页面共用在途请求；「检查更新」强制重查，且只有
 // 最新一次的结果可写入，免得慢的旧响应盖掉刚写入的新数据。
 function loadInstallReports(options?: { force?: boolean }): Promise<void> {
-  if (!options?.force && toolManagementState.installReports) {
+  if (
+    !options?.force &&
+    installReportsLoaded &&
+    toolManagementState.installReports
+  ) {
     return Promise.resolve();
   }
   if (!options?.force && inflightInstallations) return inflightInstallations;
@@ -488,9 +493,18 @@ function loadInstallReports(options?: { force?: boolean }): Promise<void> {
       for (const report of reports) {
         next[report.tool as ToolName] = report;
       }
+      installReportsLoaded = true;
       updateToolManagementState({ installReports: next });
     } catch (error) {
       console.error("[useToolManagement] listToolInstallations failed", error);
+      if (
+        requestId === installationLoadSequence &&
+        toolManagementState.installReports === null
+      ) {
+        // 探测失败时将 installReports 收敛为 {}，避免 MyAiAppsView 永久停在「检测中...」，
+        // 同时保持 installReportsLoaded = false 以便后续重试或手动刷新重新探测。
+        updateToolManagementState({ installReports: {} });
+      }
     } finally {
       if (requestId === installationLoadSequence) {
         inflightInstallations = null;
@@ -906,6 +920,7 @@ export function useToolManagement(
           conflicts += 1;
         }
       }
+      installReportsLoaded = true;
       updateToolManagementState({ installReports });
       setToolDiagnostics(next);
       if (conflicts === 0) {

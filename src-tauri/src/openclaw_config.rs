@@ -322,6 +322,7 @@ impl OpenClawConfigDocument {
         Ok(())
     }
 
+    #[cfg(test)]
     fn save(self) -> Result<OpenClawWriteOutcome, AppError> {
         let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
         self.save_locked()
@@ -341,15 +342,14 @@ impl OpenClawConfigDocument {
         }
 
         let next_source = self.text.to_string();
-        if current_source.as_deref() == Some(next_source.as_str()) {
-            let warnings = scan_openclaw_health_from_value(
-                &json5::from_str::<Value>(&next_source).map_err(|e| {
-                    AppError::Config(format!(
-                        "Failed to parse unchanged OpenClaw config as JSON5: {e}"
-                    ))
-                })?,
-            );
+        let parsed_next = json5::from_str::<Value>(&next_source).map_err(|e| {
+            AppError::Config(format!(
+                "Failed to parse generated OpenClaw config as JSON5 before writing: {e}"
+            ))
+        })?;
+        let warnings = scan_openclaw_health_from_value(&parsed_next);
 
+        if current_source.as_deref() == Some(next_source.as_str()) {
             return Ok(OpenClawWriteOutcome {
                 backup_path: None,
                 warnings,
@@ -364,14 +364,6 @@ impl OpenClawConfigDocument {
 
         atomic_write_private(&self.path, next_source.as_bytes())?;
 
-        let warnings = scan_openclaw_health_from_value(
-            &json5::from_str::<Value>(&next_source).map_err(|e| {
-                AppError::Config(format!(
-                    "Failed to parse newly written OpenClaw config as JSON5: {e}"
-                ))
-            })?,
-        );
-
         log::debug!("OpenClaw config written to {:?}", self.path);
         Ok(OpenClawWriteOutcome {
             backup_path,
@@ -381,9 +373,10 @@ impl OpenClawConfigDocument {
 }
 
 fn write_root_section(section: &str, value: &Value) -> Result<OpenClawWriteOutcome, AppError> {
+    let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
     let mut document = OpenClawConfigDocument::load()?;
     document.set_root_section(section, value)?;
-    document.save()
+    document.save_locked()
 }
 
 fn create_openclaw_backup(source: &str) -> Result<PathBuf, AppError> {
@@ -508,12 +501,11 @@ fn value_to_rt_value(value: &Value, parent_indent: &str) -> Result<RtJSONValue, 
 }
 
 fn reindent_json5_block(source: &str, parent_indent: &str) -> String {
-    let normalized = normalize_json_five_output(source);
-    if parent_indent.is_empty() || !normalized.contains('\n') {
-        return normalized;
+    if parent_indent.is_empty() || !source.contains('\n') {
+        return source.to_string();
     }
 
-    let mut lines = normalized.lines();
+    let mut lines = source.lines();
     let Some(first_line) = lines.next() else {
         return String::new();
     };
@@ -525,10 +517,6 @@ fn reindent_json5_block(source: &str, parent_indent: &str) -> String {
         result.push_str(line);
     }
     result
-}
-
-fn normalize_json_five_output(source: &str) -> String {
-    source.replace("\\/", "/")
 }
 
 fn make_root_pair(key: &str, value: RtJSONValue, closing_ws: String) -> RtJSONKeyValuePair {
@@ -770,7 +758,9 @@ pub fn get_default_model() -> Result<Option<OpenClawDefaultModel>, AppError> {
 
 /// 设置默认模型配置（agents.defaults.model）
 pub fn set_default_model(model: &OpenClawDefaultModel) -> Result<OpenClawWriteOutcome, AppError> {
-    let mut config = read_openclaw_config()?;
+    let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
+    let mut document = OpenClawConfigDocument::load()?;
+    let mut config = document.parsed_value()?;
     let root = ensure_object(&mut config);
     let agents = root
         .entry("agents".to_string())
@@ -787,7 +777,8 @@ pub fn set_default_model(model: &OpenClawDefaultModel) -> Result<OpenClawWriteOu
         .get("agents")
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
-    write_root_section("agents", &agents_value)
+    document.set_root_section("agents", &agents_value)?;
+    document.save_locked()
 }
 
 /// 读取模型目录/允许列表（agents.defaults.models）
@@ -811,7 +802,9 @@ pub fn get_model_catalog() -> Result<Option<HashMap<String, OpenClawModelCatalog
 pub fn set_model_catalog(
     catalog: &HashMap<String, OpenClawModelCatalogEntry>,
 ) -> Result<OpenClawWriteOutcome, AppError> {
-    let mut config = read_openclaw_config()?;
+    let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
+    let mut document = OpenClawConfigDocument::load()?;
+    let mut config = document.parsed_value()?;
     let root = ensure_object(&mut config);
     let agents = root
         .entry("agents".to_string())
@@ -828,7 +821,8 @@ pub fn set_model_catalog(
         .get("agents")
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
-    write_root_section("agents", &agents_value)
+    document.set_root_section("agents", &agents_value)?;
+    document.save_locked()
 }
 
 // ============================================================================
@@ -852,7 +846,9 @@ pub fn get_agents_defaults() -> Result<Option<OpenClawAgentsDefaults>, AppError>
 pub fn set_agents_defaults(
     defaults: &OpenClawAgentsDefaults,
 ) -> Result<OpenClawWriteOutcome, AppError> {
-    let mut config = read_openclaw_config()?;
+    let _guard = crate::sync_utils::lock_file_operation(openclaw_write_lock());
+    let mut document = OpenClawConfigDocument::load()?;
+    let mut config = document.parsed_value()?;
     let root = ensure_object(&mut config);
     let agents = root
         .entry("agents".to_string())
@@ -867,7 +863,8 @@ pub fn set_agents_defaults(
         .get("agents")
         .cloned()
         .unwrap_or_else(|| Value::Object(Map::new()));
-    write_root_section("agents", &agents_value)
+    document.set_root_section("agents", &agents_value)?;
+    document.save_locked()
 }
 
 // ============================================================================
@@ -1159,6 +1156,26 @@ mod tests {
             for idx in 0..6 {
                 assert!(providers.contains_key(&format!("p-{idx}")));
             }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn provider_write_preserves_backslash_slash_sequences() {
+        let source = "{\n  models: {\n    mode: 'merge',\n    providers: {},\n  },\n}\n";
+
+        with_test_paths(source, |_| {
+            set_provider(
+                "escaped",
+                json!({
+                    "api": "openai-completions",
+                    "pattern": r"foo\/bar",
+                }),
+            )
+            .unwrap();
+
+            let providers = get_providers().unwrap();
+            assert_eq!(providers["escaped"]["pattern"], json!(r"foo\/bar"));
         });
     }
 }

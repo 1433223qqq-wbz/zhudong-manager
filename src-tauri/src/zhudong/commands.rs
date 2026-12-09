@@ -133,18 +133,8 @@ pub async fn zhudong_list_tokens(
         let billing = ZhudongClient::probe_api_key(&snapshot.base_url, &key)
             .await
             .ok();
-        let (remain_cny, used_cny, unlimited_quota) = match billing {
-            Some(ref b) if b.valid => {
-                // new-api 无限额度常以超大上限（如 100,000,000）或 0 表示
-                let unlimited = b.hard_limit_usd >= 100_000_000.0 || b.hard_limit_usd == 0.0;
-                (b.remaining_usd, b.used_usd, unlimited)
-            }
-            _ => (0.0, 0.0, false),
-        };
-        let status = match billing {
-            Some(ref b) if !b.valid => 0,
-            _ => 1,
-        };
+        let (status, remain_cny, used_cny, unlimited_quota) =
+            resolve_quick_key_billing_fields(billing.as_ref());
         let unit = snapshot.quota_per_unit.max(1) as f64;
         let synthetic = ZhudongToken {
             id: 0,
@@ -523,4 +513,111 @@ pub async fn zhudong_migrate_legacy_providers(
     tauri::async_runtime::spawn_blocking(move || migrate_legacy_domain_providers(&app_state))
         .await
         .map_err(|e| format!("迁移旧域名供应商任务失败: {e}"))
+}
+
+fn resolve_quick_key_billing_fields(billing: Option<&ZhudongKeyBilling>) -> (i32, f64, f64, bool) {
+    let (remain_cny, used_cny, unlimited_quota) = match billing {
+        Some(b) if b.valid => {
+            // new-api 无限额度以超大上限（如 100,000,000）表示；billing 接口不可用或真实 $0 余额绝不误判为无限
+            let unlimited = b.billing_available && b.hard_limit_usd >= 100_000_000.0;
+            (b.remaining_usd, b.used_usd, unlimited)
+        }
+        _ => (0.0, 0.0, false),
+    };
+    let status = match billing {
+        Some(b) if !b.valid && !b.network_error => 0,
+        _ => 1,
+    };
+    (status, remain_cny, used_cny, unlimited_quota)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_billing() -> ZhudongKeyBilling {
+        ZhudongKeyBilling {
+            valid: false,
+            hard_limit_usd: 0.0,
+            used_usd: 0.0,
+            remaining_usd: 0.0,
+            models: Vec::new(),
+            latency_ms: 10,
+            message: String::new(),
+            network_error: false,
+            billing_available: false,
+        }
+    }
+
+    #[test]
+    fn quick_key_billing_distinguishes_offline_disabled_zero_and_unlimited() {
+        // Offline / transport error must NOT mark key disabled (status=0)
+        let offline = ZhudongKeyBilling {
+            valid: false,
+            network_error: true,
+            billing_available: false,
+            ..sample_billing()
+        };
+        assert_eq!(
+            resolve_quick_key_billing_fields(Some(&offline)),
+            (1, 0.0, 0.0, false)
+        );
+        assert_eq!(resolve_quick_key_billing_fields(None), (1, 0.0, 0.0, false));
+
+        // Explicit server rejection (HTTP 401/403) marks key disabled (status=0)
+        let rejected = ZhudongKeyBilling {
+            valid: false,
+            network_error: false,
+            billing_available: false,
+            ..sample_billing()
+        };
+        assert_eq!(
+            resolve_quick_key_billing_fields(Some(&rejected)),
+            (0, 0.0, 0.0, false)
+        );
+
+        // Valid key with unavailable billing or $0 hard limit must NOT be treated as unlimited
+        let no_billing = ZhudongKeyBilling {
+            valid: true,
+            hard_limit_usd: 0.0,
+            used_usd: 0.0,
+            remaining_usd: 0.0,
+            network_error: false,
+            billing_available: false,
+            ..sample_billing()
+        };
+        assert_eq!(
+            resolve_quick_key_billing_fields(Some(&no_billing)),
+            (1, 0.0, 0.0, false)
+        );
+
+        let zero_quota = ZhudongKeyBilling {
+            valid: true,
+            hard_limit_usd: 0.0,
+            used_usd: 5.0,
+            remaining_usd: 0.0,
+            network_error: false,
+            billing_available: true,
+            ..sample_billing()
+        };
+        assert_eq!(
+            resolve_quick_key_billing_fields(Some(&zero_quota)),
+            (1, 0.0, 5.0, false)
+        );
+
+        // Valid key with huge hard limit and available billing is unlimited
+        let unlimited = ZhudongKeyBilling {
+            valid: true,
+            hard_limit_usd: 100_000_000.0,
+            used_usd: 12.5,
+            remaining_usd: 99_999_987.5,
+            network_error: false,
+            billing_available: true,
+            ..sample_billing()
+        };
+        assert_eq!(
+            resolve_quick_key_billing_fields(Some(&unlimited)),
+            (1, 99_999_987.5, 12.5, true)
+        );
+    }
 }

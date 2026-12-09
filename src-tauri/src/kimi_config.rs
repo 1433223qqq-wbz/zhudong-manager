@@ -103,7 +103,8 @@ pub(crate) fn read(path: &Path) -> Result<Value, AppError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
         Err(error) => return Err(AppError::io(path, error)),
     };
-    let value: Value = toml::from_str(&text)
+    let text = text.trim_start_matches('\u{feff}');
+    let value: Value = toml::from_str(text)
         .map_err(|_| AppError::Config("Invalid Kimi Code TOML configuration".into()))?;
     if !value.is_object()
         || ["providers", "models"]
@@ -258,8 +259,13 @@ pub(crate) fn validate_provider(id: &str, config: &Value) -> Result<(), AppError
 /// Preserve TOML comments and all tables outside the edited provider's nodes.
 fn write(path: &Path, before: &Value, after: &Value) -> Result<(), AppError> {
     let text = {
-        let original = fs::read_to_string(path).unwrap_or_default();
+        let original = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(AppError::io(path, error)),
+        };
         let mut document = original
+            .trim_start_matches('\u{feff}')
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| AppError::Config("Invalid Kimi Code TOML configuration".into()))?;
         let serialized = toml::to_string(after).map_err(|e| AppError::Config(e.to_string()))?;
@@ -598,22 +604,22 @@ fn replace_and_switch_at<T>(
     )
 }
 
-pub(crate) fn remove_provider_and_restore_default_and_commit<T>(
+pub(crate) fn remove_provider_and_restore_default_and_commit(
     id: &str,
     restore_default_model: Option<&str>,
-    commit: impl FnOnce() -> Result<T, AppError>,
-) -> Result<T, AppError> {
+    commit: impl FnOnce() -> Result<(), AppError>,
+) -> Result<bool, AppError> {
     let _guard = crate::sync_utils::lock_file_operation(&WRITE_LOCK);
     let path = config_path();
     remove_provider_and_restore_default_at(&path, id, restore_default_model, commit)
 }
 
-fn remove_provider_and_restore_default_at<T>(
+fn remove_provider_and_restore_default_at(
     path: &Path,
     id: &str,
     restore_default_model: Option<&str>,
-    commit: impl FnOnce() -> Result<T, AppError>,
-) -> Result<T, AppError> {
+    commit: impl FnOnce() -> Result<(), AppError>,
+) -> Result<bool, AppError> {
     let before = read(path)?;
     ensure_not_official(&before, id)?;
     if before
@@ -621,7 +627,8 @@ fn remove_provider_and_restore_default_at<T>(
         .and_then(|providers| providers.get(id))
         .is_none()
     {
-        return commit();
+        commit()?;
+        return Ok(false);
     }
 
     let before_models = before.get("models").and_then(Value::as_object);
@@ -645,14 +652,19 @@ fn remove_provider_and_restore_default_at<T>(
         .get("default_model")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let mut restored_saved = false;
     if !current_default.is_empty() && belongs_to_id(current_default) {
         let remaining_models = after.get("models").and_then(Value::as_object);
-        let replacement = restore_default_model
+        let saved_candidate = restore_default_model
             .map(str::trim)
             .filter(|candidate| !candidate.is_empty())
             .filter(|candidate| {
                 remaining_models.is_some_and(|models| models.contains_key(*candidate))
-            })
+            });
+        if saved_candidate.is_some() {
+            restored_saved = true;
+        }
+        let replacement = saved_candidate
             .or_else(|| {
                 remaining_models
                     .and_then(|models| models.keys().next())
@@ -689,7 +701,8 @@ fn remove_provider_and_restore_default_at<T>(
             }
         },
         commit,
-    )
+    )?;
+    Ok(restored_saved)
 }
 
 fn current_provider_in(document: &Value) -> Option<&str> {
@@ -1459,12 +1472,14 @@ mod tests {
         fs::write(&path, initial).unwrap();
 
         let mut committed = false;
-        remove_provider_and_restore_default_at(&path, "zhudong", Some("customer/fav"), || {
-            committed = true;
-            Ok(())
-        })
-        .unwrap();
+        let restored =
+            remove_provider_and_restore_default_at(&path, "zhudong", Some("customer/fav"), || {
+                committed = true;
+                Ok(())
+            })
+            .unwrap();
         assert!(committed);
+        assert!(restored);
         let saved = read(&path).unwrap();
         assert!(saved["providers"].get("zhudong").is_none());
         assert!(saved["models"].get("zhudong/m1").is_none());
@@ -1475,8 +1490,10 @@ mod tests {
         // Case 2: saved default_model missing -> falls back to first remaining model.
         let fallback_toml = "default_model = 'zhudong/m1'\n[providers.other]\ntype = 'openai'\napi_key = 'k1'\n[providers.zhudong]\ntype = 'openai'\napi_key = 'k3'\n[models.'other/m1']\nprovider = 'other'\nmodel = 'm1'\nmax_context_size = 32000\n[models.'zhudong/m1']\nprovider = 'zhudong'\nmodel = 'm1'\nmax_context_size = 128000\n";
         fs::write(&path, fallback_toml).unwrap();
-        remove_provider_and_restore_default_at(&path, "zhudong", Some("gone/model"), || Ok(()))
-            .unwrap();
+        let restored =
+            remove_provider_and_restore_default_at(&path, "zhudong", Some("gone/model"), || Ok(()))
+                .unwrap();
+        assert!(!restored);
         assert_eq!(
             read_default_model_at(&path).unwrap().as_deref(),
             Some("other/m1")
@@ -1485,18 +1502,37 @@ mod tests {
         // Case 3: no remaining models -> clears default_model to "".
         let sole_toml = "default_model = 'zhudong/m1'\n[providers.zhudong]\ntype = 'openai'\napi_key = 'k3'\n[models.'zhudong/m1']\nprovider = 'zhudong'\nmodel = 'm1'\nmax_context_size = 128000\n";
         fs::write(&path, sole_toml).unwrap();
-        remove_provider_and_restore_default_at(&path, "zhudong", None, || Ok(())).unwrap();
+        let restored =
+            remove_provider_and_restore_default_at(&path, "zhudong", None, || Ok(())).unwrap();
+        assert!(!restored);
         assert_eq!(read(&path).unwrap()["default_model"], json!(""));
         assert_eq!(read_default_model_at(&path).unwrap(), None);
 
         // Case 4: missing provider still runs commit without error.
         let mut ran_commit = false;
-        remove_provider_and_restore_default_at(&path, "nonexistent", None, || {
+        let restored = remove_provider_and_restore_default_at(&path, "nonexistent", None, || {
             ran_commit = true;
             Ok(())
         })
         .unwrap();
         assert!(ran_commit);
+        assert!(!restored);
+
+        // Case 4b: removing an inactive provider does not claim saved default was restored.
+        let inactive_toml = "default_model = 'zhudong-2/m2'\n[providers.customer]\ntype = 'openai'\napi_key = 'k1'\n[providers.zhudong-1]\ntype = 'openai'\napi_key = 'k2'\n[providers.zhudong-2]\ntype = 'openai'\napi_key = 'k3'\n[models.'customer/fav']\nprovider = 'customer'\nmodel = 'fav'\nmax_context_size = 64000\n[models.'zhudong-1/m1']\nprovider = 'zhudong-1'\nmodel = 'm1'\nmax_context_size = 128000\n[models.'zhudong-2/m2']\nprovider = 'zhudong-2'\nmodel = 'm2'\nmax_context_size = 128000\n";
+        fs::write(&path, inactive_toml).unwrap();
+        let restored = remove_provider_and_restore_default_at(
+            &path,
+            "zhudong-1",
+            Some("customer/fav"),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!restored);
+        assert_eq!(
+            read_default_model_at(&path).unwrap().as_deref(),
+            Some("zhudong-2/m2")
+        );
 
         // Case 5: refuses to remove official OAuth provider.
         let official_toml = "default_model = 'kimi-code/k3'\n[providers.'managed:kimi-code']\ntype = 'kimi'\nbase_url = 'https://api.kimi.com/coding/v1'\napi_key = ''\n[providers.'managed:kimi-code'.oauth]\nstorage = 'file'\nkey = 'oauth/kimi-code'\n[models.'kimi-code/k3']\nprovider = 'managed:kimi-code'\nmodel = 'k3'\nmax_context_size = 262144\n";
@@ -1505,5 +1541,25 @@ mod tests {
             remove_provider_and_restore_default_at(&path, OFFICIAL_PROVIDER_ID, None, || Ok(()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn kimi_read_and_write_handle_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "\u{feff}# keep comment\ndefault_model = 'old/m'\n[providers.old]\ntype = 'openai'\napi_key = 'k1'\n[models.'old/m']\nprovider = 'old'\nmodel = 'm'\nmax_context_size = 32000\n",
+        )
+        .unwrap();
+
+        let parsed = read(&path).unwrap();
+        assert_eq!(parsed["default_model"], json!("old/m"));
+
+        update(&path, "new", Some(node()), true).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.starts_with('\u{feff}'));
+        assert!(written.contains("# keep comment"));
+        assert!(read(&path).unwrap()["providers"].get("new").is_some());
     }
 }

@@ -86,31 +86,12 @@ impl ProxyService {
     }
 
     async fn start_server(&self) -> Result<ProxyServerInfo, String> {
-        // 1. 启动时自动设置 proxy_enabled = true
-        let mut global_config = self
-            .db
-            .get_global_proxy_config()
-            .await
-            .map_err(|e| format!("获取全局代理配置失败: {e}"))?;
+        let mut server_guard = self.server.write().await;
 
-        if !global_config.proxy_enabled {
-            global_config.proxy_enabled = true;
-            self.db
-                .update_global_proxy_config(global_config.clone())
-                .await
-                .map_err(|e| format!("更新代理总开关失败: {e}"))?;
-        }
-
-        // 2. 获取配置
-        let config = self
-            .db
-            .get_listen_config()
-            .await
-            .map_err(|e| format!("获取代理配置失败: {e}"))?;
-
-        // 3. 若已在运行：确保持久化状态（如需要）并返回当前信息
-        if let Some(server) = self.server.read().await.as_ref() {
+        // 1. 若已在运行：确保持久化开关为开启状态并返回当前信息
+        if let Some(server) = server_guard.as_ref() {
             let status = server.get_status().await;
+            self.persist_started_state(None).await?;
             return Ok(ProxyServerInfo {
                 address: status.address,
                 port: status.port,
@@ -119,7 +100,14 @@ impl ProxyService {
             });
         }
 
-        // 4. 创建并启动服务器；若默认/已保存端口被占用或被系统保留（如 Windows os error 10048/10013），
+        // 2. 获取配置（尚未写入 proxy_enabled = true，避免绑定失败留下脏状态）
+        let config = self
+            .db
+            .get_listen_config()
+            .await
+            .map_err(|e| format!("获取代理配置失败: {e}"))?;
+
+        // 3. 创建并启动服务器；若默认/已保存端口被占用或被系统保留（如 Windows os error 10048/10013），
         // 自动探测并切换至空闲端口并回写持久化配置，避免 Claude Desktop 等本地路由接入卡死。
         let app_handle = self.app_handle.read().await.clone();
         let (server, info, switched_port) = {
@@ -179,22 +167,44 @@ impl ProxyService {
             }
         };
 
-        let persist_result = if switched_port {
-            self.persist_resolved_listen_port(info.port).await
-        } else {
-            self.persist_ephemeral_listen_port_if_needed(&config, info.port)
-                .await
-        };
-        if let Err(e) = persist_result {
+        // 4. 仅在服务器绑定启动成功后，一次性持久化 proxy_enabled = true 与解析后的端口
+        let resolved_port = (switched_port || config.listen_port == 0).then_some(info.port);
+        if let Err(e) = self.persist_started_state(resolved_port).await {
             let _ = server.stop().await;
             return Err(e);
         }
 
         // 5. 保存服务器实例
-        *self.server.write().await = Some(server);
+        *server_guard = Some(server);
 
         log::info!("代理服务器已启动: {}:{}", info.address, info.port);
         Ok(info)
+    }
+
+    async fn persist_started_state(&self, resolved_port: Option<u16>) -> Result<(), String> {
+        let mut global_config = self
+            .db
+            .get_global_proxy_config()
+            .await
+            .map_err(|e| format!("获取全局代理配置失败: {e}"))?;
+        let mut changed = false;
+        if !global_config.proxy_enabled {
+            global_config.proxy_enabled = true;
+            changed = true;
+        }
+        if let Some(actual_port) = resolved_port {
+            if global_config.listen_port != actual_port {
+                global_config.listen_port = actual_port;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.db
+            .update_global_proxy_config(global_config)
+            .await
+            .map_err(|e| format!("更新代理启动配置失败: {e}"))
     }
 
     async fn persist_ephemeral_listen_port_if_needed(
@@ -903,5 +913,44 @@ mod tests {
 
         service.stop().await.unwrap();
         drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn failed_start_does_not_leave_proxy_enabled_in_db() {
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        let mut global = db.get_global_proxy_config().await.unwrap();
+        global.proxy_enabled = false;
+        global.listen_address = "999.999.999.999".to_string();
+        db.update_global_proxy_config(global).await.unwrap();
+
+        let err = service
+            .start()
+            .await
+            .expect_err("invalid listen address must fail to start");
+        assert!(err.contains("启动代理服务器失败"), "{err}");
+        assert!(!service.is_running().await);
+        assert!(
+            !db.get_global_proxy_config().await.unwrap().proxy_enabled,
+            "启动失败后不应将 proxy_enabled 脏写为 true"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_serialize_and_return_same_server() {
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        let mut global = db.get_global_proxy_config().await.unwrap();
+        global.listen_address = "127.0.0.1".to_string();
+        global.listen_port = 0;
+        db.update_global_proxy_config(global).await.unwrap();
+
+        let (r1, r2) = tokio::join!(service.start(), service.start());
+        let info1 = r1.expect("first start should succeed");
+        let info2 = r2.expect("second start should reuse running server");
+        assert_eq!(info1.port, info2.port);
+        assert!(db.get_global_proxy_config().await.unwrap().proxy_enabled);
+
+        service.stop().await.unwrap();
     }
 }

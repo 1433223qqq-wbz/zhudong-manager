@@ -1,4 +1,4 @@
-use crate::config::{get_home_dir, write_text_file};
+use crate::config::{atomic_write_private, get_home_dir};
 use crate::error::AppError;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ pub fn get_gemini_env_path() -> PathBuf {
 pub fn parse_env_file(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
 
-    for line in content.lines() {
+    for line in content.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
 
         // 跳过空行和注释
@@ -107,6 +107,7 @@ pub fn remove_env_entries_preserving_layout(
     content: &str,
     doomed: &HashMap<String, String>,
 ) -> Option<String> {
+    let content = content.trim_start_matches('\u{feff}');
     let mut removed = false;
     let mut kept: Vec<&str> = Vec::new();
 
@@ -120,7 +121,7 @@ pub fn remove_env_entries_preserving_layout(
             && entry.split_once('=').is_some_and(|(key, value)| {
                 doomed
                     .get(key.trim())
-                    .is_some_and(|doomed_value| doomed_value == value.trim())
+                    .is_some_and(|doomed_value| doomed_value == env_value(value))
             });
 
         if hit {
@@ -173,18 +174,7 @@ pub fn write_gemini_env_text_atomic(content: &str) -> Result<(), AppError> {
         }
     }
 
-    write_text_file(&path, content)?;
-
-    // 设置文件权限为 600（仅所有者可读写）
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&path)
-            .map_err(|e| AppError::io(&path, e))?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&path, perms).map_err(|e| AppError::io(&path, e))?;
-    }
+    atomic_write_private(&path, content.as_bytes())?;
 
     Ok(())
 }
@@ -561,5 +551,28 @@ KEY_WITH-DASH=value";
         doomed.insert("GEMINI_API_KEY".to_string(), "leaked".to_string());
 
         assert!(remove_env_entries_preserving_layout(content, &doomed).is_none());
+    }
+
+    #[test]
+    fn test_env_bom_and_quoted_or_commented_removal() {
+        let content = "\u{feff}GEMINI_API_KEY=\"leaked\" # comment\nGOOGLE_GEMINI_BASE_URL='https://old.example'\nKEEP_ME=1\n";
+        let parsed = parse_env_file(content);
+        assert_eq!(
+            parsed.get("GEMINI_API_KEY").map(String::as_str),
+            Some("leaked")
+        );
+        assert_eq!(
+            parsed.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            Some("https://old.example")
+        );
+
+        let mut doomed = HashMap::new();
+        doomed.insert("GEMINI_API_KEY".to_string(), "leaked".to_string());
+        doomed.insert(
+            "GOOGLE_GEMINI_BASE_URL".to_string(),
+            "https://old.example".to_string(),
+        );
+        let cleaned = remove_env_entries_preserving_layout(content, &doomed).unwrap();
+        assert_eq!(cleaned, "KEEP_ME=1\n");
     }
 }

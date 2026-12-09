@@ -302,7 +302,71 @@ pub(crate) fn rewrite_legacy_zhudong_urls_in_value(value: &mut Value) -> bool {
     }
 }
 
+fn is_bare_zhudong_v1_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    is_known_zhudong_host(host) && parsed.path().trim_end_matches('/') == "/v1"
+}
+
+fn workbuddy_settings_have_bare_zhudong_v1_url(settings: &Value) -> bool {
+    if settings
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(is_bare_zhudong_v1_url)
+    {
+        return true;
+    }
+    settings
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|model| {
+                model
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_bare_zhudong_v1_url)
+            })
+        })
+}
+
+fn normalize_workbuddy_zhudong_urls_in_settings(settings: &mut Value) -> bool {
+    let target = format!("{DEFAULT_BASE_URL}/v1/chat/completions");
+    let mut changed = false;
+    if let Some(Value::String(url)) = settings.get_mut("url") {
+        if is_bare_zhudong_v1_url(url) {
+            *url = target.clone();
+            changed = true;
+        }
+    }
+    if let Some(models) = settings.get_mut("models").and_then(Value::as_array_mut) {
+        for model in models {
+            if let Some(Value::String(url)) = model.get_mut("url") {
+                if is_bare_zhudong_v1_url(url) {
+                    *url = target.clone();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn provider_uses_legacy_domain(app_type: &AppType, provider: &Provider) -> bool {
+    if *app_type == AppType::WorkBuddy
+        && workbuddy_settings_have_bare_zhudong_v1_url(&provider.settings_config)
+    {
+        return true;
+    }
     let (resolved_base, _) = provider.resolve_usage_credentials(app_type);
     if host_of_url(&resolved_base).is_some_and(|h| is_legacy_zhudong_host(&h)) {
         return true;
@@ -346,7 +410,11 @@ fn extract_primary_model(app_type: &AppType, provider: &Provider) -> Option<Stri
         AppType::Codex => settings
             .get("config")
             .and_then(Value::as_str)
-            .and_then(|cfg| cfg.parse::<toml::Value>().ok())
+            .and_then(|cfg| {
+                cfg.trim_start_matches('\u{feff}')
+                    .parse::<toml::Value>()
+                    .ok()
+            })
             .and_then(|doc| {
                 doc.get("model")
                     .and_then(toml::Value::as_str)
@@ -630,7 +698,7 @@ pub fn build_bridged_provider(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("claude-haiku-5-5");
+                .unwrap_or(&primary_model);
             let sonnet = request
                 .sonnet_model
                 .as_deref()
@@ -642,7 +710,7 @@ pub fn build_bridged_provider(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("claude-opus-5-5");
+                .unwrap_or(&primary_model);
             env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), json!(haiku));
             env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(sonnet));
             env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), json!(opus));
@@ -1341,6 +1409,12 @@ pub fn migrate_legacy_domain_providers(state: &AppState) -> ZhudongLegacyMigrati
                 changed = true;
             }
 
+            if app_type == AppType::WorkBuddy
+                && normalize_workbuddy_zhudong_urls_in_settings(&mut updated.settings_config)
+            {
+                changed = true;
+            }
+
             if !changed {
                 continue;
             }
@@ -1714,7 +1788,10 @@ fn backup_codex_live(state: &AppState, store: &ZhudongStore, base_host: Option<&
         return false;
     }
 
-    let Ok(doc) = config_text.parse::<toml::Value>() else {
+    let Ok(doc) = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+    else {
         return false;
     };
     let active_table_base_url = doc
@@ -1747,7 +1824,6 @@ fn backup_codex_live(state: &AppState, store: &ZhudongStore, base_host: Option<&
     }
 
     let clean_auth_key = auth_val
-        .filter(|auth| !crate::codex_config::codex_auth_has_credential_login_material(auth))
         .and_then(crate::codex_config::extract_codex_auth_api_key)
         .filter(|k| k != PROXY_TOKEN_PLACEHOLDER);
     let bearer_token = crate::codex_config::extract_codex_experimental_bearer_token(config_text)
@@ -2290,13 +2366,6 @@ fn backup_live_before_zhudong_inject(
     app_type: &AppType,
     base_url: &str,
 ) {
-    if app_type.spec().route_mode && crate::mode::current::is_proxy(app_type) {
-        return;
-    }
-    if state.proxy_service.live_has_proxy_placeholder(app_type) {
-        return;
-    }
-
     let base_host = host_of_url(base_url);
     let base_host_ref = base_host.as_deref();
 
@@ -2313,6 +2382,28 @@ fn backup_live_before_zhudong_inject(
     let current_is_zhudong = current_provider
         .as_ref()
         .is_some_and(|p| is_zhudong_provider(app_type, p, base_host_ref));
+
+    let record_current_provider_if_eligible = || {
+        if !current_is_zhudong {
+            if let Some(cur) = current_provider.as_ref() {
+                if !is_official_provider_entry(app_type, &cur.id, cur) {
+                    let _ = store.set_pre_zhudong_restore_if_absent(
+                        app_type.as_str(),
+                        PreZhudongRestoreTarget::Provider {
+                            provider_id: cur.id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    };
+
+    if (app_type.spec().route_mode && crate::mode::current::is_proxy(app_type))
+        || state.proxy_service.live_has_proxy_placeholder(app_type)
+    {
+        record_current_provider_if_eligible();
+        return;
+    }
 
     let live_backed_up = match app_type {
         AppType::Claude => backup_claude_live(state, store, base_host_ref),
@@ -2333,17 +2424,8 @@ fn backup_live_before_zhudong_inject(
     };
 
     // 若 live 文件暂缺，但数据库当前激活着一张非诛冬、非官方的卡片，仍记录其为关闭时的还原目标
-    if !live_backed_up && !current_is_zhudong {
-        if let Some(cur) = current_provider {
-            if !is_official_provider_entry(app_type, &cur.id, &cur) {
-                let _ = store.set_pre_zhudong_restore_if_absent(
-                    app_type.as_str(),
-                    PreZhudongRestoreTarget::Provider {
-                        provider_id: cur.id,
-                    },
-                );
-            }
-        }
+    if !live_backed_up {
+        record_current_provider_if_eligible();
     }
 }
 
@@ -2429,12 +2511,15 @@ pub async fn inject_provider(
                         "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
                     ));
                 }
-            } else if app_type_clone == AppType::Codebuddy {
+            }
+            if app_type_clone == AppType::Codebuddy {
                 let live_providers =
                     crate::codebuddy_config::get_providers().map_err(|e| e.to_string())?;
                 if let Some(live_entry) = live_providers.get(&provider_id_clone) {
                     if is_codebuddy_zhudong_entry(live_entry, base_host.as_deref()) {
-                        codebuddy_live_takeover = true;
+                        if !exists {
+                            codebuddy_live_takeover = true;
+                        }
                     } else {
                         return Err(format!(
                             "本地已存在您自行配置的同名模型/供应商「{provider_id_clone}」，为保护原有密钥已自动跳过覆盖；请更换其他模型或在专家模式手动管理"
@@ -2610,24 +2695,44 @@ pub async fn inject_provider(
                     return Ok((activate, None));
                 }
 
-                // 修复 Dsh / Mcode 的 DB-vs-live 失同步：磁盘已留存同名 zhudong-* 节点时原地刷新并补库，
-                // 避免 ProviderService::add 报 already exists
-                let stale_dsh_or_mcode = match app_type_clone {
-                    AppType::Dsh => {
-                        provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
-                            .unwrap_or(false)
-                            || crate::dsh_config::provider_key_exists(&provider_id_clone)
+                // 修复 Dsh / Mcode / Copilot / Pi / Omp 的 DB-vs-live 失同步：
+                // 磁盘已留存同名 zhudong-* 节点时原地刷新并补库，避免 ProviderService::add 报 already exists
+                let stale_live_zhudong = provider_id_clone.starts_with("zhudong-")
+                    && match app_type_clone {
+                        AppType::Dsh => {
+                            provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
                                 .unwrap_or(false)
-                    }
-                    AppType::Mcode => {
-                        provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
-                            .unwrap_or(false)
-                            || crate::mcode_config::provider_key_exists(&provider_id_clone)
+                                || crate::dsh_config::provider_key_exists(&provider_id_clone)
+                                    .unwrap_or(false)
+                        }
+                        AppType::Mcode => {
+                            provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
                                 .unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if stale_dsh_or_mcode {
+                                || crate::mcode_config::provider_key_exists(&provider_id_clone)
+                                    .unwrap_or(false)
+                        }
+                        AppType::Copilot => {
+                            provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                                .unwrap_or(false)
+                                || crate::copilot_config::provider_key_exists(&provider_id_clone)
+                                    .unwrap_or(false)
+                        }
+                        AppType::Pi => {
+                            provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                                .unwrap_or(false)
+                                || crate::pi_config::pi_provider_exists(&provider_id_clone)
+                                    .unwrap_or(false)
+                        }
+                        AppType::Omp => {
+                            provider_exists_in_live_config(&app_type_clone, &provider_id_clone)
+                                .unwrap_or(false)
+                                || crate::omp_config::get_providers()
+                                    .map(|m| m.contains_key(&provider_id_clone))
+                                    .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                if stale_live_zhudong {
                     let _native_guard = futures::executor::block_on(
                         state_clone
                             .proxy_service
@@ -2680,6 +2785,119 @@ pub async fn inject_provider(
                                 .db
                                 .save_provider(&AppType::Mcode, &updated_provider)
                                 .map_err(|e| e.to_string())?;
+                        }
+                        AppType::Copilot => {
+                            crate::copilot_config::validate_provider(
+                                &provider_id_clone,
+                                &updated_provider.settings_config,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if activate {
+                                crate::copilot_config::save_and_commit(
+                                    &provider_id_clone,
+                                    Some(&updated_provider.settings_config),
+                                    false,
+                                    || {
+                                        state_clone
+                                            .db
+                                            .save_provider(&AppType::Copilot, &updated_provider)
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?;
+                            } else {
+                                state_clone
+                                    .db
+                                    .save_provider(&AppType::Copilot, &updated_provider)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        AppType::Pi => {
+                            crate::pi_config::validate_provider_node(
+                                &provider_id_clone,
+                                &updated_provider.settings_config,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if activate {
+                                let previous_native = crate::pi_config::replace_pi_provider_if_present(
+                                    &provider_id_clone,
+                                    &updated_provider.settings_config,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let inserted = if previous_native.is_none() {
+                                    crate::pi_config::insert_pi_provider(
+                                        &provider_id_clone,
+                                        &updated_provider.settings_config,
+                                    )
+                                    .map_err(|e| e.to_string())?
+                                } else {
+                                    false
+                                };
+                                if let Err(err) =
+                                    state_clone.db.save_provider(&AppType::Pi, &updated_provider)
+                                {
+                                    if let Some(prev) = previous_native.as_ref() {
+                                        let _ = crate::pi_config::replace_pi_provider(
+                                            &provider_id_clone,
+                                            &updated_provider.settings_config,
+                                            prev,
+                                        );
+                                    } else if inserted {
+                                        let _ = crate::pi_config::remove_pi_provider_if_matches(
+                                            &provider_id_clone,
+                                            &updated_provider.settings_config,
+                                        );
+                                    }
+                                    return Err(err.to_string());
+                                }
+                            } else {
+                                state_clone
+                                    .db
+                                    .save_provider(&AppType::Pi, &updated_provider)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        AppType::Omp => {
+                            crate::omp_config::validate_provider(
+                                &provider_id_clone,
+                                &updated_provider.settings_config,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if activate {
+                                let replaced = crate::omp_config::change_and_commit(
+                                    &provider_id_clone,
+                                    Some(&updated_provider.settings_config),
+                                    crate::omp_config::Change::ReplaceIfPresent,
+                                    |old| {
+                                        if old.is_some() {
+                                            state_clone
+                                                .db
+                                                .save_provider(&AppType::Omp, &updated_provider)?;
+                                            Ok(true)
+                                        } else {
+                                            Ok(false)
+                                        }
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?;
+                                if !replaced {
+                                    crate::omp_config::change_and_commit(
+                                        &provider_id_clone,
+                                        Some(&updated_provider.settings_config),
+                                        crate::omp_config::Change::Insert,
+                                        |_| {
+                                            state_clone
+                                                .db
+                                                .save_provider(&AppType::Omp, &updated_provider)
+                                        },
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                }
+                            } else {
+                                state_clone
+                                    .db
+                                    .save_provider(&AppType::Omp, &updated_provider)
+                                    .map_err(|e| e.to_string())?;
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -3057,20 +3275,17 @@ pub async fn deactivate_provider(
                                 provider,
                                 default,
                                 base_url,
-                            }) => {
-                                restored_default = true;
-                                Some(crate::hermes_config::HermesModelConfig {
-                                    provider,
-                                    default,
-                                    base_url,
-                                    context_length: cur_model.context_length,
-                                    max_tokens: cur_model.max_tokens,
-                                    extra: cur_model.extra,
-                                })
-                            }
+                            }) => Some(crate::hermes_config::HermesModelConfig {
+                                provider,
+                                default,
+                                base_url,
+                                context_length: cur_model.context_length,
+                                max_tokens: cur_model.max_tokens,
+                                extra: cur_model.extra,
+                            }),
                             _ => None,
                         };
-                    crate::hermes_config::remove_provider_and_restore_model(
+                    restored_default = crate::hermes_config::remove_provider_and_restore_model(
                         &target_id,
                         saved_model.as_ref(),
                     )
@@ -3088,7 +3303,19 @@ pub async fn deactivate_provider(
                             .save_provider(&AppType::Hermes, &p)
                             .map_err(|e| e.to_string())?;
                     }
-                    let _ = store_clone.clear_pre_zhudong_restore(AppType::Hermes.as_str());
+                    let no_active_zhudong = match crate::hermes_config::get_model_config() {
+                        Ok(Some(model)) => model.provider.as_deref().is_none_or(|active_id| {
+                            !active_id.starts_with("zhudong-")
+                                && providers
+                                    .get(active_id)
+                                    .is_none_or(|p| !is_zhudong_managed_provider(p))
+                        }),
+                        Ok(None) => true,
+                        Err(_) => false,
+                    };
+                    if restored_default || no_active_zhudong {
+                        let _ = store_clone.clear_pre_zhudong_restore(AppType::Hermes.as_str());
+                    }
                 } else if app_type_clone == AppType::Kimi {
                     let _native_guard = futures::executor::block_on(
                         state_clone
@@ -3098,29 +3325,41 @@ pub async fn deactivate_provider(
                     let saved_default =
                         match store_clone.get_pre_zhudong_restore(AppType::Kimi.as_str()) {
                             Some(PreZhudongRestoreTarget::KimiDefaultModel { default_model }) => {
-                                restored_default = true;
                                 Some(default_model)
                             }
                             _ => None,
                         };
-                    crate::kimi_config::remove_provider_and_restore_default_and_commit(
-                        &target_id,
-                        saved_default.as_deref(),
-                        || {
-                            if let Some(mut p) = state_clone
-                                .db
-                                .get_provider_by_id(&target_id, &AppType::Kimi)?
-                            {
-                                p.meta
-                                    .get_or_insert_with(Default::default)
-                                    .live_config_managed = Some(false);
-                                state_clone.db.save_provider(&AppType::Kimi, &p)?;
-                            }
-                            Ok(())
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let _ = store_clone.clear_pre_zhudong_restore(AppType::Kimi.as_str());
+                    restored_default =
+                        crate::kimi_config::remove_provider_and_restore_default_and_commit(
+                            &target_id,
+                            saved_default.as_deref(),
+                            || {
+                                if let Some(mut p) = state_clone
+                                    .db
+                                    .get_provider_by_id(&target_id, &AppType::Kimi)?
+                                {
+                                    p.meta
+                                        .get_or_insert_with(Default::default)
+                                        .live_config_managed = Some(false);
+                                    state_clone.db.save_provider(&AppType::Kimi, &p)?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let no_active_zhudong = match crate::kimi_config::current_provider() {
+                        Ok(active_id) if active_id.is_empty() => true,
+                        Ok(active_id) => {
+                            !active_id.starts_with("zhudong-")
+                                && providers
+                                    .get(&active_id)
+                                    .is_none_or(|p| !is_zhudong_managed_provider(p))
+                        }
+                        Err(_) => false,
+                    };
+                    if restored_default || no_active_zhudong {
+                        let _ = store_clone.clear_pre_zhudong_restore(AppType::Kimi.as_str());
+                    }
                 } else {
                     ProviderService::remove_from_live_config(
                         &state_clone,
@@ -3166,7 +3405,7 @@ pub async fn deactivate_provider(
         });
     }
 
-    let (is_proxy_now, restore_target) = {
+    let (mut is_proxy_now, restore_target) = {
         let state_clone = state.clone();
         let store_clone = store.clone();
         let app_type_clone = app_type.clone();
@@ -3187,7 +3426,7 @@ pub async fn deactivate_provider(
         .map_err(|e| format!("校验当前激活配置任务失败: {e}"))??
     };
 
-    match restore_target {
+    let restore_card: Option<Provider> = match restore_target {
         Some(PreZhudongRestoreTarget::DesktopExternal {
             applied_id,
             normal_mode,
@@ -3195,6 +3434,7 @@ pub async fn deactivate_provider(
         }) if app_type == AppType::ClaudeDesktop => {
             if is_proxy_now {
                 crate::mode::controller::exit(state, &app_type).await?;
+                is_proxy_now = false;
             }
             let state_restore = state.clone();
             let store_restore = store.clone();
@@ -3231,80 +3471,105 @@ pub async fn deactivate_provider(
                         .to_string(),
                 });
             }
+
+            // 外部 profile 还原返回 false（已被删除或不可用）时，优先回退到 SQLite 中保存的 user-backup-claude-desktop-* 兜底卡片
+            let state_lookup = state.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Result<Option<Provider>, String> {
+                let prefix = format!(
+                    "{USER_BACKUP_ID_PREFIX}{}-",
+                    AppType::ClaudeDesktop.as_str()
+                );
+                let rows = state_lookup
+                    .db
+                    .get_provider_rows(&AppType::ClaudeDesktop)
+                    .map_err(|e| e.to_string())?
+                    .readable;
+                Ok(rows
+                    .into_iter()
+                    .filter(|(id, p)| {
+                        id.starts_with(&prefix)
+                            && !is_zhudong_managed_provider(p)
+                            && !is_official_provider_entry(&AppType::ClaudeDesktop, id, p)
+                    })
+                    .max_by_key(|(_, p)| p.created_at.unwrap_or(0))
+                    .map(|(_, p)| p))
+            })
+            .await
+            .map_err(|e| format!("查询 Claude Desktop 兜底备份卡片任务失败: {e}"))??
         }
         Some(PreZhudongRestoreTarget::Provider {
             provider_id: restore_id,
         }) => {
             let state_lookup = state.clone();
             let app_lookup = app_type.clone();
-            let restore_id_lookup = restore_id.clone();
-            let restore_provider = tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 state_lookup
                     .db
-                    .get_provider_by_id(&restore_id_lookup, &app_lookup)
+                    .get_provider_by_id(&restore_id, &app_lookup)
                     .map_err(|e| e.to_string())
             })
             .await
-            .map_err(|e| format!("查询原本地配置卡片任务失败: {e}"))??;
-
-            if let Some(restore_card) = restore_provider {
-                if !is_zhudong_managed_provider(&restore_card) {
-                    let restore_name = restore_card.name.clone();
-                    let desktop_needs_route = app_type == AppType::ClaudeDesktop
-                        && crate::claude_desktop_config::needs_routing(&restore_card);
-                    let proxy_routed = if desktop_needs_route {
-                        crate::mode::controller::enter_with_route(
-                            state,
-                            &app_type,
-                            false,
-                            Some(&restore_id),
-                        )
-                        .await?;
-                        true
-                    } else {
-                        if is_proxy_now {
-                            crate::mode::controller::exit(state, &app_type).await?;
-                        }
-                        let state_sw = state.clone();
-                        let app_sw = app_type.clone();
-                        let id_sw = restore_id.clone();
-                        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-                            ProviderService::switch(&state_sw, app_sw, &id_sw)
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        })
-                        .await
-                        .map_err(|e| format!("还原原有本地配置任务失败: {e}"))??;
-                        false
-                    };
-
-                    let store_clear = store.clone();
-                    let app_clear = app_type.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        let _ = store_clear.clear_pre_zhudong_restore(app_clear.as_str());
-                    })
-                    .await;
-
-                    notify_provider_switched(app_handle, state, &app_type, &restore_id, true).await;
-                    log::info!(
-                        "[ZhudongBridge] 已关闭诛冬并还原原有本地配置: app={}, restore_id={}",
-                        app_type.as_str(),
-                        restore_id
-                    );
-                    return Ok(ZhudongInjectResult {
-                        app: app_type.as_str().to_string(),
-                        provider_id: restore_id,
-                        provider_name: restore_name.clone(),
-                        activated: false,
-                        proxy_routed,
-                        config_summary: format!(
-                            "已关闭诛冬配置，已为您自动还原原有本地配置「{restore_name}」"
-                        ),
-                    });
-                }
-            }
+            .map_err(|e| format!("查询原本地配置卡片任务失败: {e}"))??
         }
-        _ => {}
+        _ => None,
+    };
+
+    if let Some(restore_card) = restore_card {
+        if !is_zhudong_managed_provider(&restore_card) {
+            let restore_id = restore_card.id.clone();
+            let restore_name = restore_card.name.clone();
+            let desktop_needs_route = app_type == AppType::ClaudeDesktop
+                && crate::claude_desktop_config::needs_routing(&restore_card);
+            let proxy_routed = if desktop_needs_route {
+                crate::mode::controller::enter_with_route(
+                    state,
+                    &app_type,
+                    false,
+                    Some(&restore_id),
+                )
+                .await?;
+                true
+            } else {
+                if is_proxy_now {
+                    crate::mode::controller::exit(state, &app_type).await?;
+                }
+                let state_sw = state.clone();
+                let app_sw = app_type.clone();
+                let id_sw = restore_id.clone();
+                tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+                    ProviderService::switch(&state_sw, app_sw, &id_sw)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("还原原有本地配置任务失败: {e}"))??;
+                false
+            };
+
+            let store_clear = store.clone();
+            let app_clear = app_type.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = store_clear.clear_pre_zhudong_restore(app_clear.as_str());
+            })
+            .await;
+
+            notify_provider_switched(app_handle, state, &app_type, &restore_id, true).await;
+            log::info!(
+                "[ZhudongBridge] 已关闭诛冬并还原原有本地配置: app={}, restore_id={}",
+                app_type.as_str(),
+                restore_id
+            );
+            return Ok(ZhudongInjectResult {
+                app: app_type.as_str().to_string(),
+                provider_id: restore_id,
+                provider_name: restore_name.clone(),
+                activated: false,
+                proxy_routed,
+                config_summary: format!(
+                    "已关闭诛冬配置，已为您自动还原原有本地配置「{restore_name}」"
+                ),
+            });
+        }
     }
 
     let official_res = switch_official(app_handle, state, store, app).await?;
@@ -4254,5 +4519,189 @@ mod tests {
             recommended_model_for(&AppType::Kimi, "高稳kimi-k3"),
             "kimi-k3.1-pro"
         );
+    }
+
+    #[test]
+    fn claude_code_defaults_unset_haiku_and_opus_to_primary_model() {
+        let mut req = sample_request("claude", "deepseek");
+        req.model = Some("deepseek-v4-pro".into());
+        let (provider, _, _) =
+            build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).unwrap();
+        let env = &provider.settings_config["env"];
+        assert_eq!(env["ANTHROPIC_MODEL"], "deepseek-v4-pro");
+        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "deepseek-v4-pro");
+        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "deepseek-v4-pro");
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "deepseek-v4-pro");
+
+        req.haiku_model = Some("custom-haiku".into());
+        req.opus_model = Some("custom-opus".into());
+        let (explicit, _, _) =
+            build_bridged_provider(&AppType::Claude, DEFAULT_BASE_URL, &req).unwrap();
+        let env = &explicit.settings_config["env"];
+        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "custom-haiku");
+        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "deepseek-v4-pro");
+        assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "custom-opus");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn workbuddy_migration_normalizes_bare_v1_and_legacy_domain_urls() {
+        let _home = crate::test_support::TestHome::new();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db);
+
+        let bare_current = Provider::with_id(
+            "zhudong-tok-10".into(),
+            "诛冬 · WorkBuddy v0.1.18".into(),
+            json!({
+                "vendor": "诛冬API",
+                "url": "https://zdai.xyz/v1/",
+                "apiKey": "sk-wb-1",
+                "models": [{ "id": "deepseek-v4.1-flash" }]
+            }),
+            Some(DEFAULT_BASE_URL.into()),
+        );
+        let bare_legacy = Provider::with_id(
+            "zhudong-tok-11".into(),
+            "诛冬 · WorkBuddy legacy".into(),
+            json!({
+                "vendor": "诛冬API",
+                "url": "https://zzz.wbzai.cn/v1",
+                "apiKey": "sk-wb-2",
+                "models": [{ "id": "deepseek-v4-pro", "url": "https://zzz.wbzai.cn/v1/" }]
+            }),
+            Some("https://zzz.wbzai.cn".into()),
+        );
+        let third_party = Provider::with_id(
+            "custom-wb".into(),
+            "Other".into(),
+            json!({
+                "vendor": "Other",
+                "url": "https://other.example.com/v1",
+                "apiKey": "sk-other",
+                "models": [{ "id": "other-model" }]
+            }),
+            Some("https://other.example.com".into()),
+        );
+
+        assert!(provider_uses_legacy_domain(
+            &AppType::WorkBuddy,
+            &bare_current
+        ));
+        assert!(provider_uses_legacy_domain(
+            &AppType::WorkBuddy,
+            &bare_legacy
+        ));
+        assert!(!provider_uses_legacy_domain(
+            &AppType::WorkBuddy,
+            &third_party
+        ));
+
+        state
+            .db
+            .save_provider(&AppType::WorkBuddy, &bare_current)
+            .unwrap();
+        state
+            .db
+            .save_provider(&AppType::WorkBuddy, &bare_legacy)
+            .unwrap();
+        state
+            .db
+            .save_provider(&AppType::WorkBuddy, &third_party)
+            .unwrap();
+
+        let report = migrate_legacy_domain_providers(&state);
+        assert_eq!(report.migrated_count, 2);
+        assert_eq!(report.failed_count, 0);
+
+        let healed_10 = state
+            .db
+            .get_provider_by_id("zhudong-tok-10", &AppType::WorkBuddy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            healed_10.settings_config["url"],
+            "https://zdai.xyz/v1/chat/completions"
+        );
+        assert!(!provider_uses_legacy_domain(
+            &AppType::WorkBuddy,
+            &healed_10
+        ));
+
+        let healed_11 = state
+            .db
+            .get_provider_by_id("zhudong-tok-11", &AppType::WorkBuddy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            healed_11.settings_config["url"],
+            "https://zdai.xyz/v1/chat/completions"
+        );
+        assert_eq!(
+            healed_11.settings_config["models"][0]["url"],
+            "https://zdai.xyz/v1/chat/completions"
+        );
+
+        let untouched = state
+            .db
+            .get_provider_by_id("custom-wb", &AppType::WorkBuddy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            untouched.settings_config["url"],
+            "https://other.example.com/v1"
+        );
+
+        // Second pass is idempotent
+        let second = migrate_legacy_domain_providers(&state);
+        assert_eq!(second.migrated_count, 0);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn backup_codex_live_preserves_api_key_when_oauth_tokens_coexist() {
+        let _home = crate::test_support::TestHome::new();
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZhudongStore::with_backend(dir.path().join("zhudong.json"), None);
+
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            crate::codex_config::get_codex_auth_path(),
+            serde_json::to_string_pretty(&json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": "sk-coexisting-codex-key",
+                "tokens": {
+                    "access_token": "secret-oauth-access",
+                    "refresh_token": "secret-oauth-refresh"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::codex_config::get_codex_config_path(),
+            "model_provider = \"custom\"\nmodel = \"gpt-5\"\n\n[model_providers.custom]\nname = \"Relay\"\nbase_url = \"https://relay.coexist.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+        )
+        .unwrap();
+
+        backup_live_before_zhudong_inject(&state, &store, &AppType::Codex, DEFAULT_BASE_URL);
+        let Some(PreZhudongRestoreTarget::Provider { provider_id }) =
+            store.get_pre_zhudong_restore("codex")
+        else {
+            panic!("expected Codex restore target");
+        };
+        let saved = state
+            .db
+            .get_provider_by_id(&provider_id, &AppType::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.settings_config["auth"],
+            json!({ "OPENAI_API_KEY": "sk-coexisting-codex-key" })
+        );
+        assert!(saved.settings_config["auth"].get("tokens").is_none());
     }
 }

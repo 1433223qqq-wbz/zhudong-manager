@@ -135,7 +135,7 @@ pub fn parse(path: &Path, pre: Option<&[u8]>) -> Result<DocumentMut, LiveWriteEr
     let Some(bytes) = pre else {
         return Ok(DocumentMut::new());
     };
-    let text = decode_utf8(path, bytes)?;
+    let text = decode_utf8(path, bytes)?.trim_start_matches('\u{feff}');
     text.parse::<DocumentMut>().map_err(|err| {
         let (line, column) = line_column(text, err.span().map_or(0, |span| span.start));
         LiveWriteError::Parse {
@@ -383,5 +383,21 @@ command = "fs-server"
             .apply(Path::new("c.toml"), Some(b"agents = \"oops\"\n"))
             .expect_err("must refuse");
         assert!(matches!(err, LiveWriteError::Shape { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn parses_utf8_bom_prefixed_toml() {
+        let patch = TomlPatch {
+            set: vec![(KeyPath::new(&["model"]), value("gpt-next"))],
+            ..TomlPatch::default()
+        };
+        let out = apply(
+            &patch,
+            "\u{feff}model = \"gpt-old\"\napproval_policy = \"on-request\"\n",
+        );
+        assert_eq!(
+            out,
+            "model = \"gpt-next\"\napproval_policy = \"on-request\"\n"
+        );
     }
 }

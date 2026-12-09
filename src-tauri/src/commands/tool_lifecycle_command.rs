@@ -585,7 +585,11 @@ fn build_tool_action_line(
         // (npm/pnpm)或 .exe(volta),静态命令头部是 `npm`(也是 .cmd)、`py` 等——
         // 全部加 `call ` 前缀,风格统一且语义正确。含空格的头部已被 `win_quote_path_for_batch`
         // 加上双引号,call 对带引号的路径解析正常。
-        Ok(format!("call {command}"))
+        if command.starts_with("setlocal ") {
+            Ok(command)
+        } else {
+            Ok(format!("call {command}"))
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1502,12 +1506,35 @@ pub(super) fn anchored_command_from_paths(
     let package_command = package_manager_anchored_command_from_paths(tool, bin_path);
     if prefers_official_update(tool, LifecycleCommandShell::WindowsBatch) {
         let update = anchored_official_update_command(tool, bin_path)?;
-        return Some(match package_command {
+        let managed_node_bin =
+            crate::zhudong::node_runtime::is_under_managed_npm_prefix(Path::new(bin_path))
+                .then(crate::zhudong::node_runtime::managed_node_bin_dir)
+                .filter(|dir| dir.is_dir());
+        let has_fallback = package_command
+            .as_deref()
+            .is_some_and(|fallback| !fallback.trim().is_empty());
+        let chained = match package_command {
             Some(fallback) => {
                 chain_update_commands(update, fallback, LifecycleCommandShell::WindowsBatch)
             }
             None => update,
-        });
+        };
+        if let Some(node_bin) = managed_node_bin {
+            let node_bin_compat = windows_shell_compatible_path(&node_bin);
+            let escaped_node_bin = node_bin_compat
+                .to_string_lossy()
+                .replace('"', "")
+                .replace('%', "%%");
+            let body = if has_fallback {
+                format!("(call {chained})")
+            } else {
+                format!("call {chained}")
+            };
+            return Some(format!(
+                "setlocal & set \"PATH={escaped_node_bin};%PATH%\" & {body} & endlocal"
+            ));
+        }
+        return Some(chained);
     }
     package_command
 }
@@ -2381,8 +2408,15 @@ mod tests {
             let openclaw_bin = prefix.join("openclaw.cmd");
             std::fs::write(&openclaw_bin, "").unwrap();
             let openclaw_str = openclaw_bin.to_string_lossy().into_owned();
+            let node_bin_compat = windows_shell_compatible_path(
+                &crate::zhudong::node_runtime::managed_node_bin_dir(),
+            );
+            let node_bin_escaped = node_bin_compat
+                .to_string_lossy()
+                .replace('"', "")
+                .replace('%', "%%");
             let expected_openclaw = format!(
-                "{} update --yes || call {npm_q} i -g --prefix {prefix_q} openclaw@latest",
+                "setlocal & set \"PATH={node_bin_escaped};%PATH%\" & (call {} update --yes || call {npm_q} i -g --prefix {prefix_q} openclaw@latest) & endlocal",
                 win_quote_path_for_batch(&openclaw_str)
             );
             assert_eq!(

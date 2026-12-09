@@ -1686,40 +1686,7 @@ fn launch_windows_terminal(launch: &ProviderLaunch, cwd: Option<&Path>) -> Resul
     std::fs::write(&bat_file, &content).map_err(|e| format!("写入批处理文件失败: {e}"))?;
 
     let bat_path = bat_file.to_string_lossy();
-    let ps_cmd = format!("& '{}'", bat_path);
-
-    // Try the preferred terminal first
-    let result = match terminal {
-        "powershell" => run_windows_start_command_with_env(
-            &[
-                windows_powershell_program(&effective_path_string()),
-                "-NoExit",
-                "-Command",
-                &ps_cmd,
-            ],
-            "PowerShell",
-            &launch_env,
-        ),
-        "wt" => run_windows_start_command_with_env(
-            &["wt", "cmd", "/K", &bat_path],
-            "Windows Terminal",
-            &launch_env,
-        ),
-        // "cmd" or default
-        _ => run_windows_start_command_with_env(&["cmd", "/K", &bat_path], "cmd", &launch_env),
-    };
-
-    // If preferred terminal fails and it's not the default, try cmd as fallback
-    if result.is_err() && terminal != "cmd" {
-        log::warn!(
-            "首选终端 {} 启动失败，回退到 cmd: {:?}",
-            terminal,
-            result.as_ref().err()
-        );
-        return run_windows_start_command_with_env(&["cmd", "/K", &bat_path], "cmd", &launch_env);
-    }
-
-    result
+    launch_windows_bat_in_terminal(terminal, &bat_path, &launch_env)
 }
 
 /// fish 的单引号里 `\'` 和 `\\` 仍是转义，POSIX 的 `'"'"'` 写法会让引号错位、接出别的命令。
@@ -1838,12 +1805,6 @@ fn escape_windows_batch_value(value: &str) -> String {
         .replace('(', "^(")
         .replace(')', "^)")
 }
-/// Windows: Run a start command with common error handling
-#[cfg(target_os = "windows")]
-fn run_windows_start_command(args: &[&str], terminal_name: &str) -> Result<(), String> {
-    run_windows_start_command_with_env(args, terminal_name, &[])
-}
-
 /// 组装 `cmd /C start ...`。终端里跑的 `claude` 等命令按这里的 PATH 查找：CC Switch
 /// 被 MSI 自动重启后只剩机器级 PATH（#6061），或是在装 CLI 之前就已启动，进程 PATH
 /// 都会缺用户级条目（#3877、#8446）。和检测、生命周期命令（#8173）一样用补全后的 PATH，
@@ -1866,15 +1827,83 @@ fn windows_start_command(
     command
 }
 
-/// 同 `run_windows_start_command`，额外给启动的终端设置环境变量（`start` 会继承）。
+/// 临时 `.bat` 路径在 cmd / PowerShell 分支里经环境变量传给终端（`start` 会继承），
+/// 避免用户名或 `%TEMP%` 含 `'`、`&`、`(`、`)`、`%`、空格时被外层 `cmd` 或 PowerShell 拆开。
 #[cfg(target_os = "windows")]
-fn run_windows_start_command_with_env(
-    args: &[&str],
-    terminal_name: &str,
-    envs: &[(&str, &str)],
+const WINDOWS_BAT_PATH_ENV: &str = "CC_SWITCH_BAT_PATH";
+
+#[cfg(target_os = "windows")]
+fn format_cmd_bat_k_raw_arg() -> String {
+    escape_outer_cmd_raw_arg(&format!("\"\"%{WINDOWS_BAT_PATH_ENV}%\"\""))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_bat_terminal_command(
+    terminal: &str,
+    bat_path: &str,
+    extra_envs: &[(&str, &str)],
+) -> (std::process::Command, &'static str) {
+    let effective_path = effective_path_string();
+    match terminal {
+        "powershell" => {
+            let ps_cmd = format!("& $env:{WINDOWS_BAT_PATH_ENV}");
+            let mut command = windows_start_command(
+                &[
+                    windows_powershell_program(&effective_path),
+                    "-NoExit",
+                    "-Command",
+                    &ps_cmd,
+                ],
+                extra_envs,
+                &effective_path,
+            );
+            command.env(WINDOWS_BAT_PATH_ENV, bat_path);
+            (command, "PowerShell")
+        }
+        "wt" => {
+            let inner_arg = if bat_path.chars().any(char::is_whitespace) {
+                format!("\"{bat_path}\"")
+            } else {
+                escape_outer_cmd_raw_arg(bat_path)
+            };
+            let mut command =
+                windows_start_command(&["wt", "cmd", "/K", "call"], extra_envs, &effective_path);
+            command
+                .raw_arg(escape_outer_cmd_raw_arg(&inner_arg))
+                .env(WINDOWS_BAT_PATH_ENV, bat_path);
+            (command, "Windows Terminal")
+        }
+        _ => {
+            let mut command =
+                windows_start_command(&["cmd", "/S", "/K"], extra_envs, &effective_path);
+            command
+                .raw_arg(format_cmd_bat_k_raw_arg())
+                .env(WINDOWS_BAT_PATH_ENV, bat_path);
+            (command, "cmd")
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_bat_in_terminal(
+    terminal: &str,
+    bat_path: &str,
+    extra_envs: &[(&str, &str)],
 ) -> Result<(), String> {
-    let command = windows_start_command(args, envs, &effective_path_string());
-    run_terminal_command(command, terminal_name, &[])
+    let (command, terminal_name) = windows_bat_terminal_command(terminal, bat_path, extra_envs);
+    let result = run_terminal_command(command, terminal_name, &[]);
+
+    if result.is_err() && terminal != "cmd" {
+        log::warn!(
+            "首选终端 {} 启动失败，回退到 cmd: {:?}",
+            terminal,
+            result.as_ref().err()
+        );
+        let (fallback, fallback_name) = windows_bat_terminal_command("cmd", bat_path, extra_envs);
+        return run_terminal_command(fallback, fallback_name, &[]);
+    }
+
+    result
 }
 
 /// 启动给好的终端命令，并从终端环境里删掉一些变量（`start` 会继承删减后的环境）。
@@ -2486,32 +2515,7 @@ fn launch_terminal_with_script(
         std::fs::write(&bat_file, &content).map_err(|e| format!("写入批处理文件失败: {e}"))?;
 
         let bat_path = bat_file.to_string_lossy();
-        let ps_cmd = format!("& '{}'", bat_path);
-
-        let result = match terminal {
-            "powershell" => run_windows_start_command(
-                &[
-                    windows_powershell_program(&effective_path_string()),
-                    "-NoExit",
-                    "-Command",
-                    &ps_cmd,
-                ],
-                "PowerShell",
-            ),
-            "wt" => run_windows_start_command(&["wt", "cmd", "/K", &bat_path], "Windows Terminal"),
-            _ => run_windows_start_command(&["cmd", "/K", &bat_path], "cmd"),
-        };
-
-        let final_result = if result.is_err() && terminal != "cmd" {
-            log::warn!(
-                "首选终端 {} 启动失败，回退到 cmd: {:?}",
-                terminal,
-                result.as_ref().err()
-            );
-            run_windows_start_command(&["cmd", "/K", &bat_path], "cmd")
-        } else {
-            result
-        };
+        let final_result = launch_windows_bat_in_terminal(terminal, &bat_path, &[]);
 
         // The .bat self-deletes (`del "%~f0"`) after it runs, but that only
         // fires if *some* terminal actually launched it. If every attempt
@@ -2627,6 +2631,56 @@ mod tests {
             .to_string_lossy()
             .to_string();
         assert_eq!(carried, program);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_bat_terminal_command_passes_tricky_bat_path_safely() {
+        let bat_path = r"C:\Users\O'Brien & (Test) %TEMP%\AppData\Local\Temp\cc_switch_foo.bat";
+
+        let (ps_cmd, ps_name) = windows_bat_terminal_command("powershell", bat_path, &[]);
+        assert_eq!(ps_name, "PowerShell");
+        let ps_args: Vec<String> = ps_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(ps_args
+            .iter()
+            .any(|a| a == &format!("& $env:{WINDOWS_BAT_PATH_ENV}")));
+        assert!(
+            !ps_args.iter().any(|a| a.contains("O'Brien")),
+            "bat path must not be interpolated into PowerShell command: {ps_args:?}"
+        );
+        assert_eq!(
+            ps_cmd
+                .get_envs()
+                .find(|(k, _)| *k == WINDOWS_BAT_PATH_ENV)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().to_string()),
+            Some(bat_path.to_string())
+        );
+
+        let (cmd_cmd, cmd_name) = windows_bat_terminal_command("cmd", bat_path, &[]);
+        assert_eq!(cmd_name, "cmd");
+        let cmd_args: Vec<String> = cmd_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let expected_raw = format_cmd_bat_k_raw_arg();
+        let pos = cmd_args
+            .iter()
+            .position(|a| a == &expected_raw)
+            .expect("escaped /S /K bat env raw arg must be present");
+        assert_eq!(cmd_args[pos - 2], "/S");
+        assert_eq!(cmd_args[pos - 1], "/K");
+        assert_eq!(
+            cmd_cmd
+                .get_envs()
+                .find(|(k, _)| *k == WINDOWS_BAT_PATH_ENV)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().to_string()),
+            Some(bat_path.to_string())
+        );
     }
 
     #[cfg(target_os = "windows")]

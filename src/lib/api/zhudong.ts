@@ -191,6 +191,8 @@ export interface ZhudongKeyBilling {
   models: string[];
   latencyMs: number;
   message: string;
+  networkError?: boolean;
+  billingAvailable?: boolean;
 }
 
 export interface ZhudongBridgedProvider {

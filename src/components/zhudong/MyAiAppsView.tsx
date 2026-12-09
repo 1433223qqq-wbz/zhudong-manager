@@ -254,6 +254,22 @@ function deriveApiFormat(appId: AppId, model: string): string {
   return "openai_chat";
 }
 
+function deriveClaudeTierModels(
+  model: string,
+  modelOptions: readonly string[],
+): { haikuModel: string; sonnetModel: string; opusModel: string } {
+  const lowerModel = model.trim().toLowerCase();
+  const findTier = (tier: "haiku" | "sonnet" | "opus") => {
+    if (lowerModel.includes(tier)) return model;
+    return modelOptions.find((id) => id.toLowerCase().includes(tier)) ?? model;
+  };
+  return {
+    haikuModel: findTier("haiku"),
+    sonnetModel: findTier("sonnet"),
+    opusModel: findTier("opus"),
+  };
+}
+
 export function MyAiAppsView({
   initialAppId,
   focusRequest,
@@ -402,14 +418,18 @@ export function MyAiAppsView({
   const [quickCreating, setQuickCreating] = useState(false);
   const [restartingAppId, setRestartingAppId] =
     useState<ZhudongManagedAppId | null>(null);
-  const [probingGateway, setProbingGateway] = useState(false);
+  const [probingGatewayApps, setProbingGatewayApps] = useState<
+    ReadonlySet<AppId>
+  >(() => new Set());
 
   const userTouchedProxyAppsRef = useRef<Set<AppId>>(new Set());
   const deletingRef = useRef(false);
   const createSubmittingRef = useRef(false);
+  const quickCreatingRef = useRef(false);
   const batchSubmittingRef = useRef(false);
   const injectingKeysRef = useRef<Set<string>>(new Set());
   const deactivatingKeysRef = useRef<Set<string>>(new Set());
+  const probingGatewayAppsRef = useRef<Set<AppId>>(new Set());
 
   // Clear per-account ephemeral selections and targets whenever user / auth state changes
   useEffect(() => {
@@ -690,6 +710,15 @@ export function MyAiAppsView({
     return currentAppSync.zhudongProviders.find((p) => p.id === expectedId);
   };
 
+  const isTokenGroupUnavailable = (token: ZhudongToken): boolean =>
+    Boolean(
+      isAccountLoggedIn &&
+        hasLiveGroupFilter &&
+        availableGroups.length > 0 &&
+        token.group &&
+        !usableGroupNameSet.has(token.group),
+    );
+
   const getSelectedModelForCard = (
     cardKey: string,
     app: ZhudongAppSpec,
@@ -697,6 +726,7 @@ export function MyAiAppsView({
     token?: ZhudongToken | null,
   ) => {
     const options = getModelOptionsFor(app, group, token);
+    if (options.length === 0) return "";
     const chosen = selectedModels[cardKey];
     if (chosen && options.includes(chosen)) return chosen;
     if (token && currentAppSync) {
@@ -713,7 +743,7 @@ export function MyAiAppsView({
         return configuredModel;
       }
     }
-    return options[0] ?? app.defaultModel;
+    return options[0] ?? "";
   };
 
   const isTokenActiveInCurrentApp = (token: ZhudongToken): boolean => {
@@ -972,6 +1002,10 @@ export function MyAiAppsView({
     }
 
     createSubmittingRef.current = true;
+    const targetApp = selectedApp;
+    const shouldInject = injectAfterCreate;
+    let createdToken: ZhudongToken | null = null;
+    let resolvedGroup = newTokenGroup || "default";
     try {
       const created = await createTokenMutation.mutateAsync({
         name,
@@ -982,17 +1016,10 @@ export function MyAiAppsView({
       });
       toast.success(`已创建分组密钥「${created.name}」`);
       setCreateOpen(false);
-
-      if (injectAfterCreate) {
-        const resolvedGroup = created.group || newTokenGroup || "default";
-        const createdWithGroup = created.group
-          ? created
-          : { ...created, group: resolvedGroup };
-        const model =
-          getModelOptionsFor(selectedApp, resolvedGroup, createdWithGroup)[0] ??
-          selectedApp.defaultModel;
-        await handleInjectToken(createdWithGroup, model);
-      }
+      resolvedGroup = created.group || newTokenGroup || "default";
+      createdToken = created.group
+        ? created
+        : { ...created, group: resolvedGroup };
     } catch (error) {
       toast.error("创建密钥失败", {
         description: extractErrorMessage(error) || undefined,
@@ -1000,15 +1027,42 @@ export function MyAiAppsView({
     } finally {
       createSubmittingRef.current = false;
     }
+
+    if (createdToken && shouldInject) {
+      const options = getModelOptionsFor(
+        targetApp,
+        resolvedGroup,
+        createdToken,
+      );
+      if (options.length === 0) {
+        toast.warning(
+          `密钥「${createdToken.name}」已创建，但分组「${resolvedGroup}」当前暂无可用模型，未自动写入 ${targetApp.name}`,
+        );
+      } else {
+        await handleInjectToken(createdToken, options[0], targetApp);
+      }
+    }
   };
 
   const handleQuickCreateAndInject = async () => {
+    if (quickCreatingRef.current || quickCreating) return;
     if (!isAccountLoggedIn) {
       onOpenLogin();
       return;
     }
     const targetApp = selectedApp;
     const targetConfigAppId = getZhudongConfigAppId(targetApp);
+    const prefix = `${targetConfigAppId}:`;
+    if (
+      Array.from(injectingKeysRef.current).some((k) => k.startsWith(prefix)) ||
+      Array.from(deactivatingKeysRef.current).some((k) =>
+        k.startsWith(prefix),
+      ) ||
+      batchSubmittingRef.current
+    ) {
+      return;
+    }
+    quickCreatingRef.current = true;
     setQuickCreating(true);
     try {
       const created = await createTokenMutation.mutateAsync({
@@ -1018,9 +1072,18 @@ export function MyAiAppsView({
         expiredTime: -1,
       });
       const group = created.group || primaryRecommendedGroup;
-      const model =
-        getModelOptionsFor(targetApp, group, created)[0] ??
-        targetApp.defaultModel;
+      const modelOptions = getModelOptionsFor(targetApp, group, created);
+      const model = modelOptions[0] ?? "";
+      if (!model) {
+        toast.warning(
+          `已创建「${group}」密钥，但该分组当前暂无可用模型，未自动写入 ${targetApp.name}`,
+        );
+        return;
+      }
+      const claudeTiers =
+        targetApp.id === "claude"
+          ? deriveClaudeTierModels(model, modelOptions)
+          : {};
       const result = await injectMutation.mutateAsync({
         app: targetConfigAppId,
         tokenId: created.id > 0 ? created.id : null,
@@ -1028,6 +1091,7 @@ export function MyAiAppsView({
         tokenName: created.name,
         group,
         model,
+        ...claudeTiers,
         apiFormat: deriveApiFormat(targetConfigAppId, model),
         activate: true,
         enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
@@ -1042,12 +1106,22 @@ export function MyAiAppsView({
         description: extractErrorMessage(error) || undefined,
       });
     } finally {
+      quickCreatingRef.current = false;
       setQuickCreating(false);
     }
   };
 
-  const handleInjectToken = async (token: ZhudongToken, model: string) => {
-    const targetApp = selectedApp;
+  const handleInjectToken = async (
+    token: ZhudongToken,
+    model: string,
+    appOverride?: ZhudongAppSpec,
+  ) => {
+    const trimmedModel = model.trim();
+    if (!trimmedModel) {
+      toast.warning("该分组当前暂无可用模型，无法写入配置");
+      return;
+    }
+    const targetApp = appOverride ?? selectedApp;
     const targetConfigAppId = getZhudongConfigAppId(targetApp);
     const prefix = `${targetConfigAppId}:`;
     if (
@@ -1060,6 +1134,17 @@ export function MyAiAppsView({
       return;
     }
     const keyId = `${targetConfigAppId}:tok-${token.id}`;
+    const targetSync = syncByApp.get(targetConfigAppId);
+    const targetSupportsLocalProxy =
+      targetSync?.supportsLocalProxy ?? targetApp.supportsLocalProxy;
+    const targetLocalProxyEnabled =
+      proxyModeByApp[targetConfigAppId] ??
+      (targetConfigAppId === selectedConfigAppId ? backendProxyEnabled : false);
+    const modelOptions = getModelOptionsFor(targetApp, token.group, token);
+    const claudeTiers =
+      targetApp.id === "claude"
+        ? deriveClaudeTierModels(trimmedModel, modelOptions)
+        : {};
     injectingKeysRef.current.add(keyId);
     setInjectingKeys((prev) => {
       const next = new Set(prev);
@@ -1073,10 +1158,13 @@ export function MyAiAppsView({
         apiKey: token.key,
         tokenName: token.name,
         group: token.group || "default",
-        model,
-        apiFormat: deriveApiFormat(targetConfigAppId, model),
+        model: trimmedModel,
+        ...claudeTiers,
+        apiFormat: deriveApiFormat(targetConfigAppId, trimmedModel),
         activate: true,
-        enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
+        enableProxyRoute: targetSupportsLocalProxy
+          ? targetLocalProxyEnabled
+          : false,
       });
       userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
@@ -1168,6 +1256,29 @@ export function MyAiAppsView({
     }
   };
 
+  const pickDefaultBatchTokenForApp = (
+    app: ZhudongAppSpec,
+  ): ZhudongToken | undefined => {
+    const recGroups =
+      hasLiveGroupFilter && availableGroups.length > 0
+        ? app.recommendedGroups.filter((g) => usableGroupNameSet.has(g))
+        : app.recommendedGroups;
+    const isCompatible = (t: ZhudongToken) =>
+      !isTokenGroupUnavailable(t) &&
+      getModelOptionsFor(app, t.group || "default", t).length > 0;
+    return (
+      enabledTokens.find(
+        (t) => isRecommendedGroup(t.group, recGroups) && isCompatible(t),
+      ) ??
+      enabledTokens.find((t) => isCompatible(t)) ??
+      enabledTokens.find((t) => isRecommendedGroup(t.group, recGroups)) ??
+      (hasLiveGroupFilter && availableGroups.length > 0
+        ? enabledTokens.find((t) => usableGroupNameSet.has(t.group))
+        : undefined) ??
+      enabledTokens[0]
+    );
+  };
+
   useEffect(() => {
     if (!batchOpen || enabledTokens.length === 0) return;
     const enabledIds = new Set(enabledTokens.map((t) => t.id));
@@ -1177,16 +1288,7 @@ export function MyAiAppsView({
       for (const app of ZHUDONG_APPS) {
         const existing = next[app.id];
         if (existing === undefined || !enabledIds.has(existing)) {
-          const recGroups =
-            hasLiveGroupFilter && availableGroups.length > 0
-              ? app.recommendedGroups.filter((g) => usableGroupNameSet.has(g))
-              : app.recommendedGroups;
-          const match =
-            enabledTokens.find((t) => isRecommendedGroup(t.group, recGroups)) ??
-            (hasLiveGroupFilter && availableGroups.length > 0
-              ? enabledTokens.find((t) => usableGroupNameSet.has(t.group))
-              : undefined) ??
-            enabledTokens[0];
+          const match = pickDefaultBatchTokenForApp(app);
           if (match) {
             for (const linkedId of getLinkedBatchApps(app.id)) {
               next[linkedId] = match.id;
@@ -1197,11 +1299,14 @@ export function MyAiAppsView({
       }
       return changed ? next : prev;
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     availableGroups.length,
     batchOpen,
     enabledTokens,
     hasLiveGroupFilter,
+    hasLivePricing,
+    pricingQuery.data?.models,
     usableGroupNameSet,
   ]);
 
@@ -1213,16 +1318,7 @@ export function MyAiAppsView({
     }
     const defaults: Partial<Record<ZhudongManagedAppId, number>> = {};
     for (const app of ZHUDONG_APPS) {
-      const recGroups =
-        hasLiveGroupFilter && availableGroups.length > 0
-          ? app.recommendedGroups.filter((g) => usableGroupNameSet.has(g))
-          : app.recommendedGroups;
-      const match =
-        enabledTokens.find((t) => isRecommendedGroup(t.group, recGroups)) ??
-        (hasLiveGroupFilter && availableGroups.length > 0
-          ? enabledTokens.find((t) => usableGroupNameSet.has(t.group))
-          : undefined) ??
-        enabledTokens[0];
+      const match = pickDefaultBatchTokenForApp(app);
       if (match) {
         for (const linkedId of getLinkedBatchApps(app.id)) {
           if (defaults[linkedId] === undefined) {
@@ -1246,9 +1342,9 @@ export function MyAiAppsView({
     appSpec: ZhudongAppSpec,
     token?: ZhudongToken,
   ): string => {
-    if (!token) return appSpec.defaultModel;
+    if (!token) return "";
     const group = token.group || "default";
-    return getModelOptionsFor(appSpec, group, token)[0] ?? appSpec.defaultModel;
+    return getModelOptionsFor(appSpec, group, token)[0] ?? "";
   };
 
   const batchUniqueConfigCount = useMemo(() => {
@@ -1259,6 +1355,31 @@ export function MyAiAppsView({
     }
     return set.size;
   }, [batchSelectedApps]);
+
+  const batchCompatibilitySummary = (() => {
+    const seen = new Set<AppId>();
+    let validCount = 0;
+    let skippedCount = 0;
+    for (const appId of batchSelectedApps) {
+      const appSpec = ZHUDONG_APPS.find((a) => a.id === appId);
+      if (!appSpec) continue;
+      const configAppId = getZhudongConfigAppId(appSpec);
+      if (seen.has(configAppId)) continue;
+      seen.add(configAppId);
+      const tok = getBatchTokenForApp(appId);
+      if (!tok) {
+        skippedCount += 1;
+        continue;
+      }
+      const batchModel = getBatchModelForApp(appSpec, tok);
+      if (isTokenGroupUnavailable(tok) || !batchModel) {
+        skippedCount += 1;
+      } else {
+        validCount += 1;
+      }
+    }
+    return { validCount, skippedCount };
+  })();
 
   const bothDshBatchSelected =
     batchSelectedApps.includes("dsh") &&
@@ -1300,6 +1421,7 @@ export function MyAiAppsView({
       return;
     }
     const requests: ZhudongInjectRequest[] = [];
+    const skippedApps: string[] = [];
     const seenConfigApps = new Set<AppId>();
     for (const appId of batchSelectedApps) {
       const appSpec = ZHUDONG_APPS.find((a) => a.id === appId);
@@ -1310,9 +1432,18 @@ export function MyAiAppsView({
       if (!tok) continue;
       seenConfigApps.add(configAppId);
       const group = tok.group || "default";
+      const modelOptions = getModelOptionsFor(appSpec, group, tok);
       const batchModel = getBatchModelForApp(appSpec, tok);
+      if (isTokenGroupUnavailable(tok) || !batchModel) {
+        skippedApps.push(appSpec.shortName);
+        continue;
+      }
       const apiFormat = deriveApiFormat(configAppId, batchModel);
       const needsProxy = batchNeedsProxyRoute(appSpec, batchModel, apiFormat);
+      const claudeTiers =
+        appSpec.id === "claude"
+          ? deriveClaudeTierModels(batchModel, modelOptions)
+          : {};
       requests.push({
         app: configAppId,
         tokenId: tok.id > 0 ? tok.id : null,
@@ -1320,6 +1451,7 @@ export function MyAiAppsView({
         tokenName: tok.name,
         group,
         model: batchModel,
+        ...claudeTiers,
         apiFormat,
         activate: true,
         enableProxyRoute: needsProxy ? true : false,
@@ -1327,9 +1459,15 @@ export function MyAiAppsView({
     }
 
     if (requests.length === 0) {
-      toast.warning(
-        "尚未找到可用（已启用）密钥，请先新建或启用至少一把 API 密钥",
-      );
+      if (skippedApps.length > 0) {
+        toast.warning("所选应用对应的密钥分组均无可用模型，已跳过写入", {
+          description: `请为 ${skippedApps.join("、")} 切换其他可用分组的密钥`,
+        });
+      } else {
+        toast.warning(
+          "尚未找到可用（已启用）密钥，请先新建或启用至少一把 API 密钥",
+        );
+      }
       return;
     }
 
@@ -1346,6 +1484,12 @@ export function MyAiAppsView({
         batchUniqueConfigCount < batchSelectedApps.length
           ? `全家桶配置完成：已写入 ${results.length} 份配置（覆盖 ${batchSelectedApps.length} 款客户端，激活 ${okCount} 份）`
           : `全家桶配置完成：已写入 ${results.length} 款应用（激活 ${okCount} 款）`,
+        {
+          description:
+            skippedApps.length > 0
+              ? `已跳过无可用模型的应用：${skippedApps.join("、")}`
+              : undefined,
+        },
       );
       setBatchOpen(false);
     } catch (error) {
@@ -1374,19 +1518,29 @@ export function MyAiAppsView({
   };
 
   const handleSpeedCheck = async () => {
+    const targetApp = selectedApp;
+    const targetConfigAppId = getZhudongConfigAppId(targetApp);
+    const targetSync = currentAppSync;
     if (
-      currentAppSync?.activeProviderId &&
-      !currentAppSync.isOfficialActive &&
-      !STREAM_CHECK_UNSUPPORTED_APPS.has(selectedConfigAppId)
+      targetSync?.activeProviderId &&
+      !targetSync.isOfficialActive &&
+      !STREAM_CHECK_UNSUPPORTED_APPS.has(targetConfigAppId)
     ) {
       await checkProvider(
-        currentAppSync.activeProviderId,
-        currentAppSync.activeProviderName || `${selectedApp.name} · 诛冬API`,
+        targetSync.activeProviderId,
+        targetSync.activeProviderName || `${targetApp.name} · 诛冬API`,
+        targetConfigAppId,
       );
       return;
     }
 
-    setProbingGateway(true);
+    if (probingGatewayAppsRef.current.has(targetConfigAppId)) return;
+    probingGatewayAppsRef.current.add(targetConfigAppId);
+    setProbingGatewayApps((prev) => {
+      const next = new Set(prev);
+      next.add(targetConfigAppId);
+      return next;
+    });
     const started = performance.now();
     try {
       const status = await zhudongApi.getSiteStatus(ZHUDONG_SITE_ORIGIN);
@@ -1403,7 +1557,13 @@ export function MyAiAppsView({
         closeButton: true,
       });
     } finally {
-      setProbingGateway(false);
+      probingGatewayAppsRef.current.delete(targetConfigAppId);
+      setProbingGatewayApps((prev) => {
+        if (!prev.has(targetConfigAppId)) return prev;
+        const next = new Set(prev);
+        next.delete(targetConfigAppId);
+        return next;
+      });
     }
   };
 
@@ -1425,9 +1585,9 @@ export function MyAiAppsView({
   };
 
   const activeProviderChecking =
-    probingGateway ||
+    probingGatewayApps.has(selectedConfigAppId) ||
     (currentAppSync?.activeProviderId
-      ? isChecking(currentAppSync.activeProviderId)
+      ? isChecking(currentAppSync.activeProviderId, selectedConfigAppId)
       : false);
 
   return (
@@ -2146,43 +2306,64 @@ export function MyAiAppsView({
                 {isAccountLoggedIn &&
                   !tokensQuery.isLoading &&
                   !tokensQuery.isError &&
-                  !hasRecommendedGroupToken && (
-                    <div className="flex flex-wrap items-center justify-between gap-4 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 p-4">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
-                          <Sparkles className="h-4 w-4 text-action-text" />
-                          <span>
-                            尚未拥有「{primaryRecommendedGroup}」分组的专用密钥
-                          </span>
+                  !hasRecommendedGroupToken &&
+                  (() => {
+                    const quickCreateModel =
+                      getModelOptionsFor(
+                        selectedApp,
+                        primaryRecommendedGroup,
+                      )[0] ?? "";
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-4 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 p-4">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
+                            <Sparkles className="h-4 w-4 text-action-text" />
+                            <span>
+                              尚未拥有「{primaryRecommendedGroup}
+                              」分组的专用密钥
+                            </span>
+                          </div>
+                          <p className="m-0 text-caption text-fg-2">
+                            {quickCreateModel ? (
+                              <>
+                                点击右侧按钮将自动为您在诛冬后台创建该分组无限额密钥，并一键写入{" "}
+                                {selectedApp.name}（默认模型{" "}
+                                <span className="font-mono">
+                                  {quickCreateModel}
+                                </span>
+                                ）。
+                              </>
+                            ) : (
+                              `当前分组「${primaryRecommendedGroup}」暂无可用模型，请点击上方「新建分组密钥」选择其他可用分组。`
+                            )}
+                          </p>
                         </div>
-                        <p className="m-0 text-caption text-fg-2">
-                          点击右侧按钮将自动为您在诛冬后台创建该分组无限额密钥，并一键写入{" "}
-                          {selectedApp.name}（默认模型{" "}
-                          <span className="font-mono">
-                            {getModelOptionsFor(
-                              selectedApp,
-                              primaryRecommendedGroup,
-                            )[0] ?? selectedApp.defaultModel}
-                          </span>
-                          ）。
-                        </p>
+                        <Button
+                          type="button"
+                          variant="solid"
+                          size="regular"
+                          disabled={
+                            quickCreating ||
+                            anyActionPendingCurrentApp ||
+                            !quickCreateModel
+                          }
+                          title={
+                            !quickCreateModel
+                              ? `分组「${primaryRecommendedGroup}」当前暂无可用模型`
+                              : undefined
+                          }
+                          onClick={() => void handleQuickCreateAndInject()}
+                        >
+                          {quickCreating ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Zap className="h-4 w-4" />
+                          )}
+                          一键为「{primaryRecommendedGroup}」创建密钥并接入
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        variant="solid"
-                        size="regular"
-                        disabled={quickCreating || anyActionPendingCurrentApp}
-                        onClick={() => void handleQuickCreateAndInject()}
-                      >
-                        {quickCreating ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Zap className="h-4 w-4" />
-                        )}
-                        一键为「{primaryRecommendedGroup}」创建密钥并接入
-                      </Button>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                 {tokensQuery.isLoading ? (
                   <div className="zd-card flex items-center justify-center gap-2 rounded-panel p-8 text-caption text-fg-2">
@@ -2245,13 +2426,7 @@ export function MyAiAppsView({
                         token.group,
                         effectiveRecommendedGroups,
                       );
-                      const isGroupUnavailable = Boolean(
-                        isAccountLoggedIn &&
-                          hasLiveGroupFilter &&
-                          availableGroups.length > 0 &&
-                          token.group &&
-                          !usableGroupNameSet.has(token.group),
-                      );
+                      const isGroupUnavailable = isTokenGroupUnavailable(token);
                       const isActive = isTokenActiveInCurrentApp(token);
                       const tokenProvider = getTokenBridgedProvider(token);
                       const isTokenLegacy = Boolean(
@@ -2270,6 +2445,19 @@ export function MyAiAppsView({
                         token,
                       );
                       const isDisabledToken = token.status !== 1;
+                      const isNoAvailableModels = modelOptions.length === 0;
+                      const cannotInjectToken =
+                        anyActionPendingCurrentApp ||
+                        isDisabledToken ||
+                        isNoAvailableModels ||
+                        isGroupUnavailable;
+                      const injectDisabledTitle = isDisabledToken
+                        ? "该密钥已禁用或额度耗尽，无法写入配置"
+                        : isGroupUnavailable
+                          ? "该分组已在站点下架或当前账号不可用，无法写入配置"
+                          : isNoAvailableModels
+                            ? "该分组当前暂无可用模型，无法写入配置"
+                            : undefined;
                       const quotaLabel = token.unlimitedQuota
                         ? "无限额度"
                         : `剩余 ${formatCny(token.remainCny)}`;
@@ -2417,11 +2605,11 @@ export function MyAiAppsView({
                                   type="button"
                                   variant="neutral"
                                   size="compact"
-                                  disabled={
-                                    anyActionPendingCurrentApp ||
-                                    isDisabledToken
+                                  disabled={cannotInjectToken}
+                                  title={
+                                    injectDisabledTitle ??
+                                    "按当前所选模型重新写入配置"
                                   }
-                                  title="按当前所选模型重新写入配置"
                                   onClick={() =>
                                     void handleInjectToken(token, selectedModel)
                                   }
@@ -2461,9 +2649,8 @@ export function MyAiAppsView({
                                 type="button"
                                 variant="solid"
                                 size="compact"
-                                disabled={
-                                  anyActionPendingCurrentApp || isDisabledToken
-                                }
+                                disabled={cannotInjectToken}
+                                title={injectDisabledTitle}
                                 onClick={() =>
                                   void handleInjectToken(token, selectedModel)
                                 }
@@ -2731,13 +2918,21 @@ export function MyAiAppsView({
               const checked = batchSelectedApps.includes(app.id);
               const batchToken = getBatchTokenForApp(app.id);
               const batchModel = getBatchModelForApp(app, batchToken);
+              const batchGroupUnavailable = Boolean(
+                batchToken && isTokenGroupUnavailable(batchToken),
+              );
+              const isBatchRowIncompatible = Boolean(
+                batchToken && (!batchModel || batchGroupUnavailable),
+              );
               return (
                 <div
                   key={app.id}
                   className={cn(
                     "flex flex-wrap items-center justify-between gap-3 rounded-panel border px-3.5 py-2.5 transition-colors",
                     checked
-                      ? "border-[var(--zd-brand-border)] bg-primary/10"
+                      ? isBatchRowIncompatible
+                        ? "border-warning/50 bg-warning-soft/40"
+                        : "border-[var(--zd-brand-border)] bg-primary/10"
                       : "border-border bg-surface",
                   )}
                 >
@@ -2769,12 +2964,34 @@ export function MyAiAppsView({
                               与 DSH Desktop / DeepSeek 共用 ~/.dsh 配置
                             </span>
                           )}
+                        {isBatchRowIncompatible && (
+                          <span className="rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-medium text-warning-text">
+                            {batchGroupUnavailable
+                              ? "分组不可用 · 将跳过"
+                              : "无可用模型 · 将跳过"}
+                          </span>
+                        )}
                       </div>
-                      <div className="font-mono text-[11px] text-fg-3">
-                        默认模型：{batchModel}
-                        {!bothDshBatchSelected && app.id === "dsh-desktop"
-                          ? "（与 DeepSeek 桌面端共享配置）"
-                          : ""}
+                      <div
+                        className={cn(
+                          "font-mono text-[11px]",
+                          isBatchRowIncompatible
+                            ? "text-warning-text"
+                            : "text-fg-3",
+                        )}
+                      >
+                        {!batchToken ? (
+                          "暂无已启用密钥"
+                        ) : isBatchRowIncompatible ? (
+                          "当前密钥分组无可用模型，请切换右侧密钥（否则批量写入时将跳过）"
+                        ) : (
+                          <>
+                            默认模型：{batchModel}
+                            {!bothDshBatchSelected && app.id === "dsh-desktop"
+                              ? "（与 DeepSeek 桌面端共享配置）"
+                              : ""}
+                          </>
+                        )}
                       </div>
                     </div>
                   </label>
@@ -2813,9 +3030,11 @@ export function MyAiAppsView({
           </div>
           <DialogFooter>
             <span className="me-auto text-caption text-fg-3">
-              {batchUniqueConfigCount < batchSelectedApps.length
-                ? `已选择 ${batchSelectedApps.length} 款应用（将写入 ${batchUniqueConfigCount} 份配置）`
-                : `已选择 ${batchSelectedApps.length} 款应用`}
+              {batchCompatibilitySummary.skippedCount > 0
+                ? `已选择 ${batchSelectedApps.length} 款应用（将写入 ${batchCompatibilitySummary.validCount} 份，跳过 ${batchCompatibilitySummary.skippedCount} 份不兼容）`
+                : batchUniqueConfigCount < batchSelectedApps.length
+                  ? `已选择 ${batchSelectedApps.length} 款应用（将写入 ${batchUniqueConfigCount} 份配置）`
+                  : `已选择 ${batchSelectedApps.length} 款应用`}
             </span>
             <Button
               type="button"
@@ -2831,7 +3050,15 @@ export function MyAiAppsView({
               disabled={
                 batchInjectMutation.isPending ||
                 enabledTokens.length === 0 ||
-                tokensQuery.isLoading
+                tokensQuery.isLoading ||
+                (batchSelectedApps.length > 0 &&
+                  batchCompatibilitySummary.validCount === 0)
+              }
+              title={
+                batchSelectedApps.length > 0 &&
+                batchCompatibilitySummary.validCount === 0
+                  ? "所选应用的密钥分组暂无可用模型，请切换其他密钥"
+                  : undefined
               }
               onClick={() => void handleConfirmBatchInject()}
             >

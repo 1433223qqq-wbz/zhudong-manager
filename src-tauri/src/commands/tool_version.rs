@@ -573,7 +573,8 @@ const VERSION_PROBE_SENTINEL: &str = "__CCSWITCH_VERSION__";
 /// 不含单引号，可以直接嵌进外层 `'...'`。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn version_probe_payload(tool: &str) -> String {
-    format!("echo {VERSION_PROBE_SENTINEL}; {tool} --version")
+    let exe = super::tool_executable(tool);
+    format!("echo {VERSION_PROBE_SENTINEL}; {exe} --version")
 }
 /// 取哨兵**最后一次**出现之后的输出。
 ///
@@ -710,6 +711,7 @@ fn try_get_version_wsl(
 
     // 防御性断言：tool 只能是预定义的值
     debug_assert!(known_tool(tool).is_some(), "unexpected tool name: {tool}");
+    let exe = super::tool_executable(tool);
 
     // 校验 distro 名称，防止命令注入
     if !is_valid_wsl_distro_name(distro) {
@@ -732,14 +734,14 @@ fn try_get_version_wsl(
             default_flag_for_shell(shell)
         };
 
-        (shell.to_string(), flag, version_probe_payload(tool))
+        (shell.to_string(), flag, version_probe_payload(exe))
     } else {
         if let Some(flag) = force_shell_flag {
             if !is_valid_shell_flag(flag) {
                 return ShellProbe::NotFound(format!("[WSL:{distro}] invalid shell flag: {flag}"));
             }
         }
-        let cmd = wsl_auto_shell_command(&version_probe_payload(tool), force_shell_flag);
+        let cmd = wsl_auto_shell_command(&version_probe_payload(exe), force_shell_flag);
 
         ("sh".to_string(), "-c", cmd)
     };
@@ -786,7 +788,7 @@ fn try_get_version_wsl(
                 // 文本兜底判别"没装"；其余非零退出视作"装了但 --version 报错"。
                 let not_found = err.is_empty()
                     || out.status.code() == Some(127)
-                    || is_shell_command_missing(&err, tool);
+                    || is_shell_command_missing(&err, exe);
                 if not_found {
                     ShellProbe::NotFound(format!("[WSL:{distro}] {NOT_INSTALLED}"))
                 } else {
@@ -840,6 +842,14 @@ mod tests {
         assert_eq!(
             version_probe_payload("claude"),
             "echo __CCSWITCH_VERSION__; claude --version"
+        );
+        assert_eq!(
+            version_probe_payload("qoder"),
+            "echo __CCSWITCH_VERSION__; qodercli --version"
+        );
+        assert_eq!(
+            version_probe_payload("qodercn"),
+            "echo __CCSWITCH_VERSION__; qoderclicn --version"
         );
         let motd = "Welcome to Ubuntu 24.04.4 LTS\n__CCSWITCH_VERSION__\n2.1.270 (Claude Code)";
         assert_eq!(after_version_sentinel(motd), "2.1.270 (Claude Code)");

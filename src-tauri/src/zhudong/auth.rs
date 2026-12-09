@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use super::client::{
-    compact_cookie_header, is_unauthorized_error, WebAuthRefreshResult, ZhudongAuth, ZhudongClient,
-    MAX_STORED_COOKIE_BYTES,
+    apply_cookie_deltas, compact_cookie_header, is_unauthorized_error, CookieDeltas,
+    WebAuthRefreshResult, ZhudongAuth, ZhudongClient, MAX_STORED_COOKIE_BYTES,
 };
 use super::store::ZhudongStore;
 use super::types::{
@@ -127,6 +127,7 @@ pub(crate) fn cookie_domain_matches(cookie_domain: Option<&str>, target_host: &s
     host.ends_with(&format!(".{dom}"))
 }
 
+#[cfg(test)]
 pub(crate) fn extract_cookie_value<'a>(
     pairs: &'a [(String, String)],
     name: &str,
@@ -153,8 +154,19 @@ pub(crate) fn extract_cookie_from_header(cookie_header: &str, name: &str) -> Opt
     })
 }
 
+#[cfg(test)]
 pub(crate) fn has_legacy_session_cookie(pairs: &[(String, String)]) -> bool {
     extract_cookie_value(pairs, LEGACY_SESSION_COOKIE_NAME).is_some()
+}
+
+fn clone_zhudong_state(state: &ZhudongState) -> ZhudongState {
+    ZhudongState {
+        store: state.store.clone(),
+        login_poll_generation: state.login_poll_generation.clone(),
+        session_generation: state.session_generation.clone(),
+        web_token_cache: state.web_token_cache.clone(),
+        web_refresh_lock: state.web_refresh_lock.clone(),
+    }
 }
 
 fn fetch_webview_cookies_blocking(
@@ -244,13 +256,13 @@ fn fetch_webview_cookies_blocking(
     }
 }
 
-/// 同步版本：在 blocking 线程内构造当前会话可用的站内控制面鉴权上下文（`web_session` 或 `access_token`）
+/// 同步版本：在单次持锁下原子读取 `(session_generation, snapshot, secrets)` 并构造站内控制面鉴权上下文
 pub fn resolve_account_auth_blocking(
     store: &ZhudongStore,
-) -> Result<(String, i64, ZhudongAuth), String> {
-    let snapshot = store.snapshot();
-    let secrets = store
-        .load_secrets()
+    session_generation: &AtomicU64,
+) -> Result<(String, i64, ZhudongAuth, u64), String> {
+    let (generation, snapshot, secrets) = store
+        .snapshot_and_secrets_with_generation(session_generation)
         .map_err(|e| format!("读取本地安全凭据失败: {e}"))?;
     let user_id = snapshot.user.as_ref().map(|u| u.id);
 
@@ -265,6 +277,7 @@ pub fn resolve_account_auth_blocking(
                         access_token: None,
                         user_id,
                     },
+                    generation,
                 ));
             }
             if let Some(token) = secrets.access_token {
@@ -272,6 +285,7 @@ pub fn resolve_account_auth_blocking(
                     snapshot.base_url,
                     snapshot.quota_per_unit,
                     ZhudongAuth::AccessToken { token, user_id },
+                    generation,
                 ));
             }
             Err("登录会话凭据缺失，请重新登录诛冬API".to_string())
@@ -284,6 +298,7 @@ pub fn resolve_account_auth_blocking(
                 snapshot.base_url,
                 snapshot.quota_per_unit,
                 ZhudongAuth::AccessToken { token, user_id },
+                generation,
             ))
         }
         Some(AUTH_MODE_API_KEY) => Err(
@@ -402,14 +417,23 @@ async fn ensure_web_session_auth(
         }
     }
 
-    // 重新读取持久化层最新轮换的 Cookie，避免发送过期旧 Cookie
+    // 重新原子读取持久化层最新轮换的 Cookie 与代际号，避免发送过期旧 Cookie 或登出后误用残留 Cookie
     let store_sec = state.store.clone();
-    let latest_cookie = tauri::async_runtime::spawn_blocking(move || store_sec.load_secrets())
-        .await
-        .map_err(|e| format!("读取本地安全凭据任务失败: {e}"))?
-        .map_err(|e| format!("读取本地安全凭据失败: {e}"))?
-        .web_cookie
-        .unwrap_or(cookie);
+    let session_gen_sec = state.session_generation.clone();
+    let latest_cookie = tauri::async_runtime::spawn_blocking(move || {
+        let (cur_gen, snap, secrets) =
+            store_sec.snapshot_and_secrets_with_generation(&session_gen_sec)?;
+        if cur_gen != expected_generation
+            || snap.auth_mode.as_deref() != Some(AUTH_MODE_WEB_SESSION)
+        {
+            return Ok::<Option<String>, anyhow::Error>(None);
+        }
+        Ok(secrets.web_cookie)
+    })
+    .await
+    .map_err(|e| format!("读取本地安全凭据任务失败: {e}"))?
+    .map_err(|e| format!("读取本地安全凭据失败: {e}"))?
+    .ok_or_else(|| "登录状态已变更，请重试".to_string())?;
 
     let expected_sid = cached_before.as_ref().and_then(|c| c.session_sid.clone());
     match exchange_web_refresh_with_retry(
@@ -422,8 +446,16 @@ async fn ensure_web_session_auth(
     {
         WebAuthRefreshResult::Refreshed(bundle) => {
             let bundle = *bundle;
-            let effective_cookie = bundle.refreshed_cookie.clone().unwrap_or(latest_cookie);
-            persist_refreshed_cookie(state, expected_generation, bundle.refreshed_cookie).await;
+            let persisted_cookie = persist_refreshed_cookie_deltas(
+                state,
+                expected_generation,
+                bundle.cookie_deltas,
+                true,
+            )
+            .await;
+            let effective_cookie = persisted_cookie
+                .or(bundle.refreshed_cookie)
+                .unwrap_or(latest_cookie);
             state.set_web_token_cache(
                 expected_generation,
                 bundle.access_token.clone(),
@@ -478,8 +510,8 @@ async fn ensure_web_session_auth(
     }
 }
 
-/// 异步版本：在 `spawn_blocking` 中读取 OS 凭据与本地会话文件，绝不阻塞 Tokio async worker；
-/// 对网页登录态自动换取/续期短期 Bearer JWT，同时捕获读取前的 `session_generation` 供后续 Cookie 轮换写回校验。
+/// 异步版本：在 `spawn_blocking` 中单次持锁原子读取 `(session_generation, snapshot, secrets)`，
+/// 对网页登录态自动换取/续期短期 Bearer JWT，供后续 Cookie 增量写回校验。
 pub async fn resolve_account_auth(
     state: &ZhudongState,
 ) -> Result<(String, i64, ZhudongAuth, u64), String> {
@@ -487,9 +519,7 @@ pub async fn resolve_account_auth(
     let session_gen = state.session_generation.clone();
     let (base_url, quota_per_unit, auth, generation) =
         tauri::async_runtime::spawn_blocking(move || {
-            let generation = session_gen.load(Ordering::SeqCst);
-            let (base_url, quota_per_unit, auth) = resolve_account_auth_blocking(&store)?;
-            Ok::<_, String>((base_url, quota_per_unit, auth, generation))
+            resolve_account_auth_blocking(&store, &session_gen)
         })
         .await
         .map_err(|e| format!("读取认证凭据任务失败: {e}"))??;
@@ -516,17 +546,17 @@ pub async fn resolve_account_auth(
     Ok((base_url, quota_per_unit, effective_auth, generation))
 }
 
-/// 统一执行需要账号鉴权的站内接口调用：自动处理网页会话 Bearer JWT 预续期、响应 `Set-Cookie` 持久化，
-/// 以及 401 失效时单飞刷新一次并无感重试。
+/// 统一执行需要账号鉴权的站内接口调用：自动处理网页会话 Bearer JWT 预续期、响应 `Set-Cookie` 增量持久化
+/// （绝不覆盖已轮换的 `new_api_refresh`），以及 401 失效时单飞刷新一次并无感重试。
 pub async fn with_account_auth<T, F, Fut>(state: &ZhudongState, mut op: F) -> Result<T, String>
 where
     F: FnMut(String, i64, ZhudongAuth) -> Fut,
-    Fut: Future<Output = Result<(T, Option<String>), String>>,
+    Fut: Future<Output = Result<(T, CookieDeltas), String>>,
 {
     let (base_url, quota_per_unit, auth, session_gen) = resolve_account_auth(state).await?;
     match op(base_url.clone(), quota_per_unit, auth.clone()).await {
-        Ok((val, refreshed)) => {
-            persist_refreshed_cookie(state, session_gen, refreshed).await;
+        Ok((val, deltas)) => {
+            persist_refreshed_cookie_deltas(state, session_gen, deltas, false).await;
             Ok(val)
         }
         Err(err) if auth.is_web_session() && is_unauthorized_error(&err) => {
@@ -547,36 +577,46 @@ where
                 auth.web_access_token(),
             )
             .await?;
-            let (val, refreshed) = op(base_url, quota_per_unit, refreshed_auth).await?;
-            persist_refreshed_cookie(state, session_gen, refreshed).await;
+            let (val, deltas) = op(base_url, quota_per_unit, refreshed_auth).await?;
+            persist_refreshed_cookie_deltas(state, session_gen, deltas, false).await;
             Ok(val)
         }
         Err(err) => Err(err),
     }
 }
 
-/// 若收到服务端轮换的新 `Set-Cookie`，在 blocking 线程池内校验会话代际号与登录模式后静默写回安全存储
-pub async fn persist_refreshed_cookie(
+/// 若收到服务端返回的 `Set-Cookie` 增量，在 blocking 线程池内持锁校验会话代际号与登录模式，
+/// 基于最新持久化 Cookie 原子合并写回；仅 `allow_refresh_rotation == true` 时允许轮换 `new_api_refresh`。
+async fn persist_refreshed_cookie_deltas(
     state: &ZhudongState,
     expected_generation: u64,
-    refreshed: Option<String>,
-) {
-    let Some(cookie) = refreshed else {
-        return;
-    };
-    if state.current_session_generation() != expected_generation {
-        return;
+    deltas: CookieDeltas,
+    allow_refresh_rotation: bool,
+) -> Option<String> {
+    if deltas.is_empty() || state.current_session_generation() != expected_generation {
+        return None;
     }
     let store = state.store.clone();
     let session_gen = state.session_generation.clone();
     match tauri::async_runtime::spawn_blocking(move || {
-        store.update_web_cookie(&session_gen, expected_generation, &cookie)
+        store.merge_web_cookie_deltas(
+            &session_gen,
+            expected_generation,
+            &deltas,
+            allow_refresh_rotation,
+        )
     })
     .await
     {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => log::warn!("[ZhudongAuth] 轮换保存会话 Cookie 失败: {err}"),
-        Err(err) => log::warn!("[ZhudongAuth] 轮换保存会话 Cookie 任务异常: {err}"),
+        Ok(Ok(merged)) => merged,
+        Ok(Err(err)) => {
+            log::warn!("[ZhudongAuth] 轮换保存会话 Cookie 失败: {err}");
+            None
+        }
+        Err(err) => {
+            log::warn!("[ZhudongAuth] 轮换保存会话 Cookie 任务异常: {err}");
+            None
+        }
     }
 }
 
@@ -587,8 +627,7 @@ pub fn emit_auth_changed(app: &AppHandle, snapshot: &ZhudongSessionSnapshot) {
     }
 }
 
-fn cancel_login_poll_and_close_window(app: &AppHandle, state: &ZhudongState) {
-    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+fn cancel_login_poll_and_close_window(app: &AppHandle, state: &ZhudongState) -> u64 {
     let cancel_gen = state.login_poll_generation.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(webview) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
         let _ = webview.hide();
@@ -609,6 +648,58 @@ fn cancel_login_poll_and_close_window(app: &AppHandle, state: &ZhudongState) {
             });
         }
     }
+    cancel_gen
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn cleanup_login_profile_best_effort(
+    app: &AppHandle,
+    poll_gen: std::sync::Arc<AtomicU64>,
+    expected_gen: u64,
+) {
+    let Ok(profile_dir) = app
+        .path()
+        .app_local_data_dir()
+        .map(|dir| dir.join("zhudong-login-profile"))
+    else {
+        return;
+    };
+    if app.get_webview_window(LOGIN_WINDOW_LABEL).is_none() {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if poll_gen.load(Ordering::SeqCst) == expected_gen && profile_dir.exists() {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            }
+        })
+        .await;
+        return;
+    }
+
+    // 登录窗口正在异步关闭：等待窗口退出后再尽力删除独立目录，避免下次重登自动复用旧账号 Cookie
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for delay_ms in [350_u64, 300, 500] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if poll_gen.load(Ordering::SeqCst) != expected_gen {
+                return;
+            }
+            if app_clone.get_webview_window(LOGIN_WINDOW_LABEL).is_some() {
+                continue;
+            }
+            let dir = profile_dir.clone();
+            let gen_ref = poll_gen.clone();
+            let done = tauri::async_runtime::spawn_blocking(move || {
+                if gen_ref.load(Ordering::SeqCst) != expected_gen || !dir.exists() {
+                    return true;
+                }
+                std::fs::remove_dir_all(&dir).is_ok()
+            })
+            .await
+            .unwrap_or(true);
+            if done {
+                return;
+            }
+        }
+    });
 }
 
 /// 打开或聚焦独立网页安全登录弹窗，并启动 1200ms 后台会话接力监听（最长 15 分钟）。
@@ -791,8 +882,8 @@ async fn poll_login_window(
                 Err(_) => continue,
             };
 
-        let refresh_cookie_val =
-            extract_cookie_value(&pairs, REFRESH_COOKIE_NAME).map(str::to_string);
+        // 从裁剪后实际发送的 cookie_header 提取刷新 Cookie，确保检查值与实际发送值完全一致
+        let refresh_cookie_val = extract_cookie_from_header(&cookie_header, REFRESH_COOKIE_NAME);
 
         // 优先走新版 new-api（new_api_refresh -> POST /api/user/auth/refresh 换取 Bearer JWT + 轮换 Refresh Cookie）
         let mut authenticated_bundle: Option<PollAuthSuccess> = None;
@@ -831,8 +922,10 @@ async fn poll_login_window(
                             };
 
                         match self_res {
-                            Ok((user, cookie2)) => {
-                                let final_cookie = cookie2.unwrap_or(rotated_cookie);
+                            Ok((user, deltas2)) => {
+                                let final_cookie =
+                                    apply_cookie_deltas(&rotated_cookie, &deltas2, false)
+                                        .unwrap_or(rotated_cookie);
                                 authenticated_bundle = Some(PollAuthSuccess {
                                     user,
                                     final_cookie,
@@ -889,7 +982,8 @@ async fn poll_login_window(
         if authenticated_bundle.is_none()
             && (refresh_endpoint_unsupported || refresh_cookie_val.is_none())
         {
-            let has_legacy = has_legacy_session_cookie(&pairs);
+            let has_legacy =
+                extract_cookie_from_header(&cookie_header, LEGACY_SESSION_COOKIE_NAME).is_some();
             if !has_legacy && !refresh_endpoint_unsupported {
                 // 尚未出现登录态 Cookie（仅 Cloudflare 校验 Cookie 等），静默等待用户完成登录
                 continue;
@@ -904,12 +998,12 @@ async fn poll_login_window(
                 access_token: None,
                 user_id: None,
             };
-            let Ok((user, refreshed)) =
-                ZhudongClient::get_self(&base_url, &auth, cached_unit).await
+            let Ok((user, deltas)) = ZhudongClient::get_self(&base_url, &auth, cached_unit).await
             else {
                 continue;
             };
-            let final_cookie = refreshed.unwrap_or(cookie_header);
+            let final_cookie =
+                apply_cookie_deltas(&cookie_header, &deltas, false).unwrap_or(cookie_header);
             authenticated_bundle = Some(PollAuthSuccess {
                 user,
                 final_cookie,
@@ -969,15 +1063,14 @@ async fn poll_login_window(
         .await;
 
         match save_result {
-            Ok(Ok(Some(snapshot))) => {
+            Ok(Ok(Some((snapshot, committed_session_gen)))) => {
                 // 广播事件与关闭窗口前再次确认代际号未被切换
                 if state.login_poll_generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
                 // 先预热内存 Bearer JWT 缓存，再广播登录事件，确保前端紧随其后的并发请求零额外 refresh 竞态
-                let active_session_gen = state.current_session_generation();
                 state.set_web_token_cache(
-                    active_session_gen,
+                    committed_session_gen,
                     bearer_token,
                     bearer_expires_at,
                     session_sid,
@@ -997,7 +1090,9 @@ async fn poll_login_window(
                     let _ = webview.clear_all_browsing_data();
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                let _ = webview.close();
+                if state.login_poll_generation.load(Ordering::SeqCst) == generation {
+                    let _ = webview.close();
+                }
                 return;
             }
             Ok(Ok(None)) => {
@@ -1046,15 +1141,23 @@ pub async fn login_with_access_token(
     };
     let (user, _) = ZhudongClient::get_self(&base_url, &auth, quota_per_unit).await?;
 
-    // 取消任何正在进行的网页登录轮询并关闭登录窗，递增会话代际号防止并发请求覆盖
+    // 取消任何正在进行的网页登录轮询并关闭登录窗；会话代际号仅在落盘成功后于 store.lock 内原子递增
     cancel_login_poll_and_close_window(app, state);
-    state.bump_session_generation();
 
+    let state_for_commit = clone_zhudong_state(state);
     let store_save = state.store.clone();
     let save_base_url = base_url.clone();
     let save_token = token.clone();
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
-        store_save.save_access_token_session(&save_base_url, quota_per_unit, &save_token, user)
+        store_save.save_access_token_session_with_commit(
+            &save_base_url,
+            quota_per_unit,
+            &save_token,
+            user,
+            || {
+                state_for_commit.bump_session_generation();
+            },
+        )
     })
     .await
     .map_err(|e| format!("保存登录凭据任务失败: {e}"))?
@@ -1095,17 +1198,26 @@ pub async fn login_with_api_key(
         .map(|s| s.quota_per_unit)
         .unwrap_or(current_unit);
 
-    // 取消任何正在进行的网页登录轮询并关闭登录窗，递增会话代际号防止并发请求覆盖
+    // 取消任何正在进行的网页登录轮询并关闭登录窗；会话代际号仅在落盘成功后于 store.lock 内原子递增
     cancel_login_poll_and_close_window(app, state);
-    state.bump_session_generation();
 
+    let state_for_commit = clone_zhudong_state(state);
     let store_save = state.store.clone();
     let save_base_url = base_url.clone();
     let save_key = normalized_key.clone();
     let group = input.group;
     let label = input.label;
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
-        store_save.save_api_key_session(&save_base_url, quota_per_unit, &save_key, group, label)
+        store_save.save_api_key_session_with_commit(
+            &save_base_url,
+            quota_per_unit,
+            &save_key,
+            group,
+            label,
+            || {
+                state_for_commit.bump_session_generation();
+            },
+        )
     })
     .await
     .map_err(|e| format!("保存 API Key 任务失败: {e}"))?
@@ -1125,11 +1237,14 @@ pub async fn refresh_profile(
     app: &AppHandle,
     state: &ZhudongState,
 ) -> Result<ZhudongSessionSnapshot, String> {
-    let session_gen = state.current_session_generation();
-    let store_snap = state.store.clone();
-    let current = tauri::async_runtime::spawn_blocking(move || store_snap.snapshot())
-        .await
-        .map_err(|e| format!("读取本地会话失败: {e}"))?;
+    let store_read = state.store.clone();
+    let session_gen_read = state.session_generation.clone();
+    let (session_gen, current, secrets) = tauri::async_runtime::spawn_blocking(move || {
+        store_read.snapshot_and_secrets_with_generation(&session_gen_read)
+    })
+    .await
+    .map_err(|e| format!("读取本地会话任务失败: {e}"))?
+    .map_err(|e| format!("读取本地会话失败: {e}"))?;
     if !current.authenticated {
         return Ok(current);
     }
@@ -1141,11 +1256,6 @@ pub async fn refresh_profile(
 
     match current.auth_mode.as_deref() {
         Some(AUTH_MODE_API_KEY) => {
-            let store_sec = state.store.clone();
-            let secrets = tauri::async_runtime::spawn_blocking(move || store_sec.load_secrets())
-                .await
-                .map_err(|e| format!("读取安全凭据任务失败: {e}"))?
-                .map_err(|e| format!("读取安全凭据失败: {e}"))?;
             let api_key = secrets
                 .quick_api_key
                 .ok_or_else(|| "本地快速 API Key 已失效，请重新接入".to_string())?;
@@ -1179,11 +1289,6 @@ pub async fn refresh_profile(
             }
         }
         Some(AUTH_MODE_WEB_SESSION) => {
-            let store_sec = state.store.clone();
-            let secrets = tauri::async_runtime::spawn_blocking(move || store_sec.load_secrets())
-                .await
-                .map_err(|e| format!("读取安全凭据任务失败: {e}"))?
-                .map_err(|e| format!("读取安全凭据失败: {e}"))?;
             let user_id = current.user.as_ref().map(|u| u.id);
 
             // 优先使用网页 Refresh Cookie 换取/复用短期 Bearer JWT；若 401 自动强制刷新重试一次；
@@ -1237,14 +1342,15 @@ pub async fn refresh_profile(
                 };
 
                 match web_res {
-                    Ok((user, cookie2)) => {
-                        persist_refreshed_cookie(state, session_gen, cookie2).await;
+                    Ok((user, deltas2)) => {
+                        persist_refreshed_cookie_deltas(state, session_gen, deltas2, false).await;
                         let store_upd = state.store.clone();
                         let session_gen_arc = state.session_generation.clone();
                         let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
                             store_upd.update_user_profile_if_current(
                                 &session_gen_arc,
                                 session_gen,
+                                AUTH_MODE_WEB_SESSION,
                                 user,
                                 Some(quota_per_unit),
                             )
@@ -1345,6 +1451,7 @@ pub async fn refresh_profile(
                 .map_err(|e| format!("提升为 Access Token 模式失败: {e}"))?;
                 return match maybe_updated {
                     Some(updated) => {
+                        state.clear_web_token_cache();
                         emit_auth_changed(app, &updated);
                         Ok(updated)
                     }
@@ -1360,14 +1467,22 @@ pub async fn refresh_profile(
             Err("会话凭据已失效，请重新登录".to_string())
         }
         Some(AUTH_MODE_ACCESS_TOKEN) => {
-            let (base_url, _, auth, resolved_gen) = resolve_account_auth(state).await?;
-            let (user, _) = ZhudongClient::get_self(&base_url, &auth, quota_per_unit).await?;
+            let token = secrets
+                .access_token
+                .ok_or_else(|| "Access Token 凭据缺失，请重新登录".to_string())?;
+            let auth = ZhudongAuth::AccessToken {
+                token,
+                user_id: current.user.as_ref().map(|u| u.id),
+            };
+            let (user, _) =
+                ZhudongClient::get_self(&current.base_url, &auth, quota_per_unit).await?;
             let store_upd = state.store.clone();
             let session_gen_arc = state.session_generation.clone();
             let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
                 store_upd.update_user_profile_if_current(
                     &session_gen_arc,
-                    resolved_gen,
+                    session_gen,
+                    AUTH_MODE_ACCESS_TOKEN,
                     user,
                     Some(quota_per_unit),
                 )
@@ -1397,14 +1512,21 @@ pub async fn logout(
     app: &AppHandle,
     state: &ZhudongState,
 ) -> Result<ZhudongSessionSnapshot, String> {
-    // 递增会话代际号，立即阻断在途请求回写刷新 Cookie，再终止登录轮询并清库
-    state.bump_session_generation();
-    cancel_login_poll_and_close_window(app, state);
+    // 先终止登录轮询并关闭登录窗；会话代际号仅在清库成功后于 store.lock 内原子递增
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let cancel_gen = cancel_login_poll_and_close_window(app, state);
+    let state_for_commit = clone_zhudong_state(state);
     let store = state.store.clone();
-    let snapshot = tauri::async_runtime::spawn_blocking(move || store.clear_session())
-        .await
-        .map_err(|e| format!("清除本地凭据任务失败: {e}"))?
-        .map_err(|e| format!("清除本地凭据失败: {e}"))?;
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        store.clear_session_with_commit(|| {
+            state_for_commit.bump_session_generation();
+        })
+    })
+    .await
+    .map_err(|e| format!("清除本地凭据任务失败: {e}"))?
+    .map_err(|e| format!("清除本地凭据失败: {e}"))?;
+    #[cfg(not(target_os = "macos"))]
+    cleanup_login_profile_best_effort(app, state.login_poll_generation.clone(), cancel_gen).await;
     log::info!("[ZhudongAuth] 已登出并清除本地安全凭据");
     emit_auth_changed(app, &snapshot);
     Ok(snapshot)

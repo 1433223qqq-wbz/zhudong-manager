@@ -138,7 +138,10 @@ pub(crate) fn codex_url_host_matches_any(url_or_host: &str, hosts: &[&str]) -> b
 
 /// Top-level `model` id from a Codex `config.toml`.
 pub(crate) fn codex_top_level_model(config_text: &str) -> Option<String> {
-    let doc = config_text.parse::<toml::Value>().ok()?;
+    let doc = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+        .ok()?;
     doc.get("model")
         .and_then(|value| value.as_str())
         .map(|value| value.trim().to_string())
@@ -149,6 +152,7 @@ pub(crate) fn codex_top_level_model(config_text: &str) -> Option<String> {
 /// top-level `web_search` to `"disabled"`.
 pub(crate) fn codex_provider_config_disables_web_search(provider_config_text: &str) -> bool {
     provider_config_text
+        .trim_start_matches('\u{feff}')
         .parse::<toml::Value>()
         .ok()
         .is_some_and(|config| {
@@ -887,8 +891,9 @@ pub fn write_codex_live_atomic(
         Some(s) => s.to_string(),
         None => String::new(),
     };
-    if !cfg_text.trim().is_empty() {
-        toml::from_str::<toml::Table>(&cfg_text).map_err(|e| AppError::toml(&config_path, e))?;
+    let cfg_clean = cfg_text.trim_start_matches('\u{feff}');
+    if !cfg_clean.trim().is_empty() {
+        toml::from_str::<toml::Table>(cfg_clean).map_err(|e| AppError::toml(&config_path, e))?;
     }
 
     // 第一步：写 auth.json
@@ -928,7 +933,7 @@ pub(crate) fn codex_config_forces_multi_agent_v2(text: &str) -> bool {
 /// `config.toml` 的 `[features] <key>` 是否开启：写成 `true`，或写成带 `enabled = true`
 /// 的表（codex-rs `features` 的 `FeatureToml`）。解析不了时按没开。
 pub(crate) fn codex_config_feature_enabled(text: &str, key: &str) -> bool {
-    let Ok(doc) = text.parse::<DocumentMut>() else {
+    let Ok(doc) = text.trim_start_matches('\u{feff}').parse::<DocumentMut>() else {
         return false;
     };
     let Some(item) = doc.get("features").and_then(|features| features.get(key)) else {
@@ -941,6 +946,7 @@ pub(crate) fn codex_config_feature_enabled(text: &str, key: &str) -> bool {
 
 /// 对非空的 TOML 文本进行语法校验
 pub fn validate_config_toml(text: &str) -> Result<(), AppError> {
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Ok(());
     }
@@ -993,7 +999,10 @@ pub fn extract_codex_api_key(auth: Option<&Value>, config_text: Option<&str>) ->
 /// (`getRecoverableBaseUrlAssignments`) excludes those too, and a leftover
 /// section unrelated to the active provider must not leak into `{{baseUrl}}`.
 pub fn extract_codex_base_url(config_text: &str) -> Option<String> {
-    let doc = config_text.parse::<toml::Value>().ok()?;
+    let doc = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+        .ok()?;
     active_provider_str(&doc, "base_url").map(str::to_string)
 }
 
@@ -1182,7 +1191,10 @@ pub(crate) fn codex_config_auth_store_mode(config_text: &str) -> CodexAuthStoreM
     if !config_text.contains("cli_auth_credentials_store") {
         return CodexAuthStoreMode::File;
     }
-    let Ok(doc) = config_text.parse::<DocumentMut>() else {
+    let Ok(doc) = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<DocumentMut>()
+    else {
         return CodexAuthStoreMode::Unknown;
     };
     match doc
@@ -1255,7 +1267,10 @@ fn parse_codex_positive_u64(value: Option<&Value>) -> Option<u64> {
 }
 
 fn extract_codex_top_level_u64(config_text: &str, field: &str) -> Option<u64> {
-    let doc = config_text.parse::<toml::Value>().ok()?;
+    let doc = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+        .ok()?;
     doc.get(field)
         .and_then(|value| value.as_integer())
         .and_then(|value| u64::try_from(value).ok())
@@ -3544,6 +3559,7 @@ pub(crate) fn resolve_cc_switch_catalog_path(
     config_text: &str,
     base_dir: &Path,
 ) -> Option<PathBuf> {
+    let config_text = config_text.trim_start_matches('\u{feff}');
     if config_text.trim().is_empty() {
         return None;
     }
@@ -3619,7 +3635,7 @@ pub(crate) fn resolve_cc_switch_catalog_path(
 /// frontend's simplified model-mapping shape. Returns `None` when the catalog
 /// is unparseable, has no `models` array, or yields zero valid entries.
 fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) -> Option<Value> {
-    let catalog: Value = serde_json::from_str(catalog_text).ok()?;
+    let catalog: Value = serde_json::from_str(catalog_text.trim_start_matches('\u{feff}')).ok()?;
     let models = catalog.get("models").and_then(|m| m.as_array())?;
 
     let default_context_window =
@@ -3820,7 +3836,10 @@ pub fn extract_codex_experimental_bearer_token(config_text: &str) -> Option<Stri
     if !config_text.contains("experimental_bearer_token") {
         return None;
     }
-    let doc = config_text.parse::<DocumentMut>().ok()?;
+    let doc = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<DocumentMut>()
+        .ok()?;
     let provider_id = active_codex_model_provider_id(&doc);
 
     let top_level_token = || {
@@ -3880,6 +3899,7 @@ pub fn codex_config_has_official_proxy_route(config_text: &str) -> bool {
         return false;
     }
     config_text
+        .trim_start_matches('\u{feff}')
         .parse::<DocumentMut>()
         .ok()
         .and_then(|doc| {
@@ -3898,7 +3918,10 @@ pub fn codex_config_routes_official_to_proxy(
     config_text: &str,
     is_proxy_url: impl Fn(&str) -> bool,
 ) -> bool {
-    let Ok(doc) = config_text.parse::<DocumentMut>() else {
+    let Ok(doc) = config_text
+        .trim_start_matches('\u{feff}')
+        .parse::<DocumentMut>()
+    else {
         return false;
     };
     let same_url = |item: Option<&toml_edit::Item>| {
@@ -3946,6 +3969,7 @@ pub fn strip_codex_unified_session_bucket(config_text: &str) -> Result<String, A
         return Ok(config_text.to_string());
     }
     let mut doc = config_text
+        .trim_start_matches('\u{feff}')
         .parse::<DocumentMut>()
         .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
 

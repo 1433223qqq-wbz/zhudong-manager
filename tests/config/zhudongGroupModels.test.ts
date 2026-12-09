@@ -182,23 +182,25 @@ describe("resolveGroupModelOptions", () => {
     expect(result).toEqual(["custom-model-a", "custom-model-b"]);
   });
 
-  it("only falls back to liveModels when group is empty, and filters suggestedModels for default group", () => {
+  it("never leaks cross-group live models into default group when no live model belongs to default", () => {
     const defaultResult = resolveGroupModelOptions({
       app: workbuddy,
       group: "default",
       hasLivePricing: true,
       liveModels,
     });
-    expect(defaultResult).toEqual([
-      "gpt-6.2-sol",
-      "deepseek-v4.1-flash",
-      "deepseek-v4-pro",
-      "glm-5.3",
-      "claude-sonnet-5-5",
-      "诛冬",
-    ]);
-    expect(defaultResult).not.toContain("gpt-6.2-astra");
-    expect(defaultResult).not.toContain("MiniMax-M4");
+    expect(defaultResult).toEqual([]);
+
+    const withExplicitDefault = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "default",
+      hasLivePricing: true,
+      liveModels: [
+        ...liveModels,
+        { id: "default-tier-model", groups: ["default"] },
+      ],
+    });
+    expect(withExplicitDefault).toEqual(["default-tier-model"]);
 
     const emptyGroupResult = resolveGroupModelOptions({
       app: { defaultModel: "unlisted-default", suggestedModels: [] },

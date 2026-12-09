@@ -51,7 +51,7 @@ impl LivePatch for DotenvPatch {
         }
 
         let text = match pre {
-            Some(bytes) => decode_utf8(path, bytes)?,
+            Some(bytes) => decode_utf8(path, bytes)?.trim_start_matches('\u{feff}'),
             None => "",
         };
         let crlf = text.contains("\r\n");
@@ -140,6 +140,7 @@ impl LivePatch for DotenvPatch {
 /// 文件里的变量和值（值原样，不去引号），按第一次出现的位置排；重复定义时取最后一个
 /// 值（和 dotenv 解析的结果一致）。
 pub fn entries(text: &str) -> Vec<(String, String)> {
+    let text = text.trim_start_matches('\u{feff}');
     let mut entries: Vec<(String, String)> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -281,5 +282,22 @@ mod tests {
                 .expect_err("invalid dotenv key must be rejected");
             assert!(matches!(err, LiveWriteError::Io { .. }), "{err:?}");
         }
+    }
+
+    #[test]
+    fn strips_utf8_bom_in_apply_and_entries() {
+        let pre = "\u{feff}GEMINI_API_KEY=old\nDEBUG=1\n";
+        assert_eq!(
+            entries(pre),
+            vec![
+                ("GEMINI_API_KEY".to_string(), "old".to_string()),
+                ("DEBUG".to_string(), "1".to_string()),
+            ]
+        );
+        let patch = DotenvPatch {
+            set: vec![("GEMINI_API_KEY".into(), "new".into())],
+            ..DotenvPatch::default()
+        };
+        assert_eq!(apply(&patch, Some(pre)), "GEMINI_API_KEY=new\nDEBUG=1\n");
     }
 }

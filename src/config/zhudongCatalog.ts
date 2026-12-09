@@ -540,21 +540,11 @@ export function resolveGroupModelOptions(params: {
       return prioritizeAppModelsWithin(tokenLimits, app);
     }
 
-    const liveIds = new Set(liveModels.map((m) => m.id).filter(Boolean));
     if (trimmedGroup !== "") {
-      if (trimmedGroup === "default") {
-        const filteredSuggested: string[] = [];
-        const seen = new Set<string>();
-        for (const id of app.suggestedModels) {
-          if (id && liveIds.has(id) && !seen.has(id)) {
-            seen.add(id);
-            filteredSuggested.push(id);
-          }
-        }
-        return prioritizeAppModelsWithin(filteredSuggested, app);
-      }
       return [];
     }
+
+    const liveIds = new Set(liveModels.map((m) => m.id).filter(Boolean));
 
     const fallback: string[] = [];
     const seen = new Set<string>();

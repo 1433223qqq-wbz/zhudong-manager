@@ -270,6 +270,7 @@ fn read_text(path: &Path) -> Result<(Option<Vec<u8>>, String), AppError> {
 }
 
 fn parse(text: &str) -> Result<serde_yaml::Value, AppError> {
+    let text = text.trim_start_matches('\u{feff}');
     let mut document: serde_yaml::Value = serde_yaml::from_str(text)
         .map_err(|_| AppError::Config("omp.errors.invalidYaml".into()))?;
     if document.is_null() {
@@ -545,6 +546,7 @@ fn manual_edit() -> AppError {
 /// A block mapping only. Never reserialize the user's document. Blank lines and comments
 /// at the end of a node belong to the surrounding text and survive replacement/removal.
 fn edit_provider(text: &str, id: &str, replacement: Option<&Value>) -> Result<String, AppError> {
+    let text = text.trim_start_matches('\u{feff}');
     if text.contains('\t') {
         return Err(manual_edit());
     }
@@ -584,7 +586,7 @@ fn edit_provider(text: &str, id: &str, replacement: Option<&Value>) -> Result<St
         let line = lines[header];
         let (_, tail) = line.split_once(':').ok_or_else(manual_edit)?;
         let tail = tail.split('#').next().unwrap_or_default().trim();
-        if !matches!(tail, "" | "null" | "~") {
+        if !matches!(tail, "" | "null" | "~" | "{}") {
             return Err(manual_edit());
         }
         let end = ((header + 1)..lines.len())
@@ -641,15 +643,25 @@ fn edit_provider(text: &str, id: &str, replacement: Option<&Value>) -> Result<St
             }
         }
         if !tail.is_empty() {
-            // Normalize only the providers header when its value is null. Edit the
+            if intended.is_empty() && tail == "{}" {
+                return Ok(output);
+            }
+            // Normalize only the providers header when its value is null or `{}`. Edit the
             // provider range first: the header rewrite changes its length.
             let colon = line.find(':').ok_or_else(manual_edit)?;
-            let suffix = line
+            let mut suffix = line
                 .find('#')
                 .map(|i| format!(" {}", &line[i..]))
                 .unwrap_or_else(|| "\n".into());
-            let mut original = text.to_string();
-            let emitted = emit_provider(id, replacement, indent)?;
+            if !suffix.ends_with('\n') {
+                suffix.push('\n');
+            }
+            let mut original = output;
+            let emitted = if intended.is_empty() {
+                format!("{}{{}}\n", " ".repeat(indent))
+            } else {
+                emit_provider(id, replacement, indent)?
+            };
             original.replace_range(offsets[start]..offsets[stop], &emitted);
             original.replace_range(
                 offsets[header]..offsets[header + 1],
@@ -758,12 +770,13 @@ fn reject_yaml_tokens(line: &str) -> Result<(), AppError> {
 pub(crate) fn has_yaml_reference_tokens(line: &str) -> bool {
     let mut quote = None;
     let mut escaped = false;
-    // A node may start here: line start, after `:`, a flow opener or `,`, and after a
-    // `- `/`? ` entry marker that itself sits where a node starts. Whitespace keeps the
-    // state; any other character is node content.
+    // A node may start here: line start, after `: ` (or `:` at EOL), a flow opener (`[`/`{`),
+    // `,` inside a flow collection, and after a `- `/`? ` entry marker that itself sits where a
+    // node starts. Whitespace keeps the state; any other character is node content.
     let mut node_start = true;
     // `#` starts a comment only at line start or after whitespace.
     let mut after_space = true;
+    let mut flow_depth: usize = 0;
     let mut previous = [' '; 2];
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -801,10 +814,18 @@ pub(crate) fn has_yaml_reference_tokens(line: &str) -> bool {
         previous = [previous[1], c];
         after_space = c.is_whitespace();
         if !c.is_whitespace() {
+            match c {
+                '[' | '{' if node_start || flow_depth > 0 => flow_depth += 1,
+                ']' | '}' if flow_depth > 0 => flow_depth -= 1,
+                _ => {}
+            }
             let entry_marker = node_start
                 && matches!(c, '-' | '?')
                 && chars.peek().is_none_or(|next| next.is_whitespace());
-            node_start = entry_marker || matches!(c, ':' | '[' | '{' | ',');
+            let mapping_colon = c == ':' && chars.peek().is_none_or(|next| next.is_whitespace());
+            let flow_opener = matches!(c, '[' | '{') && flow_depth > 0;
+            node_start =
+                entry_marker || mapping_colon || flow_opener || (c == ',' && flow_depth > 0);
         }
     }
     false
@@ -928,14 +949,18 @@ fn get_omp_config_root() -> Result<PathBuf, AppError> {
 /// `#`. Multi-line values are not read.
 fn dotenv_value(path: &Path, name: &str) -> Option<String> {
     let text = String::from_utf8(read_bytes(path).ok()??).ok()?;
-    let raw = text.lines().rev().find_map(|line| {
-        let line = line.trim();
-        let (key, raw) = line
-            .strip_prefix("export ")
-            .unwrap_or(line)
-            .split_once('=')?;
-        (key.trim() == name).then(|| raw.trim())
-    })?;
+    let raw = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let line = line.trim();
+            let (key, raw) = line
+                .strip_prefix("export ")
+                .unwrap_or(line)
+                .split_once('=')?;
+            (key.trim() == name).then(|| raw.trim())
+        })?;
     let value = match raw.chars().next() {
         Some(quote @ ('"' | '\'' | '`')) => raw[1..].split(quote).next().unwrap_or_default(),
         _ => raw.split('#').next().unwrap_or_default().trim(),
@@ -977,8 +1002,11 @@ pub(crate) fn update_omp_mcp_document(
     let before = read_bytes(&path)?;
     let mut document: Value = match &before {
         None => Value::Object(Default::default()),
-        Some(bytes) => serde_json::from_slice(bytes)
-            .map_err(|_| AppError::Config("omp.errors.invalidMcp".into()))?,
+        Some(bytes) => {
+            let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            serde_json::from_slice(stripped)
+                .map_err(|_| AppError::Config("omp.errors.invalidMcp".into()))?
+        }
     };
     if !document.is_object() || document.get("mcpServers").is_some_and(|v| !v.is_object()) {
         return Err(AppError::Config("omp.errors.invalidMcp".into()));
@@ -1197,6 +1225,9 @@ mod tests {
             "providers:\n",
             "providers: null # keep\n",
             "providers: ~\n",
+            "providers: {}\n",
+            "providers: {} # keep\n",
+            "\u{feff}providers: {}\n",
         ] {
             let added = edit_provider(text, "p", Some(&provider())).unwrap();
             assert_eq!(providers(&parse(&added).unwrap()).unwrap().len(), 1);
@@ -1207,6 +1238,22 @@ mod tests {
             );
             assert!(edit_provider(&removed, "p", Some(&provider())).is_ok());
         }
+    }
+
+    #[test]
+    fn reference_token_scan_ignores_non_delimiter_colons_and_block_commas() {
+        assert!(!has_yaml_reference_tokens(
+            "    baseUrl: https://user:!pass@host.example/v1"
+        ));
+        assert!(!has_yaml_reference_tokens("    apiKey: sk-abc:*123"));
+        assert!(!has_yaml_reference_tokens(
+            "    note: fast, !reliable, &clean, *great"
+        ));
+        assert!(has_yaml_reference_tokens(
+            "    headers: {A: 1, B: &anchor 2}"
+        ));
+        assert!(has_yaml_reference_tokens("    tags: [a, *alias]"));
+        assert!(has_yaml_reference_tokens("    p: !custom value"));
     }
 
     #[test]

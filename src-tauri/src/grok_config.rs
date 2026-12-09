@@ -65,6 +65,7 @@ fn optional_non_empty_string(table: &toml::value::Table, key: &str) -> Option<St
 /// 自定义模型表：空文档合法，非空只要求 TOML 语法合法。live 层的读写与官方
 /// 快照校验都用它；"必须有完整自定义模型表"的强校验见 `validate_config_toml`。
 pub fn validate_config_toml_syntax(config_toml: &str) -> Result<(), AppError> {
+    let config_toml = config_toml.trim_start_matches('\u{feff}');
     if config_toml.trim().is_empty() {
         return Ok(());
     }
@@ -87,7 +88,10 @@ pub fn validate_config_toml_syntax(config_toml: &str) -> Result<(), AppError> {
 /// 让残缺的自定义配置继续走 `validate_config_toml` 报出真实错误，
 /// 而不是被误判成官方态静默吞掉。语法不合法同样返回 false。
 pub fn is_official_live_config(config_toml: &str) -> bool {
-    let Ok(document) = config_toml.parse::<toml::Value>() else {
+    let Ok(document) = config_toml
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+    else {
         return false;
     };
     document
@@ -97,13 +101,16 @@ pub fn is_official_live_config(config_toml: &str) -> bool {
 
 /// Validate the provider-owned Grok Build TOML document.
 pub fn validate_config_toml(config_toml: &str) -> Result<(), AppError> {
-    let document = config_toml.parse::<toml::Value>().map_err(|error| {
-        AppError::localized(
-            "provider.grokbuild.config.invalid_toml",
-            format!("Grok Build config.toml 格式错误: {error}"),
-            format!("Invalid Grok Build config.toml: {error}"),
-        )
-    })?;
+    let document = config_toml
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+        .map_err(|error| {
+            AppError::localized(
+                "provider.grokbuild.config.invalid_toml",
+                format!("Grok Build config.toml 格式错误: {error}"),
+                format!("Invalid Grok Build config.toml: {error}"),
+            )
+        })?;
 
     let root = document.as_table().ok_or_else(|| {
         AppError::localized(
@@ -174,7 +181,10 @@ pub fn validate_config_toml(config_toml: &str) -> Result<(), AppError> {
 }
 
 pub fn extract_model_config(config_toml: &str) -> Option<GrokModelConfig> {
-    let document = config_toml.parse::<toml::Value>().ok()?;
+    let document = config_toml
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+        .ok()?;
     let root = document.as_table()?;
     let default_model = root
         .get("models")?
@@ -254,6 +264,7 @@ pub fn strip_grok_mcp_servers_from_settings(settings: &mut Value) -> Result<(), 
     }
 
     let mut document = config_text
+        .trim_start_matches('\u{feff}')
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| AppError::Message(format!("Invalid Grok Build config.toml: {error}")))?;
     let mut changed = document.as_table_mut().remove("mcp_servers").is_some();
@@ -293,6 +304,7 @@ pub fn read_grok_live_settings() -> Result<Value, AppError> {
     }
 
     let config = fs::read_to_string(&path).map_err(|error| AppError::io(&path, error))?;
+    let config = config.trim_start_matches('\u{feff}').to_string();
     validate_config_toml_syntax(&config)?;
     Ok(json!({ "config": config }))
 }

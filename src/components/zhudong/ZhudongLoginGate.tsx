@@ -9,6 +9,7 @@ import {
   Layers,
   Loader2,
   PlayCircle,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   UserPlus,
@@ -120,8 +121,30 @@ export function ZhudongLoginGate({
   const siteFetchingRef = useRef(siteStatusQuery.isFetching);
   siteFetchingRef.current = siteStatusQuery.isFetching;
 
+  const hasLivePricing = pricingQuery.data?.source === "live";
+  const hasLiveGroupFilter =
+    hasLivePricing ||
+    Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
+
   const apiKeyGroupOptions = useMemo(() => {
     const map = new Map<string, { name: string; ratioText: string }>();
+    if (hasLiveGroupFilter && pricingQuery.data) {
+      for (const live of pricingQuery.data.groups) {
+        const name = live.name?.trim();
+        if (!name || live.usable === false) continue;
+        const ratioText =
+          live.ratioLabel?.trim() ||
+          (typeof live.ratio === "number" && live.ratio > 0
+            ? `${live.ratio.toFixed(2)}x`
+            : "标准倍率");
+        map.set(name, { name, ratioText });
+      }
+      if (map.size === 0) {
+        map.set("default", { name: "default", ratioText: "标准倍率" });
+      }
+      return Array.from(map.values());
+    }
+
     for (const live of pricingQuery.data?.groups ?? []) {
       const name = live.name?.trim();
       if (!name || live.usable === false) continue;
@@ -144,7 +167,16 @@ export function ZhudongLoginGate({
       }
     }
     return Array.from(map.values());
-  }, [pricingQuery.data?.groups]);
+  }, [hasLiveGroupFilter, pricingQuery.data]);
+
+  useEffect(() => {
+    if (
+      apiKeyGroupOptions.length > 0 &&
+      !apiKeyGroupOptions.some((g) => g.name === apiKeyGroup)
+    ) {
+      setApiKeyGroup(apiKeyGroupOptions[0].name);
+    }
+  }, [apiKeyGroup, apiKeyGroupOptions]);
 
   // Refetch site status when re-opening modal after an unreachable result
   useEffect(() => {
@@ -246,6 +278,8 @@ export function ZhudongLoginGate({
 
   const siteReachable = siteStatusQuery.data?.reachable;
   const siteLatency = siteStatusQuery.data?.latencyMs;
+  const siteError = siteStatusQuery.data?.error;
+  const isSiteProbing = siteStatusQuery.isLoading || siteStatusQuery.isFetching;
   const turnstileState: "enabled" | "disabled" | "unknown" =
     siteReachable === true &&
     typeof siteStatusQuery.data?.status?.turnstileCheck === "boolean"
@@ -445,27 +479,56 @@ export function ZhudongLoginGate({
                 </button>
               )}
 
-              <div className="flex items-center justify-between border-t border-border pt-3 text-[11.5px] text-fg-3">
-                <span className="inline-flex items-center gap-1.5 font-mono">
-                  <span
-                    className={cn(
-                      "h-2 w-2 rounded-full",
-                      siteReachable === true
-                        ? "bg-success"
-                        : siteReachable === false
-                          ? "bg-danger"
-                          : "bg-warning",
-                    )}
-                  />
-                  {ZHUDONG_SITE_HOST}
-                </span>
-                <span className="tabular-nums">
-                  {siteStatusQuery.isLoading
-                    ? "检测网关中..."
-                    : siteReachable
-                      ? `在线${siteLatency ? ` · ${siteLatency}ms` : ""}`
-                      : "网关离线或受限"}
-                </span>
+              <div className="space-y-1.5 border-t border-border pt-3 text-[11.5px] text-fg-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono">
+                    <span
+                      className={cn(
+                        "h-2 w-2 rounded-full",
+                        isSiteProbing
+                          ? "bg-warning animate-pulse"
+                          : siteReachable === true
+                            ? "bg-success"
+                            : siteReachable === false
+                              ? "bg-danger"
+                              : "bg-warning",
+                      )}
+                    />
+                    {ZHUDONG_SITE_HOST}
+                  </span>
+                  {isSiteProbing ? (
+                    <span className="inline-flex items-center gap-1 tabular-nums">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      检测网关中...
+                    </span>
+                  ) : siteReachable ? (
+                    <span className="tabular-nums">
+                      在线{siteLatency ? ` · ${siteLatency}ms` : ""}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void siteStatusQuery.refetch()}
+                      title={
+                        siteError
+                          ? `${siteError}（点击重新检测）`
+                          : "点击重新检测网关连通性"
+                      }
+                      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-danger-text transition-colors hover:bg-danger-soft hover:underline"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>网关离线 · 点击重试</span>
+                    </button>
+                  )}
+                </div>
+                {!isSiteProbing && siteReachable === false && siteError && (
+                  <p
+                    title={siteError}
+                    className="m-0 line-clamp-2 break-all text-[11px] leading-snug text-danger-text/90"
+                  >
+                    {siteError}
+                  </p>
+                )}
               </div>
             </div>
           </div>

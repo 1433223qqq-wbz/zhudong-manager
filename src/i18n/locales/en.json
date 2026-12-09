@@ -3043,7 +3043,7 @@
   },
   "dbUpgrade": {
     "title": "Database version is too new",
-    "description": "This database was created by a newer version of CC Switch. Upgrade the app to continue. Upgrading will not delete your data.",
+    "description": "This database was created by a newer version of Zhudong AI Manager. Upgrade the app to continue. Upgrading will not delete your data.",
     "versionInfo": "Database v{{db}} · App supports v{{supported}}",
     "dbPath": "Database file",
     "checking": "Checking for available updates…",
@@ -4187,7 +4187,7 @@
     },
     "modelsDevSyncFailed": {
       "title": "Couldn't sync model pricing",
-      "description": "CC Switch periodically fetches model prices from models.dev to calculate usage costs, and this time it failed: {{detail}}. Nothing else is affected."
+      "description": "Zhudong AI Manager periodically fetches model prices from models.dev to calculate usage costs, and this time it failed: {{detail}}. Nothing else is affected."
     },
     "networkError": "couldn't reach the server",
     "mute": "Don't show again",
@@ -5708,8 +5708,8 @@
     "toggleHelp": "Downloads new versions in the background and asks before installing. Nothing is installed without your confirmation.",
     "unsupported": "Not available for the portable build or Linux deb / rpm packages",
     "readyTitle": "v{{version}} has been downloaded",
-    "readyBody": "Install it now? CC Switch will restart.",
-    "readyBodyRouting": "Install it now? CC Switch will restart, and requests in progress through local routing will be cut off.",
+    "readyBody": "Install it now? Zhudong AI Manager will restart.",
+    "readyBodyRouting": "Install it now? Zhudong AI Manager will restart, and requests in progress through local routing will be cut off.",
     "later": "Later",
     "installNow": "Install and restart",
     "installFailed": "Update installation failed",

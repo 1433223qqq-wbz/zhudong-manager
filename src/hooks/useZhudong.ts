@@ -56,6 +56,7 @@ export const zhudongKeys = {
     ] as const,
   logsRoot: ["zhudong", "logs"] as const,
   pricing: ["zhudong", "pricing"] as const,
+  quickKeyBilling: ["zhudong", "quickKeyBilling"] as const,
   syncStatus: (apps?: AppId[]) =>
     ["zhudong", "syncStatus", apps ? apps.join(",") : "all"] as const,
   syncStatusRoot: ["zhudong", "syncStatus"] as const,
@@ -66,8 +67,186 @@ async function clearZhudongAccountCaches(queryClient: QueryClient) {
   await queryClient.cancelQueries({ queryKey: zhudongKeys.all });
   queryClient.removeQueries({ queryKey: zhudongKeys.tokensRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.logsRoot });
+  queryClient.removeQueries({ queryKey: zhudongKeys.quickKeyBilling });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.syncStatusRoot });
+}
+
+let authApplySeq = 0;
+let authMutationSeq = 0;
+
+interface AuthApplyClientState {
+  pendingAccountKey: string | null;
+  pendingSnapshotKey: string | null;
+  pendingPromise: Promise<void> | null;
+  lastSnapshotKey: string | null;
+}
+
+const authApplyStates = new WeakMap<QueryClient, AuthApplyClientState>();
+
+function getAuthApplyState(queryClient: QueryClient): AuthApplyClientState {
+  let state = authApplyStates.get(queryClient);
+  if (!state) {
+    state = {
+      pendingAccountKey: null,
+      pendingSnapshotKey: null,
+      pendingPromise: null,
+      lastSnapshotKey: null,
+    };
+    authApplyStates.set(queryClient, state);
+  }
+  return state;
+}
+
+function getSessionAccountFingerprint(
+  snapshot: ZhudongSessionSnapshot | null | undefined,
+): string {
+  if (!snapshot) return "none";
+  return [
+    snapshot.authenticated ? "1" : "0",
+    snapshot.authMode ?? "",
+    snapshot.baseUrl ?? "",
+    snapshot.user?.id ?? "",
+    snapshot.quickApiKeyMasked ?? "",
+  ].join("|");
+}
+
+function getSessionSnapshotFingerprint(
+  snapshot: ZhudongSessionSnapshot | null | undefined,
+): string {
+  if (!snapshot) return "none";
+  return [
+    getSessionAccountFingerprint(snapshot),
+    snapshot.quotaPerUnit ?? "",
+    snapshot.user?.quota ?? "",
+    snapshot.user?.usedQuota ?? "",
+    snapshot.user?.quotaCny ?? "",
+    snapshot.user?.usedQuotaCny ?? "",
+    snapshot.user?.username ?? "",
+    snapshot.user?.displayName ?? "",
+    snapshot.user?.group ?? "",
+    snapshot.quickKeyGroup ?? "",
+    snapshot.quickKeyLabel ?? "",
+    snapshot.lastSyncedAt ?? "",
+    snapshot.autoSyncEnabled ? "1" : "0",
+  ].join("|");
+}
+
+async function applyZhudongSessionSnapshot(
+  queryClient: QueryClient,
+  snapshot: ZhudongSessionSnapshot | null,
+  options?: { forceRefresh?: boolean },
+): Promise<void> {
+  const state = getAuthApplyState(queryClient);
+  const nextSnapshotKey = snapshot
+    ? getSessionSnapshotFingerprint(snapshot)
+    : null;
+  const nextAccountKey = snapshot
+    ? getSessionAccountFingerprint(snapshot)
+    : null;
+  const prev = queryClient.getQueryData<ZhudongSessionSnapshot>(
+    zhudongKeys.session,
+  );
+
+  if (!options?.forceRefresh && nextSnapshotKey !== null) {
+    if (
+      state.pendingSnapshotKey === nextSnapshotKey &&
+      state.pendingPromise !== null
+    ) {
+      return state.pendingPromise;
+    }
+    if (
+      state.pendingPromise === null &&
+      prev !== undefined &&
+      state.lastSnapshotKey === nextSnapshotKey &&
+      getSessionSnapshotFingerprint(prev) === nextSnapshotKey
+    ) {
+      return;
+    }
+  }
+
+  const seq = ++authApplySeq;
+  const baseUrlChanged =
+    snapshot !== null &&
+    prev !== undefined &&
+    prev.baseUrl !== snapshot.baseUrl;
+  const effectivePrevAccountKey =
+    state.pendingAccountKey ??
+    (prev !== undefined ? getSessionAccountFingerprint(prev) : null);
+  const accountChanged =
+    snapshot === null ||
+    !snapshot.authenticated ||
+    effectivePrevAccountKey !== nextAccountKey ||
+    baseUrlChanged;
+
+  if (accountChanged) {
+    const run = (async () => {
+      await clearZhudongAccountCaches(queryClient);
+      if (seq !== authApplySeq) return;
+      if (baseUrlChanged) {
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.siteStatusRoot,
+        });
+      }
+      if (snapshot) {
+        queryClient.setQueryData(zhudongKeys.session, snapshot);
+        state.lastSnapshotKey = nextSnapshotKey;
+        if (snapshot.authenticated) {
+          void queryClient.invalidateQueries({
+            queryKey: zhudongKeys.tokensRoot,
+          });
+          if (snapshot.authMode === "api_key") {
+            void queryClient.invalidateQueries({
+              queryKey: zhudongKeys.quickKeyBilling,
+            });
+          } else {
+            void queryClient.invalidateQueries({
+              queryKey: zhudongKeys.logsRoot,
+            });
+          }
+        }
+      } else {
+        state.lastSnapshotKey = null;
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.session,
+        });
+      }
+    })().finally(() => {
+      if (seq === authApplySeq) {
+        state.pendingAccountKey = null;
+        state.pendingSnapshotKey = null;
+        state.pendingPromise = null;
+      }
+    });
+    state.pendingAccountKey = nextAccountKey;
+    state.pendingSnapshotKey = nextSnapshotKey;
+    state.pendingPromise = run;
+    return run;
+  }
+
+  state.pendingAccountKey = null;
+  state.pendingSnapshotKey = null;
+  state.pendingPromise = null;
+  state.lastSnapshotKey = nextSnapshotKey;
+  queryClient.setQueryData(zhudongKeys.session, snapshot);
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.tokensRoot,
+  });
+  if (snapshot.authMode === "api_key") {
+    void queryClient.invalidateQueries({
+      queryKey: zhudongKeys.quickKeyBilling,
+    });
+  } else {
+    void queryClient.invalidateQueries({
+      queryKey: zhudongKeys.logsRoot,
+    });
+  }
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.pricing,
+  });
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.syncStatusRoot,
+  });
 }
 
 /**
@@ -89,58 +268,7 @@ export function useZhudongEvents() {
             payload && typeof payload === "object"
               ? (payload as ZhudongSessionSnapshot)
               : null;
-          const prev = queryClient.getQueryData<ZhudongSessionSnapshot>(
-            zhudongKeys.session,
-          );
-          const baseUrlChanged = prev?.baseUrl !== snapshot?.baseUrl;
-          const accountChanged =
-            !snapshot?.authenticated ||
-            prev?.authenticated !== snapshot.authenticated ||
-            prev?.authMode !== snapshot.authMode ||
-            prev?.user?.id !== snapshot.user?.id ||
-            prev?.quickApiKeyMasked !== snapshot.quickApiKeyMasked ||
-            baseUrlChanged;
-
-          if (accountChanged) {
-            void (async () => {
-              await clearZhudongAccountCaches(queryClient);
-              if (baseUrlChanged) {
-                void queryClient.invalidateQueries({
-                  queryKey: zhudongKeys.siteStatusRoot,
-                });
-              }
-              if (snapshot) {
-                queryClient.setQueryData(zhudongKeys.session, snapshot);
-                if (snapshot.authenticated) {
-                  void queryClient.invalidateQueries({
-                    queryKey: zhudongKeys.tokensRoot,
-                  });
-                  void queryClient.invalidateQueries({
-                    queryKey: zhudongKeys.logsRoot,
-                  });
-                }
-              } else {
-                void queryClient.invalidateQueries({
-                  queryKey: zhudongKeys.session,
-                });
-              }
-            })();
-            return;
-          }
-
-          queryClient.setQueryData(zhudongKeys.session, snapshot);
-          void queryClient.invalidateQueries({
-            queryKey: zhudongKeys.tokensRoot,
-          });
-          void queryClient.invalidateQueries({
-            queryKey: zhudongKeys.logsRoot,
-          });
-          void queryClient.invalidateQueries({
-            queryKey: zhudongKeys.pricing,
-          });
-          void queryClient.invalidateQueries({
-            queryKey: zhudongKeys.syncStatusRoot,
-          });
+          void applyZhudongSessionSnapshot(queryClient, snapshot);
         });
         if (!active) {
           offAuth();
@@ -261,6 +389,16 @@ export function useZhudongPricing(enabled = true) {
   });
 }
 
+export function useZhudongQuickKeyBilling(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.quickKeyBilling,
+    queryFn: () => zhudongApi.probeApiKey(),
+    enabled,
+    staleTime: 30_000,
+    retry: 0,
+  });
+}
+
 export function useZhudongAppsSyncStatus(apps?: AppId[]) {
   return useQuery({
     queryKey: zhudongKeys.syncStatus(apps),
@@ -289,17 +427,12 @@ export function useZhudongOpenLoginWindow() {
 export function useZhudongLoginWithAccessToken() {
   const queryClient = useQueryClient();
   return useMutation({
+    onMutate: () => ++authMutationSeq,
     mutationFn: (input: AccessTokenLoginInput) =>
       zhudongApi.loginWithAccessToken(input),
-    onSuccess: async (snapshot) => {
-      await clearZhudongAccountCaches(queryClient);
-      queryClient.setQueryData(zhudongKeys.session, snapshot);
-      if (snapshot.authenticated) {
-        void queryClient.invalidateQueries({
-          queryKey: zhudongKeys.tokensRoot,
-        });
-        void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
-      }
+    onSuccess: async (snapshot, _vars, mutationSeq) => {
+      if (mutationSeq !== authMutationSeq) return;
+      await applyZhudongSessionSnapshot(queryClient, snapshot);
     },
   });
 }
@@ -307,15 +440,11 @@ export function useZhudongLoginWithAccessToken() {
 export function useZhudongLoginWithApiKey() {
   const queryClient = useQueryClient();
   return useMutation({
+    onMutate: () => ++authMutationSeq,
     mutationFn: (input: ApiKeyLoginInput) => zhudongApi.loginWithApiKey(input),
-    onSuccess: async (snapshot) => {
-      await clearZhudongAccountCaches(queryClient);
-      queryClient.setQueryData(zhudongKeys.session, snapshot);
-      if (snapshot.authenticated) {
-        void queryClient.invalidateQueries({
-          queryKey: zhudongKeys.tokensRoot,
-        });
-      }
+    onSuccess: async (snapshot, _vars, mutationSeq) => {
+      if (mutationSeq !== authMutationSeq) return;
+      await applyZhudongSessionSnapshot(queryClient, snapshot);
     },
   });
 }
@@ -323,16 +452,13 @@ export function useZhudongLoginWithApiKey() {
 export function useZhudongRefreshProfile() {
   const queryClient = useQueryClient();
   return useMutation({
+    onMutate: () => ++authMutationSeq,
     mutationFn: () => zhudongApi.refreshProfile(),
-    onSuccess: async (snapshot) => {
-      if (!snapshot.authenticated) {
-        await clearZhudongAccountCaches(queryClient);
-        queryClient.setQueryData(zhudongKeys.session, snapshot);
-        return;
-      }
-      queryClient.setQueryData(zhudongKeys.session, snapshot);
-      void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
-      void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+    onSuccess: async (snapshot, _vars, mutationSeq) => {
+      if (mutationSeq !== authMutationSeq) return;
+      await applyZhudongSessionSnapshot(queryClient, snapshot, {
+        forceRefresh: true,
+      });
     },
   });
 }
@@ -340,10 +466,11 @@ export function useZhudongRefreshProfile() {
 export function useZhudongLogout() {
   const queryClient = useQueryClient();
   return useMutation({
+    onMutate: () => ++authMutationSeq,
     mutationFn: () => zhudongApi.logout(),
-    onSuccess: async (snapshot) => {
-      await clearZhudongAccountCaches(queryClient);
-      queryClient.setQueryData(zhudongKeys.session, snapshot);
+    onSuccess: async (snapshot, _vars, mutationSeq) => {
+      if (mutationSeq !== authMutationSeq) return;
+      await applyZhudongSessionSnapshot(queryClient, snapshot);
     },
   });
 }

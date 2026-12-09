@@ -3043,7 +3043,7 @@
   },
   "dbUpgrade": {
     "title": "数据库版本过新",
-    "description": "当前数据库由更新版本的 CC Switch 创建，需要升级应用后才能继续使用。升级不会删除你的数据。",
+    "description": "当前数据库由更新版本的诛冬AI管家创建，需要升级应用后才能继续使用。升级不会删除你的数据。",
     "versionInfo": "数据库版本 v{{db}} · 应用支持 v{{supported}}",
     "dbPath": "数据库文件",
     "checking": "正在检查可用更新…",
@@ -4187,7 +4187,7 @@
     },
     "modelsDevSyncFailed": {
       "title": "同步模型定价失败",
-      "description": "CC Switch 会定期从 models.dev 拉取模型价格，用来计算用量费用，这次没有成功：{{detail}}。不影响其他功能。"
+      "description": "诛冬AI管家会定期从 models.dev 拉取模型价格，用来计算用量费用，这次没有成功：{{detail}}。不影响其他功能。"
     },
     "networkError": "连不上服务器",
     "mute": "不再提示",
@@ -5708,8 +5708,8 @@
     "toggleHelp": "在后台下载新版本，下载完成后询问是否安装，不会未经确认就安装。",
     "unsupported": "便携版和 Linux 的 deb / rpm 安装包不支持自动更新",
     "readyTitle": "新版本 v{{version}} 已下载完成",
-    "readyBody": "现在安装吗？CC Switch 会重启。",
-    "readyBodyRouting": "现在安装吗？CC Switch 会重启，正在经本地路由的请求会中断。",
+    "readyBody": "现在安装吗？诛冬AI管家会重启。",
+    "readyBodyRouting": "现在安装吗？诛冬AI管家会重启，正在经本地路由的请求会中断。",
     "later": "稍后",
     "installNow": "安装并重启",
     "installFailed": "安装更新失败",

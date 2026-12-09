@@ -425,18 +425,19 @@ fn build_wsl_env_argv(extra_env: &[(&str, String)]) -> Result<Vec<String>, Strin
     Ok(env_argv)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn build_wsl_tool_command(
     tool: &str,
     args: &[&str],
     deadline: Option<CommandDeadline>,
 ) -> Result<String, String> {
-    let invocation = std::iter::once(tool)
+    let exe = super::tool_executable(tool);
+    let invocation = std::iter::once(exe)
         .chain(args.iter().copied())
         .collect::<Vec<_>>()
         .join(" ");
     let command = format!(
-        "for flag in -lic -lc -c; do if \"${{SHELL:-sh}}\" \"$flag\" 'command -v {tool}' >/dev/null 2>&1; then exec \"${{SHELL:-sh}}\" \"$flag\" '{invocation}'; fi; done; exit 127"
+        "for flag in -lic -lc -c; do if \"${{SHELL:-sh}}\" \"$flag\" 'command -v {exe}' >/dev/null 2>&1; then exec \"${{SHELL:-sh}}\" \"$flag\" '{invocation}'; fi; done; exit 127"
     );
 
     let Some(deadline) = deadline else {
@@ -649,5 +650,17 @@ mod tests {
         ] {
             assert!(!is_safe_tool_command_arg(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn build_wsl_tool_command_maps_qoder_tool_ids_to_cli_executables() {
+        let qoder = build_wsl_tool_command("qoder", &["--version"], None).unwrap();
+        assert!(qoder.contains("'command -v qodercli'"), "{qoder}");
+        assert!(qoder.contains("'qodercli --version'"), "{qoder}");
+        assert!(!qoder.contains("'command -v qoder'"), "{qoder}");
+
+        let qodercn = build_wsl_tool_command("qodercn", &["plugin", "list"], None).unwrap();
+        assert!(qodercn.contains("'command -v qoderclicn'"), "{qodercn}");
+        assert!(qodercn.contains("'qoderclicn plugin list'"), "{qodercn}");
     }
 }

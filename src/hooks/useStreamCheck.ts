@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import { toast } from "@/lib/toast";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -37,16 +37,23 @@ function unreachableHint(t: TFunction, kind?: NetworkErrorKind): string {
 export function useStreamCheck(appId: AppId) {
   const { t } = useTranslation();
   const [checkingIds, setCheckingIds] = useState<Set<string>>(new Set());
+  const checkingIdsRef = useRef<Set<string>>(new Set());
 
   const checkProvider = useCallback(
     async (
       providerId: string,
       providerName: string,
+      targetAppId: AppId = appId,
     ): Promise<StreamCheckResult | null> => {
-      setCheckingIds((prev) => new Set(prev).add(providerId));
+      const checkKey = `${targetAppId}:${providerId}`;
+      if (checkingIdsRef.current.has(checkKey)) {
+        return null;
+      }
+      checkingIdsRef.current.add(checkKey);
+      setCheckingIds((prev) => new Set(prev).add(checkKey));
 
       try {
-        const result = await streamCheckProvider(appId, providerId);
+        const result = await streamCheckProvider(targetAppId, providerId);
 
         if (result.status === "operational") {
           toast.success(
@@ -92,9 +99,10 @@ export function useStreamCheck(appId: AppId) {
         );
         return null;
       } finally {
+        checkingIdsRef.current.delete(checkKey);
         setCheckingIds((prev) => {
           const next = new Set(prev);
-          next.delete(providerId);
+          next.delete(checkKey);
           return next;
         });
       }
@@ -103,8 +111,9 @@ export function useStreamCheck(appId: AppId) {
   );
 
   const isChecking = useCallback(
-    (providerId: string) => checkingIds.has(providerId),
-    [checkingIds],
+    (providerId: string, targetAppId: AppId = appId) =>
+      checkingIds.has(`${targetAppId}:${providerId}`),
+    [appId, checkingIds],
   );
 
   return { checkProvider, isChecking };

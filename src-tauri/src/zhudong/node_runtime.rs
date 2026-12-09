@@ -31,6 +31,8 @@ const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
 const NPM_OFFICIAL_REGISTRY: &str = "https://registry.npmjs.org";
 
 const NODE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const NODE_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NODE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg(target_os = "windows")]
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
@@ -579,11 +581,19 @@ where
     let mut stream_err: Option<String> = None;
 
     let mut stream = response.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(chunk) => chunk,
-            Err(e) => {
+    loop {
+        let chunk = match tokio::time::timeout(NODE_STREAM_READ_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(e))) => {
                 stream_err = Some(format!("读取下载流失败: {e}"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                stream_err = Some(format!(
+                    "下载流超时（超过 {} 秒无数据返回）",
+                    NODE_STREAM_READ_TIMEOUT.as_secs()
+                ));
                 break;
             }
         };
@@ -1305,12 +1315,37 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Outpu
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+    while stdout_handle
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished())
+        || stderr_handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    {
+        let Some(remaining) = drain_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|r| !r.is_zero())
+        else {
+            break;
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+
+    let stdout = match stdout_handle {
+        Some(handle) if handle.is_finished() => handle.join().ok().unwrap_or_default(),
+        other => {
+            drop(other);
+            Vec::new()
+        }
+    };
+    let stderr = match stderr_handle {
+        Some(handle) if handle.is_finished() => handle.join().ok().unwrap_or_default(),
+        other => {
+            drop(other);
+            Vec::new()
+        }
+    };
     Some(Output {
         status,
         stdout,

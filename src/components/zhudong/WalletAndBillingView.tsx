@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Copy,
@@ -30,10 +31,12 @@ import {
 } from "@/config/zhudongCatalog";
 import {
   useZhudongProbeApiKey,
+  useZhudongQuickKeyBilling,
   useZhudongRedeemCode,
   useZhudongRefreshProfile,
   useZhudongSession,
   useZhudongTokens,
+  zhudongKeys,
 } from "@/hooks/useZhudong";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { Button } from "@/components/ui/button";
@@ -49,6 +52,7 @@ interface WalletAndBillingViewProps {
 export function WalletAndBillingView({
   onOpenLogin,
 }: WalletAndBillingViewProps) {
+  const queryClient = useQueryClient();
   const sessionQuery = useZhudongSession();
   const session = sessionQuery.data;
   const isAccountLoggedIn =
@@ -63,6 +67,7 @@ export function WalletAndBillingView({
     size: 100,
     enabled: Boolean(session?.authenticated),
   });
+  const quickKeyBillingQuery = useZhudongQuickKeyBilling(isApiKeyMode);
 
   const refreshMutation = useZhudongRefreshProfile();
   const redeemMutation = useZhudongRedeemCode();
@@ -100,26 +105,47 @@ export function WalletAndBillingView({
   ]);
 
   const quotaPerUnit = session?.quotaPerUnit ?? DEFAULT_QUOTA_PER_UNIT;
-  const quickKeyToken = isApiKeyMode ? tokensQuery.data?.items[0] : undefined;
+  const quickKeyBilling = isApiKeyMode ? quickKeyBillingQuery.data : undefined;
+  const quickKeyBillingOffline =
+    isApiKeyMode &&
+    !quickKeyBillingQuery.isLoading &&
+    (quickKeyBillingQuery.isError ||
+      !quickKeyBilling ||
+      Boolean(quickKeyBilling.networkError) ||
+      (!quickKeyBilling.billingAvailable && !quickKeyBilling.valid));
   const balanceCny = getSessionBalanceCny(session);
   const usedCny = session?.user
     ? (session.user.usedQuotaCny ??
       quotaToCurrency(session.user.usedQuota, quotaPerUnit))
-    : isApiKeyMode && quickKeyToken
-      ? quickKeyToken.usedCny
+    : isApiKeyMode &&
+        quickKeyBilling &&
+        !quickKeyBilling.networkError &&
+        (quickKeyBilling.billingAvailable ?? quickKeyBilling.valid)
+      ? quickKeyBilling.usedUsd
       : null;
   const heroBalanceLabel =
     balanceCny !== null
       ? formatCny(balanceCny, 2)
       : isApiKeyMode
-        ? tokensQuery.isLoading
+        ? quickKeyBillingQuery.isLoading
           ? "检测中..."
-          : quickKeyToken
-            ? quickKeyToken.unlimitedQuota
-              ? "无限额度"
-              : formatCny(quickKeyToken.remainCny, 2)
-            : "¥ —"
+          : quickKeyBillingOffline
+            ? "离线/待探测"
+            : quickKeyBilling?.billingAvailable === false
+              ? "待联网检测"
+              : quickKeyBilling &&
+                  (quickKeyBilling.hardLimitUsd >= 100_000_000 ||
+                    quickKeyBilling.hardLimitUsd <= 0)
+                ? "无限额度"
+                : quickKeyBilling
+                  ? formatCny(quickKeyBilling.remainingUsd, 2)
+                  : "离线/待探测"
         : "¥ —";
+  const heroBalanceTitle =
+    quickKeyBillingOffline || quickKeyBilling?.billingAvailable === false
+      ? quickKeyBilling?.message ||
+        "暂未获取到密钥实时额度，可点击右上角刷新重试"
+      : undefined;
 
   const handleOpenExternal = async (url: string) => {
     try {
@@ -197,8 +223,17 @@ export function WalletAndBillingView({
       const result = await probeMutation.mutateAsync(cleanedKey || undefined);
       if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       setProbeResult(result);
+      if (!cleanedKey && isApiKeyMode) {
+        queryClient.setQueryData(zhudongKeys.quickKeyBilling, result);
+      }
       if (result.valid) {
-        toast.success("密钥有效，已获取实时额度与可用模型");
+        toast.success(
+          result.billingAvailable === false
+            ? "密钥鉴权通过（实时额度暂未返回）"
+            : "密钥有效，已获取实时额度与可用模型",
+        );
+      } else if (result.networkError) {
+        toast.warning(result.message || "网络异常或网关暂不可达，请稍后重试");
       } else {
         toast.warning(result.message || "密钥校验未通过");
       }
@@ -273,7 +308,10 @@ export function WalletAndBillingView({
                       : "未登录诛冬账户"}
                 </div>
                 <div className="flex items-baseline gap-3">
-                  <span className="text-[34px] font-bold leading-none tracking-tight tabular-nums text-fg-1">
+                  <span
+                    className="text-[34px] font-bold leading-none tracking-tight tabular-nums text-fg-1"
+                    title={heroBalanceTitle}
+                  >
                     {heroBalanceLabel}
                   </span>
                   <span className="text-caption text-fg-2">
@@ -504,10 +542,16 @@ export function WalletAndBillingView({
                           "font-semibold",
                           probeResult.valid
                             ? "text-success-text"
-                            : "text-danger-text",
+                            : probeResult.networkError
+                              ? "text-warning-text"
+                              : "text-danger-text",
                         )}
                       >
-                        {probeResult.valid ? "✓ 密钥鉴权通过" : "× 密钥不可用"}
+                        {probeResult.valid
+                          ? "✓ 密钥鉴权通过"
+                          : probeResult.networkError
+                            ? "! 离线/待探测"
+                            : "× 密钥不可用"}
                       </span>
                       <span className="font-mono tabular-nums text-fg-3">
                         {probeResult.latencyMs}ms
@@ -518,16 +562,20 @@ export function WalletAndBillingView({
                         <div>
                           总额度：
                           <strong className="tabular-nums text-fg-1">
-                            {probeResult.hardLimitUsd >= 100_000_000 ||
-                            probeResult.hardLimitUsd <= 0
-                              ? "无限"
-                              : formatCny(probeResult.hardLimitUsd)}
+                            {probeResult.billingAvailable === false
+                              ? "待联网检测"
+                              : probeResult.hardLimitUsd >= 100_000_000 ||
+                                  probeResult.hardLimitUsd <= 0
+                                ? "无限"
+                                : formatCny(probeResult.hardLimitUsd)}
                           </strong>
                         </div>
                         <div>
                           已使用：
                           <strong className="tabular-nums text-fg-1">
-                            {formatCny(probeResult.usedUsd)}
+                            {probeResult.billingAvailable === false
+                              ? "—"
+                              : formatCny(probeResult.usedUsd)}
                           </strong>
                         </div>
                         <div className="col-span-2 text-fg-2">
@@ -544,7 +592,13 @@ export function WalletAndBillingView({
                         </div>
                       </div>
                     ) : (
-                      <div className="text-danger-text">
+                      <div
+                        className={
+                          probeResult.networkError
+                            ? "text-warning-text"
+                            : "text-danger-text"
+                        }
+                      >
                         {probeResult.message || "请检查密钥是否正确或已启用"}
                       </div>
                     )}

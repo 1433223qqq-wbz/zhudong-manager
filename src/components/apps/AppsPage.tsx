@@ -224,6 +224,7 @@ interface DesktopInstallerLabels {
   toggleMoreToolsShow: string;
   toggleMoreToolsHide: string;
   moreToolsHint: string;
+  desktopClientsRefreshed: string;
   workbuddyDesc: string;
   dshCardName: string;
   dshDesc: string;
@@ -264,6 +265,8 @@ const DEFAULT_DESKTOP_INSTALLER_LABELS: DesktopInstallerLabels = {
   toggleMoreToolsShow: "Show developer command-line tools",
   toggleMoreToolsHide: "Hide developer command-line tools",
   moreToolsHint: "Most users only need the desktop clients above.",
+  desktopClientsRefreshed:
+    "Refreshed desktop client status (no CLI tools installed)",
   workbuddyDesc: "WorkBuddy official desktop assistant",
   dshCardName: "DeepSeek",
   dshDesc: "DeepSeek official desktop client",
@@ -461,10 +464,34 @@ export function AppsPage({
   // 首次探测还没出结果时不分组，免得各行探完一个跳一个；之后重新检查时沿用上次结果，位置不动。
   const rowInstalled = (row: Row): boolean | null => {
     if (row.kind === "desktop") {
+      if (showDesktopInstallers) {
+        if (
+          desktopInstaller?.desktopClients?.claudeDesktop ||
+          desktopStatus?.installed
+        ) {
+          return true;
+        }
+        if (
+          desktopInstaller?.isDetectingDesktopClients ||
+          isDesktopStatusPending
+        ) {
+          return null;
+        }
+        return false;
+      }
       return isDesktopStatusPending ? null : Boolean(desktopStatus?.installed);
     }
-    // WorkBuddy 同样没有命令可探，按配置目录（~/.workbuddy）在不在判断
+    // WorkBuddy 同样没有命令可探，按配置目录（~/.workbuddy）在不在判断；
+    // 展示桌面安装卡片时与 desktopClients 检测结果保持一致。
     if (row.kind === "workbuddy") {
+      if (showDesktopInstallers) {
+        if (desktopInstaller?.isDetectingDesktopClients) {
+          return null;
+        }
+        if (desktopInstaller?.desktopClients) {
+          return Boolean(desktopInstaller.desktopClients.workbuddy);
+        }
+      }
       return isWorkbuddyStatusPending ? null : Boolean(workbuddyStatus?.exists);
     }
     if (row.kind === "zcode") {
@@ -945,13 +972,13 @@ export function AppsPage({
           desc: installerLabels.claudeDesktopDesc,
           tooltip: installerLabels.claudeDesktopTooltip,
           installed:
-            desktopInstaller?.isDetectingDesktopClients &&
-            isDesktopStatusPending
-              ? null
-              : Boolean(
-                  desktopInstaller?.desktopClients?.claudeDesktop ||
-                    desktopStatus?.installed,
-                ),
+            desktopInstaller?.desktopClients?.claudeDesktop ||
+            desktopStatus?.installed
+              ? true
+              : desktopInstaller?.isDetectingDesktopClients ||
+                  isDesktopStatusPending
+                ? null
+                : false,
           busy: claudeDesktopInstallerBusy,
           progress: claudeDesktopInstallerProgress,
         },
@@ -1111,7 +1138,8 @@ export function AppsPage({
               )}
               {claudeDesktopInstallerBusy
                 ? installerLabels.downloading
-                : desktopStatus?.installed
+                : desktopInstaller?.desktopClients?.claudeDesktop ||
+                    desktopStatus?.installed
                   ? installerLabels.redownloadInstaller
                   : installerLabels.downloadInstaller}
             </Button>
@@ -1254,8 +1282,8 @@ export function AppsPage({
                     refreshedDesktopClients ?? desktopInstaller?.desktopClients;
                   const latestClaudeDesktopInstalled = Boolean(
                     latestDesktopClients?.claudeDesktop ||
-                      desktopStatusRes?.data?.installed ||
-                      desktopStatus?.installed,
+                      (desktopStatusRes?.data?.installed ??
+                        desktopStatus?.installed),
                   );
                   const installedDesktopCount = showDesktopInstallers
                     ? [
@@ -1268,10 +1296,6 @@ export function AppsPage({
                         latestClaudeDesktopInstalled,
                       ].filter(Boolean).length
                     : 0;
-                  const effectiveInstalledCount = Math.max(
-                    summary.installedCount,
-                    installedDesktopCount,
-                  );
                   if (summary.probeFailed) {
                     toast.error(t("appsPage.checkUpdateFailed"), {
                       closeButton: true,
@@ -1283,13 +1307,17 @@ export function AppsPage({
                       }),
                       { closeButton: true },
                     );
-                  } else if (effectiveInstalledCount > 0) {
+                  } else if (summary.installedCount > 0) {
                     toast.success(
                       t("appsPage.checkUpdatesUpToDate", {
-                        count: effectiveInstalledCount,
+                        count: summary.installedCount,
                       }),
                       { closeButton: true },
                     );
+                  } else if (installedDesktopCount > 0) {
+                    toast.info(installerLabels.desktopClientsRefreshed, {
+                      closeButton: true,
+                    });
                   } else {
                     toast.info(t("appsPage.checkUpdatesNoneInstalled"), {
                       closeButton: true,

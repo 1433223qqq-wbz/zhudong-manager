@@ -159,14 +159,15 @@ pub fn read_hermes_config() -> Result<serde_yaml::Value, AppError> {
         return Ok(serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
     }
 
-    let content = fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
+    let raw_content = fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
+    let content = raw_content.trim_start_matches('\u{feff}');
     if content.trim().is_empty() {
         return Ok(serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
     }
 
     // Heal duplicate top-level keys left behind by the pre-CRLF-fix append
     // bug (#3633); serde_yaml rejects them outright, which bricked the panel.
-    let deduped = deduplicate_top_level_keys(&content);
+    let deduped = deduplicate_top_level_keys(content);
 
     serde_yaml::from_str(&deduped)
         .map_err(|e| AppError::Config(format!("Failed to parse Hermes config as YAML: {e}")))
@@ -267,6 +268,25 @@ fn is_top_level_key_line(line: &str) -> bool {
     }
 }
 
+/// Check if a line is a YAML document-end marker (`...` at column 0).
+fn is_yaml_doc_end_line(line: &str) -> bool {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.strip_prefix("...")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// Find the byte offset of the first YAML document-end marker (`...` at column 0).
+fn find_yaml_doc_end_offset(raw: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in raw.split('\n') {
+        if is_yaml_doc_end_line(line) {
+            return Some(offset);
+        }
+        offset += line.len() + 1;
+    }
+    None
+}
+
 /// Find the byte range of a top-level YAML section.
 ///
 /// A YAML top-level key is a line that starts at column 0 (no leading
@@ -289,8 +309,10 @@ fn find_yaml_section_range(raw: &str, section_key: &str) -> Option<(usize, usize
             {
                 section_start = Some(offset);
             }
-        } else if section_start.is_some() && is_top_level_key_line(line) {
-            // Found the next top-level key — this is the end of our section
+        } else if section_start.is_some()
+            && (is_top_level_key_line(line) || is_yaml_doc_end_line(line))
+        {
+            // Found the next top-level key or document-end marker — end of our section
             return Some((section_start.unwrap(), offset));
         }
         offset += line.len() + 1; // +1 for the \n
@@ -336,6 +358,7 @@ fn replace_yaml_section(
     section_key: &str,
     value: &serde_yaml::Value,
 ) -> Result<String, AppError> {
+    let raw = raw.trim_start_matches('\u{feff}');
     let serialized = serialize_yaml_section(section_key, value)?;
 
     if let Some((start, end)) = find_yaml_section_range(raw, section_key) {
@@ -350,6 +373,21 @@ fn replace_yaml_section(
             result.push('\n');
         }
         result.push_str(&remainder);
+        Ok(result)
+    } else if let Some(doc_end) = find_yaml_doc_end_offset(raw) {
+        // Section not found — insert before trailing `...` document-end marker
+        let prefix = &raw[..doc_end];
+        let suffix = &raw[doc_end..];
+        let mut result = String::with_capacity(raw.len() + serialized.len() + 2);
+        result.push_str(prefix);
+        if !prefix.is_empty() && !prefix.ends_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(&serialized);
+        if !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(suffix);
         Ok(result)
     } else {
         // Section not found — append at end
@@ -448,12 +486,19 @@ fn write_yaml_section_to_config_locked(
     } else {
         String::new()
     };
+    let clean_raw = raw.trim_start_matches('\u{feff}');
 
-    let new_raw = replace_yaml_section(&raw, section_key, value)?;
+    let new_raw = replace_yaml_section(clean_raw, section_key, value)?;
 
     if new_raw == raw {
         return Ok(HermesWriteOutcome::default());
     }
+
+    serde_yaml::from_str::<serde_yaml::Value>(&new_raw).map_err(|e| {
+        AppError::Config(format!(
+            "Refusing to write invalid Hermes YAML config after updating '{section_key}': {e}"
+        ))
+    })?;
 
     let backup_path = if !raw.is_empty() {
         Some(create_hermes_backup(&raw)?)
@@ -1015,26 +1060,29 @@ pub(crate) fn apply_zhudong_switch_defaults(
 
 /// Remove a custom provider and restore the saved top-level `model:` block
 /// (or clear a dangling `model.provider` pointing at the removed provider).
+///
+/// Returns `Ok(true)` if `restore` was actually applied to the top-level `model:` section.
 pub(crate) fn remove_provider_and_restore_model(
     name: &str,
     restore: Option<&HermesModelConfig>,
-) -> Result<HermesWriteOutcome, AppError> {
-    let mut outcome = remove_provider(name)?;
+) -> Result<bool, AppError> {
+    let _outcome = remove_provider(name)?;
+    let mut restored_saved = false;
     if let Some(mut cur) = get_model_config()? {
         if cur.provider.as_deref() == Some(name) {
-            let model_outcome = match restore {
-                Some(saved) if saved.provider.as_deref() != Some(name) => set_model_config(saved)?,
+            match restore {
+                Some(saved) if saved.provider.as_deref() != Some(name) => {
+                    set_model_config(saved)?;
+                    restored_saved = true;
+                }
                 _ => {
                     cur.provider = None;
-                    set_model_config(&cur)?
+                    set_model_config(&cur)?;
                 }
-            };
-            if outcome.backup_path.is_none() {
-                outcome = model_outcome;
             }
         }
     }
-    Ok(outcome)
+    Ok(restored_saved)
 }
 
 /// The `title_generation_model` a provider card declares, if any.
@@ -2737,7 +2785,9 @@ user_profile_enabled: false
             apply_zhudong_switch_defaults("zhudong-tok-1", &zhudong).unwrap();
 
             // Restoring customer's saved model config removes provider and restores model section.
-            remove_provider_and_restore_model("zhudong-tok-1", Some(&saved_customer)).unwrap();
+            assert!(
+                remove_provider_and_restore_model("zhudong-tok-1", Some(&saved_customer)).unwrap()
+            );
             assert!(get_provider("zhudong-tok-1").unwrap().is_none());
             let restored = get_model_config().unwrap().unwrap();
             assert_eq!(restored.default.as_deref(), Some("customer-model"));
@@ -2751,11 +2801,53 @@ user_profile_enabled: false
             // Without a restore snapshot, clears dangling provider instead of leaving zhudong-tok-1.
             set_provider("zhudong-tok-1", zhudong.clone()).unwrap();
             apply_zhudong_switch_defaults("zhudong-tok-1", &zhudong).unwrap();
-            remove_provider_and_restore_model("zhudong-tok-1", None).unwrap();
+            assert!(!remove_provider_and_restore_model("zhudong-tok-1", None).unwrap());
             assert!(get_provider("zhudong-tok-1").unwrap().is_none());
             let cleared = get_model_config().unwrap().unwrap();
             assert_eq!(cleared.provider, None);
             assert_eq!(cleared.default.as_deref(), Some("zhudong-model"));
+
+            // Removing an inactive Zhudong provider must not overwrite the active model section.
+            set_provider("zhudong-tok-1", zhudong.clone()).unwrap();
+            set_provider("zhudong-tok-2", zhudong.clone()).unwrap();
+            apply_zhudong_switch_defaults("zhudong-tok-2", &zhudong).unwrap();
+            assert!(
+                !remove_provider_and_restore_model("zhudong-tok-1", Some(&saved_customer)).unwrap()
+            );
+            assert_eq!(
+                get_model_config().unwrap().unwrap().provider.as_deref(),
+                Some("zhudong-tok-2")
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn handles_utf8_bom_and_inserts_before_doc_end_marker() {
+        with_test_home(|| {
+            let config_path = get_hermes_config_path();
+            fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+            fs::write(&config_path, "\u{feff}model:\n  default: gpt-4\n...\n").unwrap();
+
+            let cfg = read_hermes_config().unwrap();
+            assert_eq!(cfg["model"]["default"].as_str(), Some("gpt-4"));
+
+            let provider = serde_json::json!({
+                "base_url": "https://zdai.xyz/v1",
+                "api_key": "sk-test",
+                "models": [{ "id": "deepseek-v4" }]
+            });
+            set_provider("zhudong-tok-1", provider).unwrap();
+
+            let raw = fs::read_to_string(&config_path).unwrap();
+            assert!(!raw.starts_with('\u{feff}'));
+            assert!(raw.trim_end().ends_with("..."), "{raw}");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+            assert_eq!(parsed["model"]["default"].as_str(), Some("gpt-4"));
+            assert_eq!(
+                parsed["custom_providers"][0]["name"].as_str(),
+                Some("zhudong-tok-1")
+            );
         });
     }
 }

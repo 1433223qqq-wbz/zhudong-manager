@@ -369,7 +369,8 @@ pub fn read_json_file<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<T, AppE
 
     let content = fs::read_to_string(path).map_err(|e| AppError::io(path, e))?;
 
-    serde_json::from_str(&content).map_err(|e| AppError::json(path, e))
+    serde_json::from_str(content.trim_start_matches('\u{feff}'))
+        .map_err(|e| AppError::json(path, e))
 }
 
 /// 递归排序 JSON 对象的键（按字母顺序），确保序列化输出是确定性的
@@ -446,10 +447,13 @@ pub(crate) fn load_json_or_set_aside<T: serde::de::DeserializeOwned + Default>(
     tag: &str,
 ) -> T {
     let error = match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => return value,
-            Err(error) => error.to_string(),
-        },
+        Ok(bytes) => {
+            let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            match serde_json::from_slice(stripped) {
+                Ok(value) => return value,
+                Err(error) => error.to_string(),
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(error) => error.to_string(),
     };
@@ -1202,6 +1206,18 @@ mod tests {
             serde_json::to_string(&sorted_a).unwrap(),
             serde_json::to_string(&sorted_b).unwrap(),
         );
+    }
+
+    #[test]
+    fn read_json_file_strips_utf8_bom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bom.json");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(br#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-bom-test"}}"#);
+        std::fs::write(&path, bytes).expect("write bom json");
+
+        let parsed: Value = read_json_file(&path).expect("read BOM-prefixed JSON");
+        assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-bom-test");
     }
 
     /// 回归：`CC_SWITCH_TEST_HOME` 必须盖过 v3.10.3 的 `HOME` 兼容回退。

@@ -34,7 +34,19 @@ fn require_mode_app(app_type: &str) -> Result<crate::app_config::AppType, String
 pub async fn start_proxy_server(
     state: tauri::State<'_, AppState>,
 ) -> Result<ProxyServerInfo, String> {
-    state.proxy_service.start().await
+    let previous_port = state
+        .db
+        .get_global_proxy_config()
+        .await
+        .ok()
+        .map(|cfg| cfg.listen_port);
+    let info = state.proxy_service.start().await?;
+    if previous_port.is_none_or(|port| port != info.port) {
+        if let Err(err) = crate::mode::controller::resync_routes(state.inner()).await {
+            log::warn!("代理启动端口变更后重写接管客户端配置失败: {err}");
+        }
+    }
+    Ok(info)
 }
 
 /// 停止代理服务器（仅停止服务，不恢复/清理 Live 接管状态）
@@ -46,6 +58,7 @@ pub async fn stop_proxy_server(state: tauri::State<'_, AppState>) -> Result<(), 
         || takeover.gemini
         || takeover.grokbuild
         || takeover.claude_desktop
+        || takeover.agy
     {
         return Err(
             "仍有应用处于代理接管状态，请先在设置中关闭对应应用接管后再停止本地路由。".to_string(),

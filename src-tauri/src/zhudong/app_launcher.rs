@@ -38,6 +38,7 @@ const DSH_DESKTOP_GITHUB_LATEST_API: &str =
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const MIN_INSTALLER_BYTES: u64 = 1_000_000;
@@ -48,6 +49,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const HELPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const MAX_HELPER_OUTPUT_BYTES: u64 = 256 * 1024;
@@ -367,7 +371,7 @@ fn build_unix_cli_launch_command(cli_cmd: &str, prepend_dirs: &[PathBuf]) -> Str
 struct WindowsDesktopAppSpec {
     app_id: &'static str,
     display_name: &'static str,
-    process_name: &'static str,
+    process_names: &'static [&'static str],
     exe_name: &'static str,
     allow_cli_fallback: bool,
     check_start_apps_msix: bool,
@@ -385,7 +389,8 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "workbuddy" => Some(WindowsDesktopAppSpec {
             app_id: "workbuddy",
             display_name: "WorkBuddy",
-            process_name: "WorkBuddy",
+            // WorkBuddy 5.x 运行时真实主进程名为 WorkBuddy-app.exe，旧版为 WorkBuddy.exe。
+            process_names: &["WorkBuddy-app", "WorkBuddy"],
             exe_name: "WorkBuddy.exe",
             allow_cli_fallback: false,
             check_start_apps_msix: false,
@@ -393,7 +398,7 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "dsh" => Some(WindowsDesktopAppSpec {
             app_id: "dsh",
             display_name: "DeepSeek 桌面端",
-            process_name: "DeepSeek Harness",
+            process_names: &["DeepSeek Harness"],
             exe_name: "DeepSeek Harness.exe",
             allow_cli_fallback: true,
             check_start_apps_msix: false,
@@ -401,7 +406,8 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "dsh-desktop" => Some(WindowsDesktopAppSpec {
             app_id: "dsh-desktop",
             display_name: "DSH Desktop",
-            process_name: "DSH NEXT",
+            // DSH Desktop 开源桌面客户端包含 DSH NEXT（主推）、DSH Desktop（稳定版）与 DSH Desktop Beta 三个通道。
+            process_names: &["DSH NEXT", "DSH Desktop", "DSH Desktop Beta"],
             exe_name: "DSH NEXT.exe",
             allow_cli_fallback: false,
             check_start_apps_msix: false,
@@ -409,7 +415,8 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "codex" => Some(WindowsDesktopAppSpec {
             app_id: "codex",
             display_name: "Codex 桌面端",
-            process_name: "Codex",
+            // OpenAI.Codex MSIX 主窗口进程名为 ChatGPT.exe（路径含 OpenAI.Codex），旧版或独立版为 Codex.exe。
+            process_names: &["Codex", "ChatGPT"],
             exe_name: "Codex.exe",
             allow_cli_fallback: true,
             check_start_apps_msix: true,
@@ -417,7 +424,7 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "kimi" => Some(WindowsDesktopAppSpec {
             app_id: "kimi",
             display_name: "Kimi Code 桌面端",
-            process_name: "Kimi Code",
+            process_names: &["Kimi Code"],
             exe_name: "Kimi Code.exe",
             allow_cli_fallback: true,
             check_start_apps_msix: false,
@@ -425,7 +432,7 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "claude-desktop" => Some(WindowsDesktopAppSpec {
             app_id: "claude-desktop",
             display_name: "Claude Desktop",
-            process_name: "Claude",
+            process_names: &["Claude"],
             exe_name: "Claude.exe",
             allow_cli_fallback: false,
             check_start_apps_msix: true,
@@ -433,7 +440,7 @@ fn windows_desktop_spec(app_id: &str) -> Option<WindowsDesktopAppSpec> {
         "opencode" => Some(WindowsDesktopAppSpec {
             app_id: "opencode",
             display_name: "OpenCode 桌面端",
-            process_name: "OpenCode",
+            process_names: &["OpenCode"],
             exe_name: "OpenCode.exe",
             allow_cli_fallback: true,
             check_start_apps_msix: false,
@@ -481,50 +488,117 @@ fn run_powershell_encoded(script: &str, timeout: Duration) -> Option<std::proces
     run_helper_command_with_timeout(cmd, timeout)
 }
 
-#[cfg(target_os = "windows")]
-fn probe_windows_running_process(process_name: &str) -> (bool, Option<PathBuf>) {
-    let escaped = escape_ps_single_quote(process_name);
-    let script = format!(
-        "$ProgressPreference = 'SilentlyContinue'\n\
-         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
-         $procs = @(Get-Process -Name '{escaped}' -ErrorAction SilentlyContinue)\n\
-         if ($procs.Count -gt 0) {{\n\
-           Write-Output '__RUNNING__'\n\
-           $p = $procs | Where-Object {{ $_.Path }} | Select-Object -First 1 -ExpandProperty Path\n\
-           if ($p) {{ Write-Output $p }}\n\
-         }}"
-    );
-    let Some(output) = run_powershell_encoded(&script, HELPER_COMMAND_TIMEOUT) else {
-        return (false, None);
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let Some(first) = lines.next() else {
-        return (false, None);
-    };
-    if first != "__RUNNING__" {
-        return (false, None);
+#[cfg(any(target_os = "windows", test))]
+const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+
+#[cfg(any(target_os = "windows", test))]
+fn is_windowsapps_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+        .contains("\\windowsapps\\")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_known_windows_cli_binary_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    [
+        "\\.local\\bin\\",
+        "\\.opencode\\bin\\",
+        "\\programs\\openai\\codex\\bin\\",
+        "\\.codex\\packages\\standalone\\",
+        "\\node_modules\\",
+        "\\runtimes\\npm-global\\",
+        "\\appdata\\roaming\\npm\\",
+        "\\.volta\\bin\\",
+        "\\.bun\\bin\\",
+        "\\.cargo\\bin\\",
+        "\\.kimi-code\\bin\\",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_pe_nt_subsystem(nt_headers: &[u8]) -> Option<u16> {
+    // 4-byte "PE\0\0" signature + 20-byte COFF File Header + >= 70 bytes Optional Header.
+    // Subsystem sits at offset 68 within both PE32 (0x010b) and PE32+ (0x020b) Optional Headers.
+    if nt_headers.len() < 94 || &nt_headers[0..4] != b"PE\0\0" {
+        return None;
     }
-    let path = lines.next().map(PathBuf::from).filter(|p| p.is_file());
-    (true, path)
+    let size_of_optional_header = u16::from_le_bytes([nt_headers[20], nt_headers[21]]) as usize;
+    if size_of_optional_header < 70 {
+        return None;
+    }
+    let opt = &nt_headers[24..];
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    if !matches!(magic, 0x010b | 0x020b) {
+        return None;
+    }
+    Some(u16::from_le_bytes([opt[68], opt[69]]))
+}
+
+#[cfg(test)]
+fn parse_pe_subsystem(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+    let end = e_lfanew.checked_add(94)?;
+    if end > bytes.len() {
+        return None;
+    }
+    parse_pe_nt_subsystem(&bytes[e_lfanew..end])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn read_pe_subsystem(path: &Path) -> std::io::Result<Option<u16>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return Ok(None);
+    }
+    let e_lfanew = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
+    if file.seek(SeekFrom::Start(u64::from(e_lfanew))).is_err() {
+        return Ok(None);
+    }
+    let mut nt = [0u8; 94];
+    if file.read_exact(&mut nt).is_err() {
+        return Ok(None);
+    }
+    Ok(parse_pe_nt_subsystem(&nt))
+}
+
+/// 校验 Windows 可执行文件是否为 GUI 桌面端程序（PE Subsystem == `IMAGE_SUBSYSTEM_WINDOWS_GUI`），
+/// 并显式排除 `.local\bin`、`.opencode\bin`、`Programs\OpenAI\Codex\bin`、`node_modules`、`runtimes\npm-global`
+/// 等 CLI 路径，防止把 `claude.exe` / `codex.exe` / `opencode.exe` 命令行程序误判或误杀为桌面端。
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_gui_executable(path: &Path) -> bool {
+    if is_known_windows_cli_binary_path(path) {
+        return false;
+    }
+    match read_pe_subsystem(path) {
+        Ok(Some(subsystem)) => subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI,
+        Ok(None) => false,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || (is_windowsapps_path(path) && err.kind() != std::io::ErrorKind::NotFound) =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn kill_windows_process_tree(process_name: &str) {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    let mut cmd = Command::new(super::node_runtime::system32_exe("taskkill.exe"));
-    cmd.args(["/IM", &format!("{process_name}.exe"), "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW);
-    if run_helper_command_with_timeout(cmd, Duration::from_secs(5))
-        .is_some_and(|out| out.status.success())
-    {
-        std::thread::sleep(Duration::from_millis(700));
-    }
+struct WindowsDesktopRunningInfo {
+    pids: Vec<u32>,
+    captured_path: Option<PathBuf>,
 }
 
 #[cfg(target_os = "windows")]
@@ -540,134 +614,145 @@ fn resolve_workbuddy_launcher_exe(captured: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_windows_desktop_running(spec: &WindowsDesktopAppSpec) -> (bool, Option<PathBuf>) {
-    if spec.app_id == "workbuddy" {
-        // WorkBuddy 5.x 运行时真实主进程名为 WorkBuddy-app.exe，旧版为 WorkBuddy.exe。
-        let script = "\
-$ProgressPreference = 'SilentlyContinue'\n\
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
-$procs = @()\n\
-$procs += @(Get-Process -Name 'WorkBuddy-app' -ErrorAction SilentlyContinue)\n\
-$procs += @(Get-Process -Name 'WorkBuddy' -ErrorAction SilentlyContinue)\n\
-if ($procs.Count -gt 0) {\n\
-  Write-Output '__RUNNING__'\n\
-  $p = $procs | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path\n\
-  if ($p) { Write-Output $p }\n\
-}";
-        let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) else {
-            return (false, None);
+fn probe_windows_desktop_running(spec: &WindowsDesktopAppSpec) -> WindowsDesktopRunningInfo {
+    let names_literal = spec
+        .process_names
+        .iter()
+        .map(|name| format!("'{}'", escape_ps_single_quote(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let script = format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         $ErrorActionPreference = 'SilentlyContinue'\n\
+         foreach ($name in @({names_literal})) {{\n\
+           foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {{\n\
+             $path = ''\n\
+             try {{ if ($p.Path) {{ $path = [string]$p.Path }} }} catch {{}}\n\
+             Write-Output ('PROC:' + $p.Id + ':' + $p.ProcessName + ':' + $path)\n\
+           }}\n\
+         }}"
+    );
+    let Some(output) = run_powershell_encoded(&script, HELPER_COMMAND_TIMEOUT) else {
+        return WindowsDesktopRunningInfo {
+            pids: Vec::new(),
+            captured_path: None,
         };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut lines = stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty());
-        if lines.next() != Some("__RUNNING__") {
-            return (false, None);
-        }
-        let path = lines
-            .next()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .map(|p| resolve_workbuddy_launcher_exe(&p));
-        return (true, path);
-    }
-    if spec.app_id == "dsh-desktop" {
-        // DSH Desktop 开源桌面客户端包含 DSH NEXT（主推）、DSH Desktop（稳定版）与 DSH Desktop Beta 三个通道。
-        let script = "\
-$ProgressPreference = 'SilentlyContinue'\n\
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
-$procs = @()\n\
-$procs += @(Get-Process -Name 'DSH NEXT' -ErrorAction SilentlyContinue)\n\
-$procs += @(Get-Process -Name 'DSH Desktop' -ErrorAction SilentlyContinue)\n\
-$procs += @(Get-Process -Name 'DSH Desktop Beta' -ErrorAction SilentlyContinue)\n\
-if ($procs.Count -gt 0) {\n\
-  Write-Output '__RUNNING__'\n\
-  $p = $procs | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path\n\
-  if ($p) { Write-Output $p }\n\
-}";
-        let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) else {
-            return (false, None);
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut lines = stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty());
-        if lines.next() != Some("__RUNNING__") {
-            return (false, None);
-        }
-        let path = lines.next().map(PathBuf::from).filter(|p| p.is_file());
-        return (true, path);
-    }
-    if spec.app_id != "codex" {
-        return probe_windows_running_process(spec.process_name);
-    }
-    // OpenAI.Codex MSIX 主窗口进程名为 ChatGPT.exe（路径含 OpenAI.Codex），旧版或独立版为 Codex.exe。
-    let script = "\
-$ProgressPreference = 'SilentlyContinue'\n\
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
-$procs = @()\n\
-$procs += @(Get-Process -Name 'Codex' -ErrorAction SilentlyContinue)\n\
-$procs += @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' })\n\
-if ($procs.Count -gt 0) {\n\
-  Write-Output '__RUNNING__'\n\
-  $p = $procs | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path\n\
-  if ($p) { Write-Output $p }\n\
-}";
-    let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) else {
-        return (false, None);
     };
+
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    if lines.next() != Some("__RUNNING__") {
-        return (false, None);
+    let mut pids: Vec<u32> = Vec::new();
+    let mut seen_pids: HashSet<u32> = HashSet::new();
+    let mut captured_path: Option<PathBuf> = None;
+
+    for line in stdout.lines().map(str::trim) {
+        let Some(rest) = line.strip_prefix("PROC:") else {
+            continue;
+        };
+        let Some((pid_str, rest)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let Some((proc_name, path_str)) = rest.split_once(':') else {
+            continue;
+        };
+        let path_str = path_str.trim();
+
+        // Codex 的 ChatGPT.exe 仅在归属 OpenAI.Codex 包路径时才算 Codex 桌面端。
+        if spec.app_id == "codex"
+            && proc_name.eq_ignore_ascii_case("ChatGPT")
+            && !path_str.to_ascii_lowercase().contains("openai.codex")
+        {
+            continue;
+        }
+
+        let verified = if path_str.is_empty() {
+            // 与 CLI 同名的桌面端（Claude / Codex / OpenCode）在读不到路径时宁可跳过，绝不误杀 CLI。
+            !matches!(spec.app_id, "claude-desktop" | "codex" | "opencode")
+        } else {
+            is_windows_gui_executable(Path::new(path_str))
+        };
+        if !verified {
+            continue;
+        }
+
+        if seen_pids.insert(pid) {
+            pids.push(pid);
+        }
+        if captured_path.is_none() && !path_str.is_empty() {
+            let path = PathBuf::from(path_str);
+            if path.is_file() {
+                let resolved = if spec.app_id == "workbuddy" {
+                    resolve_workbuddy_launcher_exe(&path)
+                } else {
+                    path
+                };
+                captured_path = Some(resolved);
+            }
+        }
     }
-    let path = lines.next().map(PathBuf::from).filter(|p| p.is_file());
-    (true, path)
+
+    WindowsDesktopRunningInfo {
+        pids,
+        captured_path,
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn kill_windows_desktop_processes(spec: &WindowsDesktopAppSpec) {
-    if spec.app_id == "workbuddy" {
-        // 同时结束 WorkBuddy-app.exe（5.x 真实主进程及其 daemon 进程树）与 WorkBuddy.exe，确保重启后重新读取 models.json。
-        kill_windows_process_tree("WorkBuddy-app");
-        kill_windows_process_tree("WorkBuddy");
+fn kill_windows_desktop_processes(pids: &[u32]) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    if pids.is_empty() {
         return;
     }
-    if spec.app_id == "dsh-desktop" {
-        kill_windows_process_tree("DSH NEXT");
-        kill_windows_process_tree("DSH Desktop");
-        kill_windows_process_tree("DSH Desktop Beta");
-        return;
+    let mut any_ran = false;
+    for chunk in pids.chunks(32) {
+        let mut cmd = Command::new(super::node_runtime::system32_exe("taskkill.exe"));
+        for pid in chunk {
+            cmd.args(["/PID", &pid.to_string()]);
+        }
+        cmd.args(["/T", "/F"]).creation_flags(CREATE_NO_WINDOW);
+        if run_helper_command_with_timeout(cmd, Duration::from_secs(5)).is_some() {
+            any_ran = true;
+        }
     }
-    if spec.app_id != "codex" {
-        kill_windows_process_tree(spec.process_name);
-        return;
+    if any_ran {
+        std::thread::sleep(Duration::from_millis(700));
     }
-    // 仅终止 Codex.exe 及路径归属 OpenAI.Codex 的 ChatGPT.exe 进程，避免误杀其他无关应用。
-    kill_windows_process_tree("Codex");
-    let script = "\
-$ProgressPreference = 'SilentlyContinue'\n\
-$ErrorActionPreference = 'SilentlyContinue'\n\
-$targets = @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' })\n\
-foreach ($p in $targets) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }";
-    let _ = run_powershell_encoded(script, Duration::from_secs(5));
-    std::thread::sleep(Duration::from_millis(600));
 }
 
-#[cfg(target_os = "windows")]
-fn is_windowsapps_path(path: &Path) -> bool {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase()
-        .contains("\\windowsapps\\")
+#[cfg(any(target_os = "windows", test))]
+fn parse_squirrel_app_version(dir_name: &str) -> Option<Vec<u64>> {
+    let prefix = dir_name.get(..4)?;
+    if !prefix.eq_ignore_ascii_case("app-") {
+        return None;
+    }
+    let rest = &dir_name[4..];
+    if rest.is_empty() {
+        return None;
+    }
+    let core = rest.split(['-', '+']).next().unwrap_or(rest);
+    let mut nums = Vec::new();
+    for seg in core.split('.') {
+        nums.push(seg.parse::<u64>().ok()?);
+    }
+    (!nums.is_empty()).then_some(nums)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
+fn compare_squirrel_app_dir_names(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_squirrel_app_version(a), parse_squirrel_app_version(b)) {
+        (Some(va), Some(vb)) => va.cmp(&vb).then_with(|| a.cmp(b)),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => a.cmp(b),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn find_newest_app_subdir_exe(base_dir: &Path, exe_name: &str) -> Option<PathBuf> {
     if !base_dir.is_dir() {
         return None;
@@ -685,10 +770,11 @@ fn find_newest_app_subdir_exe(base_dir: &Path, exe_name: &str) -> Option<PathBuf
                 return None;
             }
             let candidate = path.join(exe_name);
-            candidate.is_file().then_some((name, candidate))
+            (candidate.is_file() && is_windows_gui_executable(&candidate))
+                .then_some((name, candidate))
         })
         .collect();
-    app_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    app_dirs.sort_by(|a, b| compare_squirrel_app_dir_names(&b.0, &a.0));
     app_dirs.into_iter().next().map(|(_, path)| path)
 }
 
@@ -863,7 +949,7 @@ fn find_standard_windows_desktop_exe(app_id: &str) -> Option<PathBuf> {
     }
 
     for candidate in direct_candidates {
-        if candidate.is_file() {
+        if candidate.is_file() && is_windows_gui_executable(&candidate) {
             return Some(candidate);
         }
     }
@@ -889,7 +975,9 @@ fn is_plausible_desktop_exe(path: &Path, expected_exe_name: &str) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    is_plausible_desktop_exe_name(file_name, expected_exe_name) && path.is_file()
+    is_plausible_desktop_exe_name(file_name, expected_exe_name)
+        && path.is_file()
+        && is_windows_gui_executable(path)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -983,7 +1071,19 @@ fn discover_windows_desktop_via_powershell(
          } catch {}\n"
     } else {
         "try {\n\
-           $appId = Get-StartApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
+           $appId = Get-StartApps | Where-Object { $_.AppID -like 'Claude_*' } | Sort-Object { if ($_.AppID -like '*!*') { 0 } else { 1 } } | Select-Object -First 1 -ExpandProperty AppID\n\
+           if (-not $appId) {\n\
+             $pkg = Get-AppxPackage -Name 'Claude' -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+             if ($pkg -and $pkg.PackageFamilyName) {\n\
+               $manifestAppId = $null\n\
+               try {\n\
+                 $m = Get-AppxPackageManifest $pkg -ErrorAction SilentlyContinue\n\
+                 $manifestAppId = $m.Package.Applications.Application | Select-Object -First 1 -ExpandProperty Id\n\
+               } catch {}\n\
+               if (-not $manifestAppId) { $manifestAppId = 'Claude' }\n\
+               $appId = $pkg.PackageFamilyName + '!' + $manifestAppId\n\
+             }\n\
+           }\n\
            if ($appId) { Write-Output ('APPID:' + $appId) }\n\
          } catch {}\n"
     };
@@ -1004,11 +1104,11 @@ fn discover_windows_desktop_via_powershell(
              if (-not $dn) {{ continue }}\n\
              if ({display_filter}) {{\n\
                $loc = ([string]$item.InstallLocation).Trim().Trim('\"')\n\
-               if ($loc) {{\n\
+               if ($loc -and (Test-Path -LiteralPath $loc -PathType Container)) {{\n\
                  foreach ($en in $exeNames) {{\n\
                    $cand = Join-Path $loc $en\n\
                    if (Test-Path -LiteralPath $cand -PathType Leaf) {{ Write-Output ('EXE:' + $cand) }}\n\
-                   $appDirs = Get-ChildItem -LiteralPath $loc -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending\n\
+                   $appDirs = Get-ChildItem -LiteralPath $loc -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object -Descending -Property {{ $core = (($_.Name -replace '^(?i)app-', '') -split '[-+]')[0]; (($core -split '\\.') | ForEach-Object {{ if ($_ -match '^\\d+$') {{ $_.PadLeft(10, '0') }} else {{ $_ }} }}) -join '.' }}, Name\n\
                    foreach ($ad in $appDirs) {{\n\
                      $subCand = Join-Path $ad.FullName $en\n\
                      if (Test-Path -LiteralPath $subCand -PathType Leaf) {{ Write-Output ('EXE:' + $subCand); break }}\n\
@@ -1024,27 +1124,35 @@ fn discover_windows_desktop_via_powershell(
              }}\n\
            }}\n\
          }}\n\
-         $roots = @(\n\
-           [Environment]::GetFolderPath('Desktop'),\n\
-           [Environment]::GetFolderPath('CommonDesktopDirectory'),\n\
-           [Environment]::GetFolderPath('Programs'),\n\
-           [Environment]::GetFolderPath('CommonPrograms')\n\
-         ) | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }}\n\
-         $ws = New-Object -ComObject WScript.Shell\n\
-         foreach ($root in $roots) {{\n\
-           foreach ($pat in {lnk_patterns}) {{\n\
-             $files = Get-ChildItem -LiteralPath $root -Filter $pat -Recurse -ErrorAction SilentlyContinue\n\
-             foreach ($f in $files) {{\n\
-               try {{\n\
-                 $target = $ws.CreateShortcut($f.FullName).TargetPath\n\
-                 if ($target -and (Test-Path -LiteralPath $target -PathType Leaf) -and $target.ToLowerInvariant().EndsWith('.exe')) {{\n\
-                   Write-Output ('EXE:' + $target)\n\
-                 }}\n\
-               }} catch {{}}\n\
-             }}\n\
+         {msix_block}\
+         $lnkFiles = @()\n\
+         foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'))) {{\n\
+           if ($d -and (Test-Path -LiteralPath $d)) {{\n\
+             $lnkFiles += @(Get-ChildItem -LiteralPath $d -Filter '*.lnk' -File -ErrorAction SilentlyContinue)\n\
            }}\n\
          }}\n\
-         {msix_block}"
+         foreach ($p in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms'))) {{\n\
+           if ($p -and (Test-Path -LiteralPath $p)) {{\n\
+             $lnkFiles += @(Get-ChildItem -LiteralPath $p -Filter '*.lnk' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue)\n\
+           }}\n\
+         }}\n\
+         if ($lnkFiles.Count -gt 0) {{\n\
+           $ws = New-Object -ComObject WScript.Shell\n\
+           $pats = {lnk_patterns}\n\
+           foreach ($f in $lnkFiles) {{\n\
+             $matched = $false\n\
+             foreach ($pat in $pats) {{\n\
+               if ($f.Name -like $pat) {{ $matched = $true; break }}\n\
+             }}\n\
+             if (-not $matched) {{ continue }}\n\
+             try {{\n\
+               $target = $ws.CreateShortcut($f.FullName).TargetPath\n\
+               if ($target -and (Test-Path -LiteralPath $target -PathType Leaf) -and $target.ToLowerInvariant().EndsWith('.exe')) {{\n\
+                 Write-Output ('EXE:' + $target)\n\
+               }}\n\
+             }} catch {{}}\n\
+           }}\n\
+         }}"
     );
 
     let output = run_powershell_encoded(&script, HELPER_COMMAND_TIMEOUT)?;
@@ -1118,24 +1226,26 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
         return Ok(None);
     };
 
-    let (was_running, captured_path) = probe_windows_desktop_running(&spec);
-    let restarted = if was_running {
-        kill_windows_desktop_processes(&spec);
+    let running = probe_windows_desktop_running(&spec);
+    let restarted = if !running.pids.is_empty() {
+        kill_windows_desktop_processes(&running.pids);
         true
     } else {
         false
     };
 
-    let target = captured_path
+    let target = running
+        .captured_path
         .as_ref()
-        .filter(|p| p.is_file() && !is_windowsapps_path(p))
+        .filter(|p| p.is_file() && !is_windowsapps_path(p) && is_windows_gui_executable(p))
         .cloned()
         .map(WindowsDesktopTarget::Exe)
         .or_else(|| find_standard_windows_desktop_exe(spec.app_id).map(WindowsDesktopTarget::Exe))
         .or_else(|| discover_windows_desktop_via_powershell(&spec))
         .or_else(|| {
-            captured_path
-                .filter(|p| p.is_file())
+            running
+                .captured_path
+                .filter(|p| p.is_file() && is_windows_gui_executable(p))
                 .map(WindowsDesktopTarget::Exe)
         });
 
@@ -1222,49 +1332,126 @@ fn macos_desktop_spec(app_id: &str) -> Option<MacosDesktopAppSpec> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn bytes_contain_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_excluded_macos_bundle_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with("/Volumes/") || raw.contains("/.Trash/") || raw.contains("/.Trashes/")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_posix_ere(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_app_process_pattern(app_name: &str) -> String {
+    format!("/{}\\.app/Contents/MacOS/", escape_posix_ere(app_name))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_process_pattern(bundle: &Path) -> String {
+    format!(
+        "{}/Contents/MacOS/",
+        escape_posix_ere(&bundle.to_string_lossy())
+    )
+}
+
 #[cfg(target_os = "macos")]
-fn macos_is_app_running(app_name: &str) -> bool {
+fn macos_plist_contains_bundle_id(bundle: &Path, bundle_id: &str) -> bool {
+    let plist = bundle.join("Contents").join("Info.plist");
+    std::fs::read(&plist).is_ok_and(|bytes| bytes_contain_subslice(&bytes, bundle_id.as_bytes()))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pgrep_pattern(pattern: &str) -> bool {
     use std::process::Command;
 
     let mut cmd = Command::new("/usr/bin/pgrep");
-    cmd.args(["-ix", app_name]);
+    cmd.args(["-f", pattern]);
     run_helper_command_with_timeout(cmd, Duration::from_secs(3))
         .is_some_and(|out| out.status.success())
 }
 
 #[cfg(target_os = "macos")]
-fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
+fn macos_is_app_running(app_name: &str) -> bool {
+    let pattern = macos_app_process_pattern(app_name);
+    macos_pgrep_pattern(&pattern)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_is_bundle_running(bundle: &Path) -> bool {
+    let pattern = macos_bundle_process_pattern(bundle);
+    macos_pgrep_pattern(&pattern)
+}
+
+#[cfg(target_os = "macos")]
+fn mdfind_macos_app_bundle(query: &str) -> Option<PathBuf> {
     use std::process::Command;
 
-    let system_bundle = PathBuf::from(format!("/Applications/{}.app", spec.app_name));
-    if system_bundle.is_dir() {
-        return Some(system_bundle);
-    }
-
-    let home = crate::config::get_home_dir();
-    if !home.as_os_str().is_empty() {
-        let user_bundle = home
-            .join("Applications")
-            .join(format!("{}.app", spec.app_name));
-        if user_bundle.is_dir() {
-            return Some(user_bundle);
+    let mut cmd = Command::new("/usr/bin/mdfind");
+    cmd.arg(query);
+    let out = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
+        .filter(|out| out.status.success())?;
+    for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(line);
+        if !is_excluded_macos_bundle_path(&path)
+            && path.extension().is_some_and(|e| e == "app")
+            && path.is_dir()
+        {
+            return Some(path);
         }
     }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
+    let home = crate::config::get_home_dir();
 
     // OpenAI 官方 Codex.dmg 新版内部包名为 ChatGPT.app（CFBundleIdentifier = com.openai.codex），
-    // 在 Spotlight 索引尚未完成前直接校验 Info.plist 以实现秒级检测。
+    // 优先于旧版 Codex.app 检测；直接读取 Info.plist 原始字节以兼容二进制 plist。
     if spec.bundle_id == Some("com.openai.codex") {
         let mut alt_bundles = vec![PathBuf::from("/Applications/ChatGPT.app")];
         if !home.as_os_str().is_empty() {
             alt_bundles.push(home.join("Applications").join("ChatGPT.app"));
         }
         for candidate in alt_bundles {
-            let plist = candidate.join("Contents").join("Info.plist");
-            if std::fs::read_to_string(&plist)
-                .is_ok_and(|content| content.contains("com.openai.codex"))
+            if candidate.is_dir() && macos_plist_contains_bundle_id(&candidate, "com.openai.codex")
             {
                 return Some(candidate);
             }
+        }
+    }
+
+    let system_bundle = PathBuf::from(format!("/Applications/{}.app", spec.app_name));
+    if system_bundle.is_dir() {
+        return Some(system_bundle);
+    }
+
+    if !home.as_os_str().is_empty() {
+        let user_bundle = home
+            .join("Applications")
+            .join(format!("{}.app", spec.app_name));
+        if user_bundle.is_dir() {
+            return Some(user_bundle);
         }
     }
 
@@ -1283,58 +1470,85 @@ fn find_macos_app_bundle(spec: &MacosDesktopAppSpec) -> Option<PathBuf> {
             }
         }
         for alt_bundle_id in ["ai.deepseek.dsh.desktop", "ai.deepseek.dsh.desktop.beta"] {
-            let mut cmd = Command::new("/usr/bin/mdfind");
-            cmd.arg(format!("kMDItemCFBundleIdentifier == '{alt_bundle_id}'"));
-            if let Some(out) = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
-                .filter(|out| out.status.success())
+            if let Some(path) =
+                mdfind_macos_app_bundle(&format!("kMDItemCFBundleIdentifier == '{alt_bundle_id}'"))
             {
-                for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
-                    let path = PathBuf::from(line);
-                    if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
-                        return Some(path);
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(bundle_id) = spec.bundle_id {
-        let mut cmd = Command::new("/usr/bin/mdfind");
-        cmd.arg(format!("kMDItemCFBundleIdentifier == '{bundle_id}'"));
-        if let Some(out) = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
-            .filter(|out| out.status.success())
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
-                let path = PathBuf::from(line);
-                if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
-                    return Some(path);
-                }
-            }
-        }
-    }
-
-    let mut cmd = Command::new("/usr/bin/mdfind");
-    cmd.arg(format!(
-        "kMDItemKind == 'Application' && kMDItemFSName == '{}.app'",
-        spec.app_name
-    ));
-    if let Some(out) = run_helper_command_with_timeout(cmd, Duration::from_secs(4))
-        .filter(|out| out.status.success())
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
-            let path = PathBuf::from(line);
-            if path.extension().is_some_and(|e| e == "app") && path.is_dir() {
                 return Some(path);
             }
         }
     }
 
-    None
+    if let Some(bundle_id) = spec.bundle_id {
+        if let Some(path) =
+            mdfind_macos_app_bundle(&format!("kMDItemCFBundleIdentifier == '{bundle_id}'"))
+        {
+            return Some(path);
+        }
+    }
+
+    mdfind_macos_app_bundle(&format!(
+        "kMDItemKind == 'Application' && kMDItemFSName == '{}.app'",
+        spec.app_name
+    ))
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn escape_applescript_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_wait_for_exit(pattern: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !macos_pgrep_pattern(pattern) {
+            return true;
+        }
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|r| !r.is_zero())
+        else {
+            return false;
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(150)));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_quit_and_kill(bundle_id: Option<&str>, quit_app_name: &str, process_pattern: &str) {
+    use std::process::Command;
+
+    let script = if let Some(bid) = bundle_id {
+        format!(
+            "tell application id \"{}\" to quit",
+            escape_applescript_string(bid)
+        )
+    } else {
+        format!(
+            "tell application \"{}\" to quit",
+            escape_applescript_string(quit_app_name)
+        )
+    };
+    let mut quit_cmd = Command::new("/usr/bin/osascript");
+    quit_cmd.args(["-e", &script]);
+    let _ = run_helper_command_with_timeout(quit_cmd, Duration::from_secs(4));
+
+    if macos_wait_for_exit(process_pattern, Duration::from_secs(3)) {
+        return;
+    }
+
+    let mut term_cmd = Command::new("/usr/bin/pkill");
+    term_cmd.args(["-TERM", "-f", process_pattern]);
+    let _ = run_helper_command_with_timeout(term_cmd, Duration::from_secs(3));
+
+    if macos_wait_for_exit(process_pattern, Duration::from_millis(1200)) {
+        return;
+    }
+
+    let mut kill_cmd = Command::new("/usr/bin/pkill");
+    kill_cmd.args(["-KILL", "-f", process_pattern]);
+    let _ = run_helper_command_with_timeout(kill_cmd, Duration::from_secs(3));
+    let _ = macos_wait_for_exit(process_pattern, Duration::from_millis(800));
 }
 
 #[cfg(target_os = "macos")]
@@ -1366,12 +1580,31 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
         }
     }
 
-    let running_app_name = candidate_app_names
+    let (running_pattern, running_app_name) = if let Some(ref bundle) = bundle_path {
+        if macos_is_bundle_running(bundle) {
+            (Some(macos_bundle_process_pattern(bundle)), bundle_stem)
+        } else if let Some(name) = candidate_app_names
+            .iter()
+            .copied()
+            .filter(|name| Some(*name) != bundle_stem)
+            .find(|name| macos_is_app_running(name))
+        {
+            (Some(macos_app_process_pattern(name)), Some(name))
+        } else {
+            (None, None)
+        }
+    } else if let Some(name) = candidate_app_names
         .iter()
         .copied()
-        .find(|name| macos_is_app_running(name));
+        .find(|name| macos_is_app_running(name))
+    {
+        (Some(macos_app_process_pattern(name)), Some(name))
+    } else {
+        (None, None)
+    };
+
     let effective_app_name = bundle_stem.or(running_app_name).unwrap_or(spec.app_name);
-    let was_running = running_app_name.is_some();
+    let was_running = running_pattern.is_some();
 
     if bundle_path.is_none() && !was_running {
         if spec.allow_cli_fallback {
@@ -1383,23 +1616,18 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
         ));
     }
 
-    let restarted = if was_running {
+    let restarted = if let Some(ref pattern) = running_pattern {
         let quit_target = running_app_name.unwrap_or(effective_app_name);
-        let escaped_name = escape_applescript_string(quit_target);
-        let mut quit_cmd = Command::new("/usr/bin/osascript");
-        quit_cmd.args([
-            "-e",
-            &format!("tell application \"{escaped_name}\" to quit"),
-        ]);
-        let _ = run_helper_command_with_timeout(quit_cmd, Duration::from_secs(4));
-        std::thread::sleep(Duration::from_millis(800));
-
-        if macos_is_app_running(quit_target) {
-            let mut kill_cmd = Command::new("/usr/bin/pkill");
-            kill_cmd.args(["-x", quit_target]);
-            let _ = run_helper_command_with_timeout(kill_cmd, Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(400));
-        }
+        let quit_bundle_id = if app_id == "dsh-desktop" {
+            match quit_target {
+                "DSH Desktop" => Some("ai.deepseek.dsh.desktop"),
+                "DSH Desktop Beta" => Some("ai.deepseek.dsh.desktop.beta"),
+                _ => spec.bundle_id,
+            }
+        } else {
+            spec.bundle_id
+        };
+        macos_quit_and_kill(quit_bundle_id, quit_target, pattern);
         true
     } else {
         false
@@ -1414,6 +1642,9 @@ fn restart_and_open_desktop_app(app_id: &str) -> Result<Option<ZhudongAppLaunchR
 
     let launched = if let Some(ref bundle) = bundle_path {
         open_ok(&[bundle.as_os_str()])
+            || spec.bundle_id.is_some_and(|bundle_id| {
+                open_ok(&[std::ffi::OsStr::new("-b"), std::ffi::OsStr::new(bundle_id)])
+            })
             || open_ok(&[
                 std::ffi::OsStr::new("-a"),
                 std::ffi::OsStr::new(effective_app_name),
@@ -1498,24 +1729,92 @@ pub fn detect_desktop_clients() -> ZhudongDesktopClientsStatus {
         return status;
     }
 
-    // 仅启动一次 PowerShell，统一探测用户自定义安装目录（注册表 / 快捷方式 / 运行中进程 / MSIX）。
-    let script = "\
+    // 仅启动一次 PowerShell，统一探测用户自定义安装目录（运行中进程 / MSIX / 注册表 / 快捷方式）。
+    let mut prefound = String::new();
+    for (id, already) in [
+        ("workbuddy", status.workbuddy),
+        ("dsh", status.dsh),
+        ("dsh-desktop", status.dsh_desktop),
+        ("codex", status.codex),
+        ("kimi", status.kimi),
+        ("opencode", status.opencode),
+        ("claude-desktop", status.claude_desktop),
+    ] {
+        if already {
+            prefound.push_str(&format!("$found['{id}'] = $true\n"));
+        }
+    }
+
+    const DETECT_SCRIPT_HEAD: &str = "\
 $ProgressPreference = 'SilentlyContinue'\n\
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
 $ErrorActionPreference = 'SilentlyContinue'\n\
-$found = @{}\n\
-$procMap = @{ 'workbuddy' = 'WorkBuddy'; 'dsh' = 'DeepSeek Harness'; 'dsh-desktop' = 'DSH NEXT'; 'codex' = 'Codex'; 'kimi' = 'Kimi Code'; 'opencode' = 'OpenCode'; 'claude-desktop' = 'Claude' }\n\
-foreach ($k in $procMap.Keys) {\n\
-  if (@(Get-Process -Name $procMap[$k] -ErrorAction SilentlyContinue).Count -gt 0) { $found[$k] = $true }\n\
-}\n\
-if (-not $found['workbuddy']) {\n\
-  if (@(Get-Process -Name 'WorkBuddy-app' -ErrorAction SilentlyContinue).Count -gt 0) { $found['workbuddy'] = $true }\n\
-}\n\
-if (-not $found['dsh-desktop']) {\n\
-  if (@(Get-Process -Name 'DSH Desktop' -ErrorAction SilentlyContinue).Count -gt 0 -or @(Get-Process -Name 'DSH Desktop Beta' -ErrorAction SilentlyContinue).Count -gt 0) { $found['dsh-desktop'] = $true }\n\
+$found = @{}\n";
+
+    const DETECT_SCRIPT_BODY: &str = "\
+$procRules = @(\n\
+  @{ id = 'workbuddy'; names = @('WorkBuddy', 'WorkBuddy-app'); requirePath = $false },\n\
+  @{ id = 'dsh'; names = @('DeepSeek Harness'); requirePath = $false },\n\
+  @{ id = 'dsh-desktop'; names = @('DSH NEXT', 'DSH Desktop', 'DSH Desktop Beta'); requirePath = $false },\n\
+  @{ id = 'codex'; names = @('Codex'); requirePath = $true },\n\
+  @{ id = 'kimi'; names = @('Kimi Code'); requirePath = $false },\n\
+  @{ id = 'opencode'; names = @('OpenCode'); requirePath = $true },\n\
+  @{ id = 'claude-desktop'; names = @('Claude'); requirePath = $true }\n\
+)\n\
+foreach ($rule in $procRules) {\n\
+  $rid = $rule.id\n\
+  if ($found[$rid]) { continue }\n\
+  foreach ($pname in $rule.names) {\n\
+    foreach ($p in @(Get-Process -Name $pname -ErrorAction SilentlyContinue)) {\n\
+      $pp = ''\n\
+      try { if ($p.Path) { $pp = [string]$p.Path } } catch {}\n\
+      if ($pp) {\n\
+        Write-Output ('PROC:' + $rid + ':' + $pp)\n\
+      } elseif (-not $rule.requirePath) {\n\
+        $found[$rid] = $true\n\
+        Write-Output ('FOUND:' + $rid)\n\
+        break\n\
+      }\n\
+    }\n\
+    if ($found[$rid]) { break }\n\
+  }\n\
 }\n\
 if (-not $found['codex']) {\n\
-  if (@(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' }).Count -gt 0) { $found['codex'] = $true }\n\
+  foreach ($p in @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*OpenAI.Codex*' })) {\n\
+    Write-Output ('PROC:codex:' + [string]$p.Path)\n\
+  }\n\
+}\n\
+if (-not $found['claude-desktop'] -or -not $found['codex']) {\n\
+  try {\n\
+    $startApps = @(Get-StartApps)\n\
+    if (-not $found['claude-desktop']) {\n\
+      $claudeAppId = $startApps | Where-Object { $_.AppID -like 'Claude_*' } | Sort-Object { if ($_.AppID -like '*!*') { 0 } else { 1 } } | Select-Object -First 1 -ExpandProperty AppID\n\
+      if ($claudeAppId) { $found['claude-desktop'] = $true; Write-Output 'FOUND:claude-desktop' }\n\
+    }\n\
+    if (-not $found['codex']) {\n\
+      $codexAppId = $startApps | Where-Object { $_.AppID -like 'OpenAI.Codex_*!App' -or $_.AppID -like 'OpenAI.Codex_*' } | Sort-Object { if ($_.AppID -like '*!App') { 0 } else { 1 } } | Select-Object -First 1 -ExpandProperty AppID\n\
+      if ($codexAppId) { $found['codex'] = $true; Write-Output 'FOUND:codex' }\n\
+    }\n\
+  } catch {}\n\
+}\n\
+if (-not $found['claude-desktop']) {\n\
+  try {\n\
+    if (@(Get-AppxPackage -Name 'Claude' -ErrorAction SilentlyContinue).Count -gt 0) { $found['claude-desktop'] = $true; Write-Output 'FOUND:claude-desktop' }\n\
+  } catch {}\n\
+}\n\
+if (-not $found['codex']) {\n\
+  try {\n\
+    if (@(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue).Count -gt 0) { $found['codex'] = $true; Write-Output 'FOUND:codex' }\n\
+  } catch {}\n\
+}\n\
+$exeMap = @{\n\
+  'workbuddy' = @('WorkBuddy.exe', 'WorkBuddy-app.exe');\n\
+  'dsh' = @('DeepSeek Harness.exe');\n\
+  'dsh-desktop' = @('DSH NEXT.exe', 'DSH Desktop.exe', 'DSH Desktop Beta.exe');\n\
+  'codex' = @('Codex.exe');\n\
+  'kimi' = @('Kimi Code.exe');\n\
+  'opencode' = @('OpenCode.exe');\n\
+  'claude-desktop' = @('Claude.exe')\n\
 }\n\
 $regPaths = @(\n\
   'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n\
@@ -1536,65 +1835,71 @@ foreach ($rp in $regPaths) {\n\
     elseif (-not $found['claude-desktop'] -and ($dn -eq 'Claude' -or $dn -like 'Claude Desktop*')) { $regId = 'claude-desktop' }\n\
     if (-not $regId) { continue }\n\
     $loc = ([string]$item.InstallLocation).Trim().Trim('\"')\n\
-    $icon = if ($item.DisplayIcon) { ([string]$item.DisplayIcon).Split(',')[0].Trim().Trim('\"') } else { '' }\n\
-    $hasValidPath = ($loc -and (Test-Path -LiteralPath $loc)) -or ($icon -and (Test-Path -LiteralPath $icon -PathType Leaf))\n\
-    if ($hasValidPath) { $found[$regId] = $true }\n\
+    if ($loc -and (Test-Path -LiteralPath $loc -PathType Container)) {\n\
+      foreach ($en in $exeMap[$regId]) {\n\
+        $cand = Join-Path $loc $en\n\
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { Write-Output ('EXE:' + $regId + ':' + $cand) }\n\
+        $appDirs = Get-ChildItem -LiteralPath $loc -Directory -Filter 'app-*' -ErrorAction SilentlyContinue | Sort-Object -Descending -Property { $core = (($_.Name -replace '^(?i)app-', '') -split '[-+]')[0]; (($core -split '\\.') | ForEach-Object { if ($_ -match '^\\d+$') { $_.PadLeft(10, '0') } else { $_ } }) -join '.' }, Name\n\
+        foreach ($ad in $appDirs) {\n\
+          $subCand = Join-Path $ad.FullName $en\n\
+          if (Test-Path -LiteralPath $subCand -PathType Leaf) { Write-Output ('EXE:' + $regId + ':' + $subCand); break }\n\
+        }\n\
+      }\n\
+    }\n\
+    if ($item.DisplayIcon) {\n\
+      $icon = ([string]$item.DisplayIcon).Split(',')[0].Trim().Trim('\"')\n\
+      if ($icon -and (Test-Path -LiteralPath $icon -PathType Leaf) -and $icon.ToLowerInvariant().EndsWith('.exe')) {\n\
+        Write-Output ('EXE:' + $regId + ':' + $icon)\n\
+      }\n\
+    }\n\
   }\n\
 }\n\
-if (-not $found['claude-desktop'] -or -not $found['codex']) {\n\
-  try {\n\
-    $startApps = @(Get-StartApps)\n\
-    if (-not $found['claude-desktop']) {\n\
-      $claudeAppId = $startApps | Where-Object { $_.Name -eq 'Claude' -or $_.AppID -like 'Claude_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
-      if ($claudeAppId) { $found['claude-desktop'] = $true }\n\
-    }\n\
-    if (-not $found['codex']) {\n\
-      $codexAppId = $startApps | Where-Object { $_.AppID -like 'OpenAI.Codex_*!App' -or $_.AppID -like 'OpenAI.Codex_*' } | Select-Object -First 1 -ExpandProperty AppID\n\
-      if ($codexAppId) { $found['codex'] = $true }\n\
-    }\n\
-  } catch {}\n\
-}\n\
-if (-not $found['codex']) {\n\
-  try {\n\
-    if (@(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue).Count -gt 0) { $found['codex'] = $true }\n\
-  } catch {}\n\
-}\n\
-$roots = @(\n\
-  [Environment]::GetFolderPath('Desktop'),\n\
-  [Environment]::GetFolderPath('CommonDesktopDirectory'),\n\
-  [Environment]::GetFolderPath('Programs'),\n\
-  [Environment]::GetFolderPath('CommonPrograms')\n\
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }\n\
-$ws = New-Object -ComObject WScript.Shell\n\
 $lnkRules = @(\n\
-  @{ id = 'workbuddy'; pats = @('WorkBuddy*.lnk'); exe = 'WorkBuddy.exe' },\n\
-  @{ id = 'dsh'; pats = @('DeepSeek*.lnk'); exe = 'DeepSeek Harness.exe' },\n\
-  @{ id = 'dsh-desktop'; pats = @('DSH NEXT*.lnk', 'DSH Desktop*.lnk'); exe = 'DSH NEXT.exe' },\n\
-  @{ id = 'codex'; pats = @('Codex*.lnk'); exe = 'Codex.exe' },\n\
-  @{ id = 'kimi'; pats = @('Kimi Code*.lnk', 'KimiCode*.lnk'); exe = 'Kimi Code.exe' },\n\
-  @{ id = 'opencode'; pats = @('OpenCode.lnk', 'OpenCode Desktop*.lnk'); exe = 'OpenCode.exe' },\n\
-  @{ id = 'claude-desktop'; pats = @('Claude.lnk', 'Claude Desktop*.lnk'); exe = 'Claude.exe' }\n\
+  @{ id = 'workbuddy'; pats = @('WorkBuddy*.lnk') },\n\
+  @{ id = 'dsh'; pats = @('DeepSeek*.lnk') },\n\
+  @{ id = 'dsh-desktop'; pats = @('DSH NEXT*.lnk', 'DSH Desktop*.lnk') },\n\
+  @{ id = 'codex'; pats = @('Codex*.lnk') },\n\
+  @{ id = 'kimi'; pats = @('Kimi Code*.lnk', 'KimiCode*.lnk') },\n\
+  @{ id = 'opencode'; pats = @('OpenCode.lnk', 'OpenCode Desktop*.lnk') },\n\
+  @{ id = 'claude-desktop'; pats = @('Claude.lnk', 'Claude Desktop*.lnk') }\n\
 )\n\
-foreach ($rule in $lnkRules) {\n\
-  $rid = $rule.id\n\
-  if ($found[$rid]) { continue }\n\
-  foreach ($root in $roots) {\n\
-    foreach ($pat in $rule.pats) {\n\
-      $files = Get-ChildItem -LiteralPath $root -Filter $pat -Recurse -ErrorAction SilentlyContinue\n\
-      foreach ($f in $files) {\n\
+$activeRules = @($lnkRules | Where-Object { -not $found[$_.id] })\n\
+if ($activeRules.Count -gt 0) {\n\
+  $lnkFiles = @()\n\
+  foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'))) {\n\
+    if ($d -and (Test-Path -LiteralPath $d)) {\n\
+      $lnkFiles += @(Get-ChildItem -LiteralPath $d -Filter '*.lnk' -File -ErrorAction SilentlyContinue)\n\
+    }\n\
+  }\n\
+  foreach ($p in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms'))) {\n\
+    if ($p -and (Test-Path -LiteralPath $p)) {\n\
+      $lnkFiles += @(Get-ChildItem -LiteralPath $p -Filter '*.lnk' -File -Recurse -Depth 2 -ErrorAction SilentlyContinue)\n\
+    }\n\
+  }\n\
+  if ($lnkFiles.Count -gt 0) {\n\
+    $ws = New-Object -ComObject WScript.Shell\n\
+    foreach ($f in $lnkFiles) {\n\
+      $fname = $f.Name\n\
+      foreach ($rule in $activeRules) {\n\
+        $matched = $false\n\
+        foreach ($pat in $rule.pats) {\n\
+          if ($fname -like $pat) { $matched = $true; break }\n\
+        }\n\
+        if (-not $matched) { continue }\n\
         try {\n\
           $target = $ws.CreateShortcut($f.FullName).TargetPath\n\
           if ($target -and (Test-Path -LiteralPath $target -PathType Leaf) -and $target.ToLowerInvariant().EndsWith('.exe')) {\n\
-            Write-Output ('LNK:' + $rid + ':' + $target)\n\
+            Write-Output ('LNK:' + $rule.id + ':' + $target)\n\
           }\n\
         } catch {}\n\
       }\n\
     }\n\
   }\n\
-}\n\
-foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
+}";
 
-    if let Some(output) = run_powershell_encoded(script, HELPER_COMMAND_TIMEOUT) {
+    let script = format!("{DETECT_SCRIPT_HEAD}{prefound}{DETECT_SCRIPT_BODY}");
+
+    if let Some(output) = run_powershell_encoded(&script, HELPER_COMMAND_TIMEOUT) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines().map(str::trim) {
             if let Some(found_id) = line.strip_prefix("FOUND:") {
@@ -1608,8 +1913,26 @@ foreach ($k in $found.Keys) { Write-Output ('FOUND:' + $k) }";
                     "claude-desktop" => status.claude_desktop = true,
                     _ => {}
                 }
+            } else if let Some((app_id, proc_path)) = line
+                .strip_prefix("PROC:")
+                .and_then(|rest| rest.split_once(':'))
+            {
+                let path = Path::new(proc_path.trim());
+                if is_windows_gui_executable(path) {
+                    match app_id.trim() {
+                        "workbuddy" => status.workbuddy = true,
+                        "dsh" => status.dsh = true,
+                        "dsh-desktop" => status.dsh_desktop = true,
+                        "codex" => status.codex = true,
+                        "kimi" => status.kimi = true,
+                        "opencode" => status.opencode = true,
+                        "claude-desktop" => status.claude_desktop = true,
+                        _ => {}
+                    }
+                }
             } else if let Some((app_id, exe_path)) = line
-                .strip_prefix("LNK:")
+                .strip_prefix("EXE:")
+                .or_else(|| line.strip_prefix("LNK:"))
                 .and_then(|rest| rest.split_once(':'))
             {
                 let path = Path::new(exe_path.trim());
@@ -1748,12 +2071,37 @@ fn run_helper_command_with_timeout(
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let drain_deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+    while stdout_handle
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished())
+        || stderr_handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    {
+        let Some(remaining) = drain_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|r| !r.is_zero())
+        else {
+            break;
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+
+    let stdout = match stdout_handle {
+        Some(handle) if handle.is_finished() => handle.join().ok().unwrap_or_default(),
+        other => {
+            drop(other);
+            Vec::new()
+        }
+    };
+    let stderr = match stderr_handle {
+        Some(handle) if handle.is_finished() => handle.join().ok().unwrap_or_default(),
+        other => {
+            drop(other);
+            Vec::new()
+        }
+    };
     Some(std::process::Output {
         status,
         stdout,
@@ -2905,6 +3253,7 @@ fn build_installer_download_client(url: &str) -> Result<reqwest::Client, String>
         .https_only(true)
         .user_agent(format!("ZhudongManager/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
         .redirect(redirect_policy)
         .no_gzip()
@@ -3159,7 +3508,9 @@ fn diagnose_windows_msix_install_error(
     let lower = raw_error.to_ascii_lowercase();
 
     if user_cancelled_uac
-        || raw_error.contains("1223")
+        || raw_error.contains("LAUNCH_ERR:1223:")
+        || upper.contains("0X800704C7")
+        || lower.contains("error 1223")
         || lower.contains("canceled by the user")
         || lower.contains("cancelled by the user")
         || raw_error.contains("操作已被用户取消")
@@ -3282,7 +3633,7 @@ async fn install_windows_msix_package(
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-AppxPackage -LiteralPath $env:ZHUDONG_MSIX_PATH -ForceApplicationShutdown -ErrorAction Stop",
+            "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-AppxPackage -Path $env:ZHUDONG_MSIX_PATH -ForceApplicationShutdown -ErrorAction Stop",
         ])
         .env("ZHUDONG_MSIX_PATH", &stage1_path)
         .creation_flags(CREATE_NO_WINDOW);
@@ -3335,7 +3686,7 @@ try {\r\n\
   }\r\n\
   Unblock-File -LiteralPath $MsixPath -ErrorAction SilentlyContinue\r\n\
   try {\r\n\
-    Add-AppxPackage -LiteralPath $MsixPath -ForceApplicationShutdown -ErrorAction Stop\r\n\
+    Add-AppxPackage -Path $MsixPath -ForceApplicationShutdown -ErrorAction Stop\r\n\
   } catch {\r\n\
     $firstErr = $_.Exception.Message\r\n\
     if ($firstErr -match '0x80073CF0') {\r\n\
@@ -3345,7 +3696,7 @@ try {\r\n\
       try {\r\n\
         Copy-Item -LiteralPath $MsixPath -Destination $tempCopy -Force\r\n\
         Unblock-File -LiteralPath $tempCopy -ErrorAction SilentlyContinue\r\n\
-        Add-AppxPackage -LiteralPath $tempCopy -ForceApplicationShutdown -ErrorAction Stop\r\n\
+        Add-AppxPackage -Path $tempCopy -ForceApplicationShutdown -ErrorAction Stop\r\n\
       } finally {\r\n\
         Remove-Item -LiteralPath $tempCopy -Force -ErrorAction SilentlyContinue\r\n\
       }\r\n\
@@ -3377,7 +3728,7 @@ $q = { param([string]$s) '\"' + $s.Replace('\"', '\\\"') + '\"' }\r\n\
 try {\r\n\
   $argList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',(& $q $env:ZHUDONG_SCRIPT_PATH),'-MsixPath',(& $q $env:ZHUDONG_MSIX_PATH),'-StatusFile',(& $q $env:ZHUDONG_STATUS_FILE))\r\n\
   $p = Start-Process -FilePath $env:ZHUDONG_PS_EXE -ArgumentList $argList -Verb RunAs -PassThru -Wait\r\n\
-  if ($null -eq $p.ExitCode) { exit 0 } else { exit $p.ExitCode }\r\n\
+  if ($null -eq $p.ExitCode) { exit 2 } else { exit $p.ExitCode }\r\n\
 } catch {\r\n\
   $code = if ($_.Exception -is [System.ComponentModel.Win32Exception]) { $_.Exception.NativeErrorCode } else { -1 }\r\n\
   [Console]::Error.WriteLine(\"LAUNCH_ERR:${code}:$($_.Exception.Message)\")\r\n\
@@ -3412,9 +3763,6 @@ try {\r\n\
             return Ok(());
         }
         let exit_code = out.status.code();
-        if exit_code == Some(0) && !trimmed_status.starts_with("ERR:") {
-            return Ok(());
-        }
 
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let user_cancelled_uac = stderr.contains("LAUNCH_ERR:1223:")
@@ -3653,7 +4001,7 @@ pub fn create_cli_desktop_shortcut(tool_id: &str) {
          $ws = New-Object -ComObject WScript.Shell\n\
          $s = $ws.CreateShortcut($lnk)\n\
          $s.TargetPath = (Join-Path $env:SystemRoot 'System32\\cmd.exe')\n\
-         $s.Arguments = '/k \"' + $launcher + '\"'\n\
+         $s.Arguments = '/S /K \"\"' + $launcher + '\"\"'\n\
          $s.WorkingDirectory = [Environment]::GetFolderPath('UserProfile')\n\
          $s.IconLocation = (Join-Path $env:SystemRoot 'System32\\cmd.exe') + ',0'\n\
          $s.Description = '诛冬AI管家 - ' + $displayName\n\
@@ -4324,5 +4672,157 @@ files:\n\
         let snippet = sanitize_msix_error_snippet(&long_raw);
         assert!(snippet.chars().count() <= 220);
         assert!(snippet.ends_with("..."));
+
+        // 9. Paths/strings containing "1223" (e.g. username C:\Users\12234\...) must NOT be misclassified as UAC cancel,
+        // while explicit Win32/HRESULT 1223 errors ARE classified as UAC cancel.
+        let user_path_err = diagnose_windows_msix_install_error(
+            "Codex 桌面端",
+            r"Failed to read package C:\Users\12234\Downloads\Codex-Desktop-x64.msix",
+            false,
+        );
+        assert!(user_path_err.should_open_store_fallback);
+        assert!(
+            !user_path_err
+                .user_message
+                .contains("已取消 Windows 管理员授权"),
+            "username containing 1223 must not match UAC cancel: {}",
+            user_path_err.user_message
+        );
+        for explicit_uac in [
+            "Deployment failed with HRESULT: 0x800704C7",
+            "Win32 error 1223 while starting elevated process",
+        ] {
+            let diag = diagnose_windows_msix_install_error("Codex 桌面端", explicit_uac, false);
+            assert!(!diag.should_open_store_fallback, "msg={explicit_uac}");
+            assert!(
+                diag.user_message.contains("已取消 Windows 管理员授权"),
+                "msg={explicit_uac}"
+            );
+        }
+    }
+
+    fn build_synthetic_pe(magic: u16, subsystem: u16) -> Vec<u8> {
+        let pe_offset: usize = 0x80;
+        let mut buf = vec![0u8; pe_offset + 94];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+        buf[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+        // SizeOfOptionalHeader at pe_offset + 20
+        let opt_size: u16 = if magic == 0x020b { 240 } else { 224 };
+        buf[pe_offset + 20..pe_offset + 22].copy_from_slice(&opt_size.to_le_bytes());
+        let opt = pe_offset + 24;
+        buf[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+        buf[opt + 68..opt + 70].copy_from_slice(&subsystem.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn windows_pe_subsystem_and_cli_path_filtering_work() {
+        let gui_pe64 = build_synthetic_pe(0x020b, IMAGE_SUBSYSTEM_WINDOWS_GUI);
+        let gui_pe32 = build_synthetic_pe(0x010b, IMAGE_SUBSYSTEM_WINDOWS_GUI);
+        let console_pe64 = build_synthetic_pe(0x020b, 3);
+        let console_pe32 = build_synthetic_pe(0x010b, 3);
+
+        assert_eq!(parse_pe_subsystem(&gui_pe64), Some(2));
+        assert_eq!(parse_pe_subsystem(&gui_pe32), Some(2));
+        assert_eq!(parse_pe_subsystem(&console_pe64), Some(3));
+        assert_eq!(parse_pe_subsystem(&console_pe32), Some(3));
+        assert_eq!(parse_pe_subsystem(b"not a pe file"), None);
+        assert_eq!(parse_pe_subsystem(b"MZ\0\0"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let gui_exe = dir.path().join("Claude.exe");
+        std::fs::write(&gui_exe, &gui_pe64).unwrap();
+        assert!(is_windows_gui_executable(&gui_exe));
+
+        let gui32_exe = dir.path().join("OpenCode.exe");
+        std::fs::write(&gui32_exe, &gui_pe32).unwrap();
+        assert!(is_windows_gui_executable(&gui32_exe));
+
+        let console_exe = dir.path().join("claude-cli.exe");
+        std::fs::write(&console_exe, &console_pe64).unwrap();
+        assert!(!is_windows_gui_executable(&console_exe));
+
+        let non_pe = dir.path().join("fake.exe");
+        std::fs::write(&non_pe, b"#!/bin/sh\necho hi\n").unwrap();
+        assert!(!is_windows_gui_executable(&non_pe));
+
+        // Even a valid GUI PE placed under known CLI binary paths must be rejected.
+        for rel in [
+            ".local/bin/claude.exe",
+            ".opencode/bin/opencode.exe",
+            "Programs/OpenAI/Codex/bin/codex.exe",
+            "node_modules/@openai/codex/bin/codex.exe",
+            "runtimes/npm-global/claude.exe",
+        ] {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &gui_pe64).unwrap();
+            assert!(
+                !is_windows_gui_executable(&p),
+                "CLI path must be rejected: {}",
+                p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn squirrel_app_version_sorting_is_numeric_not_lexicographical() {
+        assert_eq!(
+            compare_squirrel_app_dir_names("app-1.10.0", "app-1.9.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_squirrel_app_dir_names("app-10.0.0", "app-2.9.9"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_squirrel_app_dir_names("app-1.2.10", "app-1.2.2"),
+            std::cmp::Ordering::Greater
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let gui_pe = build_synthetic_pe(0x020b, IMAGE_SUBSYSTEM_WINDOWS_GUI);
+        let console_pe = build_synthetic_pe(0x020b, 3);
+        for (subdir, bytes) in [
+            ("app-1.9.0", &gui_pe),
+            ("app-1.10.0", &gui_pe),
+            ("app-1.2.0", &gui_pe),
+            ("app-2.0.0", &console_pe), // console binary must be skipped
+        ] {
+            let sub = dir.path().join(subdir);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("claude.exe"), bytes).unwrap();
+        }
+        let newest = find_newest_app_subdir_exe(dir.path(), "claude.exe")
+            .expect("should select newest GUI Squirrel subdir");
+        assert_eq!(newest, dir.path().join("app-1.10.0").join("claude.exe"));
+    }
+
+    #[test]
+    fn macos_bundle_path_and_plist_helpers_handle_binary_plist_and_exclusions() {
+        let mut bplist = b"bplist00\xff\xfe\x80".to_vec();
+        bplist.extend_from_slice(b"CFBundleIdentifier\x00com.openai.codex\x00");
+        assert!(bytes_contain_subslice(&bplist, b"com.openai.codex"));
+        assert!(!bytes_contain_subslice(&bplist, b"com.openai.chat"));
+
+        assert!(is_excluded_macos_bundle_path(Path::new(
+            "/Volumes/Codex/ChatGPT.app"
+        )));
+        assert!(is_excluded_macos_bundle_path(Path::new(
+            "/Users/alice/.Trash/Claude.app"
+        )));
+        assert!(!is_excluded_macos_bundle_path(Path::new(
+            "/Applications/ChatGPT.app"
+        )));
+
+        assert_eq!(
+            macos_app_process_pattern("Claude"),
+            r"/Claude\.app/Contents/MacOS/"
+        );
+        assert_eq!(
+            macos_bundle_process_pattern(Path::new("/Applications/DSH NEXT.app")),
+            r"/Applications/DSH NEXT\.app/Contents/MacOS/"
+        );
     }
 }

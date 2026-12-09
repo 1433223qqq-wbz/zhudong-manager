@@ -52,6 +52,9 @@ pub enum ZhudongAuth {
     },
 }
 
+/// 响应头解析出的 `Set-Cookie` 增量列表：`Some(val)` 表示设置/更新，`None` 表示删除。
+pub type CookieDeltas = Vec<(String, Option<String>)>;
+
 /// `POST /api/user/auth/refresh` 成功换取的会话包
 #[derive(Clone)]
 pub struct WebAuthRefreshBundle {
@@ -59,6 +62,7 @@ pub struct WebAuthRefreshBundle {
     pub access_expires_at: Option<i64>,
     pub session_sid: Option<String>,
     pub refreshed_cookie: Option<String>,
+    pub cookie_deltas: CookieDeltas,
     pub user: Option<ZhudongUserProfile>,
 }
 
@@ -75,6 +79,7 @@ impl std::fmt::Debug for WebAuthRefreshBundle {
                 "refreshed_cookie",
                 &self.refreshed_cookie.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("cookie_deltas_count", &self.cookie_deltas.len())
             .field("user_id", &self.user.as_ref().map(|u| u.id))
             .finish()
     }
@@ -179,6 +184,7 @@ impl ZhudongAuth {
         Ok(req)
     }
 
+    #[cfg(test)]
     fn current_cookie(&self) -> Option<&str> {
         match self {
             ZhudongAuth::WebSession { cookie, .. } => Some(cookie.as_str()),
@@ -194,18 +200,7 @@ impl ZhudongAuth {
                 ..
             } => {
                 let mut secrets = Vec::new();
-                let trimmed = cookie.trim();
-                if !trimmed.is_empty() {
-                    secrets.push(trimmed);
-                    for part in trimmed.split(';') {
-                        if let Some((_, val)) = part.trim().split_once('=') {
-                            let v = val.trim();
-                            if v.len() >= 8 {
-                                secrets.push(v);
-                            }
-                        }
-                    }
-                }
+                push_cookie_secrets(cookie, &mut secrets);
                 if let Some(token) = access_token
                     .as_deref()
                     .map(str::trim)
@@ -221,6 +216,22 @@ impl ZhudongAuth {
                     Vec::new()
                 } else {
                     vec![trimmed]
+                }
+            }
+        }
+    }
+}
+
+/// 将完整 Cookie 串及其中的各个独立 Cookie 值（长度 >= 8）收集进待脱敏列表。
+fn push_cookie_secrets<'a>(cookie: &'a str, secrets: &mut Vec<&'a str>) {
+    let trimmed = cookie.trim();
+    if !trimmed.is_empty() {
+        secrets.push(trimmed);
+        for part in trimmed.split(';') {
+            if let Some((_, val)) = part.trim().split_once('=') {
+                let v = val.trim();
+                if v.len() >= 8 {
+                    secrets.push(v);
                 }
             }
         }
@@ -276,10 +287,9 @@ pub fn serialize_cookie_map(map: &BTreeMap<String, String>) -> String {
         .join("; ")
 }
 
-/// 合并响应头中的所有 `Set-Cookie` 到已有 Cookie 字符串；若发生变更则返回经 2400B 裁剪后的 `Some(new_cookie)`
-pub fn merge_set_cookies(existing: &str, headers: &HeaderMap) -> Option<String> {
-    let mut map = parse_cookie_header(existing);
-    let mut changed = false;
+/// 从响应头提取所有合法的 `Set-Cookie` 增量：`Some(val)` 表示设置/更新，`None` 表示删除。
+pub fn extract_set_cookie_deltas(headers: &HeaderMap) -> CookieDeltas {
+    let mut deltas = Vec::new();
     for raw in headers.get_all(SET_COOKIE) {
         let Ok(text) = raw.to_str() else { continue };
         let Some(first_pair) = text.split(';').next() else {
@@ -294,12 +304,73 @@ pub fn merge_set_cookies(existing: &str, headers: &HeaderMap) -> Option<String> 
             continue;
         }
         if val.is_empty() || val.eq_ignore_ascii_case("deleted") {
-            if map.remove(key).is_some() {
-                changed = true;
+            deltas.push((key.to_string(), None));
+        } else if is_valid_cookie_pair(key, val) {
+            deltas.push((key.to_string(), Some(val.to_string())));
+        }
+    }
+    deltas
+}
+
+/// 将 `Set-Cookie` 增量应用到已有 Cookie 字符串；若发生变更且结果非空则返回裁剪后的 `Some(new_cookie)`。
+///
+/// 当 `allow_refresh_rotation == false` 时，严格忽略所有针对 `new_api_refresh` 的修改或删除，
+/// 防止普通业务接口的并发响应覆盖已轮换的一次性刷新令牌。
+pub fn apply_cookie_deltas(
+    existing: &str,
+    deltas: &[(String, Option<String>)],
+    allow_refresh_rotation: bool,
+) -> Option<String> {
+    if deltas.is_empty() {
+        return None;
+    }
+    let mut map = parse_cookie_header(existing);
+    let mut changed = false;
+    for (key, maybe_val) in deltas {
+        let is_refresh = key.eq_ignore_ascii_case("new_api_refresh");
+        if !allow_refresh_rotation && is_refresh {
+            continue;
+        }
+        match maybe_val {
+            None => {
+                if is_refresh {
+                    let to_remove: Vec<String> = map
+                        .keys()
+                        .filter(|k| k.eq_ignore_ascii_case("new_api_refresh"))
+                        .cloned()
+                        .collect();
+                    for k in to_remove {
+                        if map.remove(&k).is_some() {
+                            changed = true;
+                        }
+                    }
+                } else if map.remove(key).is_some() {
+                    changed = true;
+                }
             }
-        } else if is_valid_cookie_pair(key, val) && map.get(key).map(String::as_str) != Some(val) {
-            map.insert(key.to_string(), val.to_string());
-            changed = true;
+            Some(val) => {
+                if !is_valid_cookie_pair(key, val) {
+                    continue;
+                }
+                if is_refresh {
+                    let stale_keys: Vec<String> = map
+                        .keys()
+                        .filter(|k| {
+                            k.eq_ignore_ascii_case("new_api_refresh") && k.as_str() != key.as_str()
+                        })
+                        .cloned()
+                        .collect();
+                    for k in stale_keys {
+                        if map.remove(&k).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+                if map.get(key).map(String::as_str) != Some(val.as_str()) {
+                    map.insert(key.clone(), val.clone());
+                    changed = true;
+                }
+            }
         }
     }
     if changed && !map.is_empty() {
@@ -315,7 +386,47 @@ pub fn merge_set_cookies(existing: &str, headers: &HeaderMap) -> Option<String> 
     }
 }
 
-/// 裁剪过长的浏览器 Cookie 串（防止 Windows 凭据管理器超 2560 字节），优先保留会话相关键，
+/// 合并响应头中的所有 `Set-Cookie` 到已有 Cookie 字符串；若发生变更则返回经 2400B 裁剪后的 `Some(new_cookie)`
+pub fn merge_set_cookies(existing: &str, headers: &HeaderMap) -> Option<String> {
+    let deltas = extract_set_cookie_deltas(headers);
+    apply_cookie_deltas(existing, &deltas, true)
+}
+
+fn extract_deltas_for_auth(auth: &ZhudongAuth, headers: &HeaderMap) -> CookieDeltas {
+    if auth.is_web_session() {
+        extract_set_cookie_deltas(headers)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Cookie 压缩保留优先级分层（数值越小优先级越高）：
+/// - Tier 0: 核心一次性刷新/会话凭据 `new_api_refresh`、`session`
+/// - Tier 1: `cf_clearance`、`new_api_has_session`
+/// - Tier 2: 其余认证/会话/Cloudflare/站点相关 Cookie
+/// - Tier 3: 其余普通 Cookie
+fn cookie_priority_tier(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "new_api_refresh" | "session" => 0,
+        "cf_clearance" | "new_api_has_session" => 1,
+        _ if lower.contains("session")
+            || lower.contains("refresh")
+            || lower.contains("token")
+            || lower.contains("auth")
+            || lower.contains("user")
+            || lower.contains("cf_")
+            || lower.contains("new_api")
+            || lower.contains("zhudong") =>
+        {
+            2
+        }
+        _ => 3,
+    }
+}
+
+/// 裁剪过长的浏览器 Cookie 串（防止 Windows 凭据管理器超 2560 字节），严格按优先级分层装填，
+/// 确保 `new_api_refresh` / `session` 绝不被超大 `cf_clearance` / `__cf_bm` / `auth_*` 挤出，
 /// 同时过滤任何无法通过 `HeaderValue::from_str` 的非 ASCII / 控制字符条目。
 pub fn compact_cookie_header(cookies: &[(String, String)], max_bytes: usize) -> String {
     let mut map = BTreeMap::new();
@@ -331,40 +442,18 @@ pub fn compact_cookie_header(cookies: &[(String, String)], max_bytes: usize) -> 
         return full;
     }
 
-    // 优先保留认证/会话/安全校验相关 Cookie
-    let mut prioritized = BTreeMap::new();
-    for (k, v) in &map {
-        let lower = k.to_ascii_lowercase();
-        if lower.contains("session")
-            || lower.contains("refresh")
-            || lower.contains("token")
-            || lower.contains("auth")
-            || lower.contains("user")
-            || lower.contains("cf_")
-            || lower.contains("new_api")
-            || lower.contains("zhudong")
-        {
-            prioritized.insert(k.clone(), v.clone());
-        }
-    }
-    let compact = serialize_cookie_map(&prioritized);
-    if !compact.is_empty() && compact.len() <= max_bytes {
-        return compact;
-    }
-
-    // 进一步按长度贪心填充
     let mut result = BTreeMap::new();
     let mut current_len = 0usize;
-    let source = if prioritized.is_empty() {
-        &map
-    } else {
-        &prioritized
-    };
-    for (k, v) in source {
-        let piece_len = k.len() + 1 + v.len() + if current_len == 0 { 0 } else { 2 };
-        if current_len + piece_len <= max_bytes {
-            result.insert(k.clone(), v.clone());
-            current_len += piece_len;
+    for tier in 0u8..=3u8 {
+        for (k, v) in &map {
+            if cookie_priority_tier(k) != tier {
+                continue;
+            }
+            let piece_len = k.len() + 1 + v.len() + if current_len == 0 { 0 } else { 2 };
+            if current_len + piece_len <= max_bytes {
+                result.insert(k.clone(), v.clone());
+                current_len += piece_len;
+            }
         }
     }
     serialize_cookie_map(&result)
@@ -533,14 +622,14 @@ fn attach_self_access_token_hint(auth: &ZhudongAuth, status: u16, err: String) -
     }
 }
 
-fn parse_redeem_response(
+fn parse_redeem_response_with_deltas(
     status: u16,
     headers: &HeaderMap,
     body: &str,
     auth: &ZhudongAuth,
     key: &str,
     quota_per_unit: i64,
-) -> Result<(ZhudongTopupResult, Option<String>), String> {
+) -> Result<(ZhudongTopupResult, CookieDeltas), String> {
     let mut active_secrets = auth.active_secrets();
     active_secrets.push(key);
     let json = parse_json_body(status, body, "/api/user/topup", &active_secrets)?;
@@ -548,11 +637,10 @@ fn parse_redeem_response(
         .get("success")
         .and_then(Value::as_bool)
         .unwrap_or((200..300).contains(&status));
-    let refreshed_cookie = if (200..300).contains(&status) && success {
-        auth.current_cookie()
-            .and_then(|c| merge_set_cookies(c, headers))
+    let cookie_deltas = if (200..300).contains(&status) && success {
+        extract_deltas_for_auth(auth, headers)
     } else {
-        None
+        Vec::new()
     };
     let message = json
         .get("message")
@@ -575,8 +663,25 @@ fn parse_redeem_response(
             amount_cny: quota_to_cny(quota_added, quota_per_unit),
             message,
         },
-        refreshed_cookie,
+        cookie_deltas,
     ))
+}
+
+#[cfg(test)]
+fn parse_redeem_response(
+    status: u16,
+    headers: &HeaderMap,
+    body: &str,
+    auth: &ZhudongAuth,
+    key: &str,
+    quota_per_unit: i64,
+) -> Result<(ZhudongTopupResult, Option<String>), String> {
+    let (res, deltas) =
+        parse_redeem_response_with_deltas(status, headers, body, auth, key, quota_per_unit)?;
+    let refreshed_cookie = auth
+        .current_cookie()
+        .and_then(|c| apply_cookie_deltas(c, &deltas, false));
+    Ok((res, refreshed_cookie))
 }
 
 fn check_new_api_envelope(
@@ -902,6 +1007,7 @@ fn should_retry_transport(err: &reqwest::Error, policy: RetryPolicy) -> bool {
     }
 }
 
+#[derive(Debug)]
 enum ZhudongSendError {
     Build(String),
     Transport(reqwest::Error),
@@ -1160,6 +1266,7 @@ impl ZhudongClient {
             return WebAuthRefreshResult::Unauthorized;
         }
 
+        let cookie_deltas = extract_set_cookie_deltas(headers);
         let refreshed_cookie = merge_set_cookies(existing_cookie, headers);
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -1169,6 +1276,7 @@ impl ZhudongClient {
                     access_expires_at: None,
                     session_sid: None,
                     refreshed_cookie,
+                    cookie_deltas,
                     user: None,
                 })),
                 None => WebAuthRefreshResult::Unauthorized,
@@ -1221,6 +1329,7 @@ impl ZhudongClient {
             access_expires_at,
             session_sid,
             refreshed_cookie,
+            cookie_deltas,
             user,
         }))
     }
@@ -1252,11 +1361,14 @@ impl ZhudongClient {
             .filter(|s| !s.is_empty())
             .and_then(|s| HeaderValue::from_str(s).ok());
 
+        let mut active_secrets = Vec::new();
+        push_cookie_secrets(cookie, &mut active_secrets);
+
         let resp = match send_zhudong_request(
             &url,
             "刷新网页会话请求失败",
-            RetryPolicy::Idempotent,
-            &[cookie],
+            RetryPolicy::ConnectOnly,
+            &active_secrets,
             |client| {
                 let mut req = client
                     .post(&url)
@@ -1284,7 +1396,12 @@ impl ZhudongClient {
         };
         let (status, headers, body) = match read_response_text(resp).await {
             Ok(triple) => triple,
-            Err(err) => return WebAuthRefreshResult::TransientError(err),
+            Err(err) => {
+                return WebAuthRefreshResult::TransientError(sanitize_upstream_text(
+                    &err,
+                    &active_secrets,
+                ));
+            }
         };
         Self::parse_web_refresh_response(status, &headers, &body, cookie, quota_per_unit)
     }
@@ -1294,7 +1411,7 @@ impl ZhudongClient {
         base_url: &str,
         auth: &ZhudongAuth,
         quota_per_unit: i64,
-    ) -> Result<(ZhudongUserProfile, Option<String>), String> {
+    ) -> Result<(ZhudongUserProfile, CookieDeltas), String> {
         let url = format!("{}/api/user/self", base_url.trim_end_matches('/'));
         let active_secrets = auth.active_secrets();
         let (resp, _) = send_zhudong_request(
@@ -1306,16 +1423,14 @@ impl ZhudongClient {
         )
         .await?;
         let (status, headers, body) = read_response_text(resp).await?;
-        let refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
+        let cookie_deltas = extract_deltas_for_auth(auth, &headers);
         let json = parse_json_body(status, &body, "/api/user/self", &active_secrets)
             .map_err(|err| attach_self_access_token_hint(auth, status, err))?;
         check_new_api_envelope(status, &json, "/api/user/self", &active_secrets)
             .map_err(|err| attach_self_access_token_hint(auth, status, err))?;
         let data = json.get("data").unwrap_or(&Value::Null);
         let profile = parse_user_profile(data, quota_per_unit)?;
-        Ok((profile, refreshed_cookie))
+        Ok((profile, cookie_deltas))
     }
 
     /// 分页获取站内令牌列表（`GET /api/token/?p={page}&size={size}`，1-based）
@@ -1325,7 +1440,7 @@ impl ZhudongClient {
         page: u32,
         size: u32,
         quota_per_unit: i64,
-    ) -> Result<(ZhudongTokenListResponse, Option<String>), String> {
+    ) -> Result<(ZhudongTokenListResponse, CookieDeltas), String> {
         let safe_page = page.max(1);
         let safe_size = size.clamp(1, 200);
         let url = format!(
@@ -1342,9 +1457,7 @@ impl ZhudongClient {
         )
         .await?;
         let (status, headers, body) = read_response_text(resp).await?;
-        let refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
+        let mut cookie_deltas = extract_deltas_for_auth(auth, &headers);
         let json = parse_json_body(status, &body, "/api/token/", &active_secrets)?;
         check_new_api_envelope(status, &json, "/api/token/", &active_secrets)?;
 
@@ -1392,14 +1505,11 @@ impl ZhudongClient {
             .filter(|t| t.id > 0 && is_masked_api_key(&t.key))
             .map(|t| t.id)
             .collect();
-        let mut final_cookie = refreshed_cookie;
         if !masked_ids.is_empty() {
-            let next_auth = with_updated_cookie(auth, final_cookie.as_deref());
+            let next_auth = with_applied_cookie_deltas(auth, &cookie_deltas);
             match Self::get_token_keys_batch(base_url, &next_auth, &masked_ids).await {
-                Ok((key_map, cookie2)) => {
-                    if cookie2.is_some() {
-                        final_cookie = cookie2;
-                    }
+                Ok((key_map, deltas2)) => {
+                    cookie_deltas.extend(deltas2);
                     for item in &mut items {
                         if let Some(full_key) = key_map.get(&item.id) {
                             item.masked_key = mask_secret(full_key);
@@ -1422,7 +1532,7 @@ impl ZhudongClient {
                 page: resp_page,
                 size: resp_size,
             },
-            final_cookie,
+            cookie_deltas,
         ))
     }
 
@@ -1431,7 +1541,7 @@ impl ZhudongClient {
         base_url: &str,
         auth: &ZhudongAuth,
         token_id: i64,
-    ) -> Result<(String, Option<String>), String> {
+    ) -> Result<(String, CookieDeltas), String> {
         if token_id <= 0 {
             return Err("无效的令牌 ID".to_string());
         }
@@ -1449,11 +1559,9 @@ impl ZhudongClient {
         )
         .await?;
         let (status, headers, body) = read_response_text(resp).await?;
-        let refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
+        let cookie_deltas = extract_deltas_for_auth(auth, &headers);
         let full_key = parse_token_key_response(status, &body, &active_secrets)?;
-        Ok((full_key, refreshed_cookie))
+        Ok((full_key, cookie_deltas))
     }
 
     /// 批量获取多条令牌的完整明文 API Key（新版 new-api：`POST /api/token/batch/keys`，每批最多 100 条）
@@ -1461,7 +1569,7 @@ impl ZhudongClient {
         base_url: &str,
         auth: &ZhudongAuth,
         ids: &[i64],
-    ) -> Result<(HashMap<i64, String>, Option<String>), String> {
+    ) -> Result<(HashMap<i64, String>, CookieDeltas), String> {
         let mut unique_ids: Vec<i64> = Vec::new();
         for &id in ids {
             if id > 0 && !unique_ids.contains(&id) {
@@ -1469,15 +1577,15 @@ impl ZhudongClient {
             }
         }
         if unique_ids.is_empty() {
-            return Ok((HashMap::new(), None));
+            return Ok((HashMap::new(), Vec::new()));
         }
 
         let url = format!("{}/api/token/batch/keys", base_url.trim_end_matches('/'));
         let mut merged: HashMap<i64, String> = HashMap::new();
-        let mut refreshed_cookie: Option<String> = None;
+        let mut cookie_deltas: CookieDeltas = Vec::new();
 
         for chunk in unique_ids.chunks(100) {
-            let step_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
+            let step_auth = with_applied_cookie_deltas(auth, &cookie_deltas);
             let active_secrets = step_auth.active_secrets();
             let (resp, _) = send_zhudong_request(
                 &url,
@@ -1496,17 +1604,12 @@ impl ZhudongClient {
             )
             .await?;
             let (status, headers, body) = read_response_text(resp).await?;
-            if let Some(next_cookie) = step_auth
-                .current_cookie()
-                .and_then(|c| merge_set_cookies(c, &headers))
-            {
-                refreshed_cookie = Some(next_cookie);
-            }
+            cookie_deltas.extend(extract_deltas_for_auth(&step_auth, &headers));
             let chunk_map = parse_token_keys_batch_response(status, &body, &active_secrets)?;
             merged.extend(chunk_map);
         }
 
-        Ok((merged, refreshed_cookie))
+        Ok((merged, cookie_deltas))
     }
 
     /// 新建站内 API 令牌（`POST /api/token/`），若接口未直接返回令牌对象则回查列表补全
@@ -1515,7 +1618,7 @@ impl ZhudongClient {
         auth: &ZhudongAuth,
         input: &ZhudongCreateTokenInput,
         quota_per_unit: i64,
-    ) -> Result<(ZhudongToken, Option<String>), String> {
+    ) -> Result<(ZhudongToken, CookieDeltas), String> {
         let name = input.name.trim();
         if name.is_empty() {
             return Err("令牌名称不能为空".to_string());
@@ -1559,26 +1662,22 @@ impl ZhudongClient {
         )
         .await?;
         let (status, headers, body) = read_response_text(resp).await?;
-        let mut refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
+        let mut cookie_deltas = extract_deltas_for_auth(auth, &headers);
         let json = parse_json_body(status, &body, "POST /api/token/", &active_secrets)?;
         check_new_api_envelope(status, &json, "POST /api/token/", &active_secrets)?;
 
         if let Some(data) = json.get("data").filter(|d| d.is_object()) {
             let token = parse_token_item(data, quota_per_unit);
             if !token.key.is_empty() && !is_masked_api_key(&token.key) {
-                return Ok((token, refreshed_cookie));
+                return Ok((token, cookie_deltas));
             }
         }
 
         // new-api 标准实现 POST /api/token/ 成功时常返回 data: null，立即回查首屏列表取回最新创建项
-        let next_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
-        let (list, cookie2) =
+        let next_auth = with_applied_cookie_deltas(auth, &cookie_deltas);
+        let (list, deltas2) =
             Self::list_tokens(base_url, &next_auth, 1, 50, quota_per_unit).await?;
-        if cookie2.is_some() {
-            refreshed_cookie = cookie2;
-        }
+        cookie_deltas.extend(deltas2);
         let mut matched = list
             .items
             .into_iter()
@@ -1586,15 +1685,13 @@ impl ZhudongClient {
             .max_by_key(|t| (t.created_time, t.id))
             .ok_or_else(|| "令牌已创建，但回查令牌列表未找到新建条目，请刷新重试".to_string())?;
         if matched.id > 0 && is_masked_api_key(&matched.key) {
-            let key_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
-            let (full_key, cookie3) = Self::get_token_key(base_url, &key_auth, matched.id).await?;
-            if cookie3.is_some() {
-                refreshed_cookie = cookie3;
-            }
+            let key_auth = with_applied_cookie_deltas(auth, &cookie_deltas);
+            let (full_key, deltas3) = Self::get_token_key(base_url, &key_auth, matched.id).await?;
+            cookie_deltas.extend(deltas3);
             matched.masked_key = mask_secret(&full_key);
             matched.key = full_key;
         }
-        Ok((matched, refreshed_cookie))
+        Ok((matched, cookie_deltas))
     }
 
     /// 删除站内令牌（`DELETE /api/token/{id}`）
@@ -1602,7 +1699,7 @@ impl ZhudongClient {
         base_url: &str,
         auth: &ZhudongAuth,
         id: i64,
-    ) -> Result<(bool, Option<String>), String> {
+    ) -> Result<(bool, CookieDeltas), String> {
         if id <= 0 {
             return Err("无效的令牌 ID".to_string());
         }
@@ -1617,12 +1714,10 @@ impl ZhudongClient {
         )
         .await?;
         let (status, headers, body) = read_response_text(resp).await?;
-        let refreshed_cookie = auth
-            .current_cookie()
-            .and_then(|c| merge_set_cookies(c, &headers));
+        let cookie_deltas = extract_deltas_for_auth(auth, &headers);
         let json = parse_json_body(status, &body, "DELETE /api/token", &active_secrets)?;
         check_new_api_envelope(status, &json, "DELETE /api/token", &active_secrets)?;
-        Ok((true, refreshed_cookie))
+        Ok((true, cookie_deltas))
     }
 
     /// 拉取站内调用账单日志（`GET /api/log/self`，1-based 分页），并发拉取所选区间汇总统计
@@ -1631,7 +1726,7 @@ impl ZhudongClient {
         auth: &ZhudongAuth,
         query: &ZhudongLogsQuery,
         quota_per_unit: i64,
-    ) -> Result<(ZhudongLogsPage, Option<String>), String> {
+    ) -> Result<(ZhudongLogsPage, CookieDeltas), String> {
         let page = normalize_page_number(query.page);
         let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
         let url_str = build_logs_url(base_url, query, page, page_size)?;
@@ -1647,12 +1742,10 @@ impl ZhudongClient {
             )
             .await?;
             let (status, headers, body) = read_response_text(resp).await?;
-            let refreshed_cookie = auth
-                .current_cookie()
-                .and_then(|c| merge_set_cookies(c, &headers));
+            let cookie_deltas = extract_deltas_for_auth(auth, &headers);
             let json = parse_json_body(status, &body, "/api/log/self", &active_secrets)?;
             check_new_api_envelope(status, &json, "/api/log/self", &active_secrets)?;
-            Ok::<(Value, Option<String>), String>((json, refreshed_cookie))
+            Ok::<(Value, CookieDeltas), String>((json, cookie_deltas))
         };
 
         let (logs_res, stat_cny, data_tokens) = tokio::join!(
@@ -1660,7 +1753,7 @@ impl ZhudongClient {
             fetch_logs_stat(base_url, auth, query, quota_per_unit),
             fetch_data_self_tokens(base_url, auth, query),
         );
-        let (json, refreshed_cookie) = logs_res?;
+        let (json, cookie_deltas) = logs_res?;
 
         let data = json.get("data").unwrap_or(&Value::Null);
         let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
@@ -1716,7 +1809,7 @@ impl ZhudongClient {
                 page_size: resp_size,
                 summary,
             },
-            refreshed_cookie,
+            cookie_deltas,
         ))
     }
 
@@ -1726,7 +1819,7 @@ impl ZhudongClient {
         auth: &ZhudongAuth,
         key: &str,
         quota_per_unit: i64,
-    ) -> Result<(ZhudongTopupResult, Option<String>), String> {
+    ) -> Result<(ZhudongTopupResult, CookieDeltas), String> {
         let key = key.trim();
         if key.is_empty() {
             return Err("请输入兑换码".to_string());
@@ -1751,7 +1844,7 @@ impl ZhudongClient {
         )
         .await?;
         let (status, headers, body) = read_response_text(resp).await?;
-        parse_redeem_response(status, &headers, &body, auth, key, quota_per_unit)
+        parse_redeem_response_with_deltas(status, &headers, &body, auth, key, quota_per_unit)
     }
 
     /// 探测 API Key 有效性、可用模型列表、延迟及额度（`/v1/models` + `/v1/dashboard/billing/*`）
@@ -1817,6 +1910,8 @@ impl ZhudongClient {
                             models: Vec::new(),
                             latency_ms,
                             message: format!("读取模型探测响应失败: {safe_err}"),
+                            network_error: true,
+                            billing_available: false,
                         });
                     }
                 }
@@ -1836,6 +1931,8 @@ impl ZhudongClient {
                     models: Vec::new(),
                     latency_ms,
                     message,
+                    network_error: true,
+                    billing_available: false,
                 });
             }
         };
@@ -1846,21 +1943,21 @@ impl ZhudongClient {
         //      若两者均失败则跳过 usage。
         let sub_url = format!("{base}/v1/dashboard/billing/subscription");
         let usage_url = format!("{base}/v1/dashboard/billing/usage");
-        let (hard_limit_usd, used_usd) = if valid {
+        let (hard_limit_usd, used_usd, billing_available) = if valid {
             let (sub_limit, usage) = tokio::join!(
                 fetch_probe_subscription(&working_client, &sub_url, &bearer),
                 fetch_probe_usage(&working_client, &usage_url, &bearer)
             );
-            (sub_limit.unwrap_or(0.0), usage)
+            (sub_limit.unwrap_or(0.0), usage, sub_limit.is_some())
         } else if let Some(limit) =
             fetch_probe_subscription(&working_client, &sub_url, &bearer).await
         {
             valid = true;
             status_msg = "密钥已通过额度接口验证".to_string();
             let usage = fetch_probe_usage(&working_client, &usage_url, &bearer).await;
-            (limit, usage)
+            (limit, usage, true)
         } else {
-            (0.0, 0.0)
+            (0.0, 0.0, false)
         };
 
         let remaining_usd = ((hard_limit_usd - used_usd).max(0.0) * 10_000.0).round() / 10_000.0;
@@ -1874,6 +1971,8 @@ impl ZhudongClient {
             models,
             latency_ms,
             message: status_msg,
+            network_error: false,
+            billing_available,
         })
     }
 
@@ -1902,11 +2001,11 @@ impl ZhudongClient {
     }
 
     /// 鉴权版定价拉取：若任一鉴权接口返回 HTTP 401，返回错误供 `with_account_auth` 自动刷新 Bearer JWT 并重试一次，
-    /// 同时透传响应中的 `Set-Cookie` 以便轮换持久化。
+    /// 同时透传响应中的 `Set-Cookie` 增量以便轮换持久化。
     pub async fn fetch_pricing_authenticated(
         base_url: &str,
         auth: &ZhudongAuth,
-    ) -> Result<(ZhudongPricingSnapshot, Option<String>), String> {
+    ) -> Result<(ZhudongPricingSnapshot, CookieDeltas), String> {
         let base = base_url.trim_end_matches('/');
         let pricing_url = format!("{base}/api/pricing");
         let groups_url = format!("{base}/api/user/self/groups");
@@ -1922,34 +2021,37 @@ impl ZhudongClient {
             return Err("获取定价与分组信息鉴权失败 (HTTP 401)".to_string());
         }
 
-        let refreshed_cookie = live_pricing
-            .refreshed_cookie
-            .or(usable_groups.refreshed_cookie)
-            .or(user_models.refreshed_cookie);
+        let mut cookie_deltas = live_pricing.cookie_deltas;
+        cookie_deltas.extend(usable_groups.cookie_deltas);
+        cookie_deltas.extend(user_models.cookie_deltas);
         let snapshot = merge_pricing_snapshot(
             live_pricing.data.as_ref(),
             usable_groups.data.as_ref(),
             &user_models.data,
         );
-        Ok((snapshot, refreshed_cookie))
+        Ok((snapshot, cookie_deltas))
     }
 }
 
-fn with_updated_cookie(auth: &ZhudongAuth, refreshed_cookie: Option<&str>) -> ZhudongAuth {
-    match (auth, refreshed_cookie) {
-        (
+fn with_applied_cookie_deltas(
+    auth: &ZhudongAuth,
+    deltas: &[(String, Option<String>)],
+) -> ZhudongAuth {
+    match auth {
+        ZhudongAuth::WebSession {
+            cookie,
+            access_token,
+            user_id,
+        } => {
+            let next_cookie =
+                apply_cookie_deltas(cookie, deltas, false).unwrap_or_else(|| cookie.clone());
             ZhudongAuth::WebSession {
-                access_token,
-                user_id,
-                ..
-            },
-            Some(new_cookie),
-        ) => ZhudongAuth::WebSession {
-            cookie: new_cookie.to_string(),
-            access_token: access_token.clone(),
-            user_id: *user_id,
-        },
-        _ => auth.clone(),
+                cookie: next_cookie,
+                access_token: access_token.clone(),
+                user_id: *user_id,
+            }
+        }
+        ZhudongAuth::AccessToken { .. } => auth.clone(),
     }
 }
 
@@ -2379,7 +2481,7 @@ pub(crate) fn parse_probe_subscription_response(status: u16, body: &str) -> Opti
 struct SubFetchOutcome<T> {
     data: T,
     unauthorized: bool,
-    refreshed_cookie: Option<String>,
+    cookie_deltas: CookieDeltas,
 }
 
 async fn fetch_pricing_payload(
@@ -2405,37 +2507,37 @@ async fn fetch_pricing_payload(
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     let Ok((status, headers, body)) = read_response_text(resp).await else {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     if status == 401 {
         return SubFetchOutcome {
             data: None,
             unauthorized: true,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
     if !(200..300).contains(&status) {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
-    let refreshed_cookie = auth
-        .and_then(ZhudongAuth::current_cookie)
-        .and_then(|c| merge_set_cookies(c, &headers));
+    let cookie_deltas = auth
+        .map(|a| extract_deltas_for_auth(a, &headers))
+        .unwrap_or_default();
     SubFetchOutcome {
         data: serde_json::from_str::<Value>(&body).ok(),
         unauthorized: false,
-        refreshed_cookie,
+        cookie_deltas,
     }
 }
 
@@ -2447,7 +2549,7 @@ async fn fetch_usable_groups(
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     let Ok((resp, _)) = send_with_resilient_client(url, RetryPolicy::Idempotent, |client| {
@@ -2458,54 +2560,52 @@ async fn fetch_usable_groups(
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     let Ok((status, headers, body)) = read_response_text(resp).await else {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     if status == 401 {
         return SubFetchOutcome {
             data: None,
             unauthorized: true,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
     if !(200..300).contains(&status) {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     if json.get("success") == Some(&Value::Bool(false)) {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
-    let refreshed_cookie = a
-        .current_cookie()
-        .and_then(|c| merge_set_cookies(c, &headers));
+    let cookie_deltas = extract_deltas_for_auth(a, &headers);
     SubFetchOutcome {
         data: json
             .get("data")
             .and_then(Value::as_object)
             .and_then(parse_usable_groups_map),
         unauthorized: false,
-        refreshed_cookie,
+        cookie_deltas,
     }
 }
 
@@ -2514,7 +2614,7 @@ async fn fetch_user_models(url: &str, auth: Option<&ZhudongAuth>) -> SubFetchOut
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     let Ok((resp, _)) = send_with_resilient_client(url, RetryPolicy::Idempotent, |client| {
@@ -2525,47 +2625,45 @@ async fn fetch_user_models(url: &str, auth: Option<&ZhudongAuth>) -> SubFetchOut
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     let Ok((status, headers, body)) = read_response_text(resp).await else {
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     if status == 401 {
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: true,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
     if !(200..300).contains(&status) {
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     };
     if json.get("success") == Some(&Value::Bool(false)) {
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
-            refreshed_cookie: None,
+            cookie_deltas: Vec::new(),
         };
     }
-    let refreshed_cookie = a
-        .current_cookie()
-        .and_then(|c| merge_set_cookies(c, &headers));
+    let cookie_deltas = extract_deltas_for_auth(a, &headers);
     SubFetchOutcome {
         data: json
             .get("data")
@@ -2578,7 +2676,7 @@ async fn fetch_user_models(url: &str, auth: Option<&ZhudongAuth>) -> SubFetchOut
             })
             .unwrap_or_default(),
         unauthorized: false,
-        refreshed_cookie,
+        cookie_deltas,
     }
 }
 
@@ -4055,5 +4153,136 @@ mod tests {
         assert!(msg.contains("连接网关失败"), "{msg}");
         assert!(msg.contains("连接被拒绝"), "{msg}");
         assert!(!msg.contains("sk-SecretLeak999"), "{msg}");
+    }
+
+    #[test]
+    fn compact_cookie_header_preserves_refresh_and_session_when_cf_cookies_exceed_budget() {
+        let cookies = vec![
+            ("__cf_bm".to_string(), "b".repeat(1200)),
+            ("auth_tracking_blob".to_string(), "a".repeat(900)),
+            ("cf_clearance".to_string(), "c".repeat(1800)),
+            ("new_api_has_session".to_string(), "1".to_string()),
+            (
+                "new_api_refresh".to_string(),
+                "rt_must_never_evict_123456".to_string(),
+            ),
+            ("session".to_string(), "sess_must_never_evict".to_string()),
+            ("theme".to_string(), "dark".to_string()),
+        ];
+
+        let compacted = compact_cookie_header(&cookies, MAX_STORED_COOKIE_BYTES);
+        assert!(compacted.len() <= MAX_STORED_COOKIE_BYTES);
+        assert!(
+            compacted.contains("new_api_refresh=rt_must_never_evict_123456"),
+            "{compacted}"
+        );
+        assert!(
+            compacted.contains("session=sess_must_never_evict"),
+            "{compacted}"
+        );
+        assert!(compacted.contains("cf_clearance="), "{compacted}");
+        assert!(compacted.contains("new_api_has_session=1"), "{compacted}");
+        assert!(HeaderValue::from_str(&compacted).is_ok());
+
+        // Even when cf_clearance + __cf_bm alone exceed 2400B, Tier 0 still wins
+        let oversized_cf = vec![
+            ("__cf_bm".to_string(), "b".repeat(1500)),
+            ("cf_clearance".to_string(), "c".repeat(2350)),
+            ("new_api_has_session".to_string(), "1".to_string()),
+            ("new_api_refresh".to_string(), "rt_tier0_token".to_string()),
+            ("session".to_string(), "sess_tier0_token".to_string()),
+        ];
+        let compacted2 = compact_cookie_header(&oversized_cf, MAX_STORED_COOKIE_BYTES);
+        assert!(compacted2.len() <= MAX_STORED_COOKIE_BYTES);
+        assert!(
+            compacted2.contains("new_api_refresh=rt_tier0_token"),
+            "{compacted2}"
+        );
+        assert!(
+            compacted2.contains("session=sess_tier0_token"),
+            "{compacted2}"
+        );
+        assert!(compacted2.contains("new_api_has_session=1"), "{compacted2}");
+    }
+
+    #[test]
+    fn extract_and_apply_cookie_deltas_protects_new_api_refresh_for_non_refresh_endpoints() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("new_api_refresh=stale_v1; Path=/api/user/auth; HttpOnly"),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("New_Api_Refresh=; Path=/api/user/auth; Max-Age=0"),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__cf_bm=fresh_bm_val; Path=/"),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("session=rotated_legacy_sess; Path=/"),
+        );
+
+        let deltas = extract_set_cookie_deltas(&headers);
+        let merged = apply_cookie_deltas(
+            "new_api_refresh=rotated_v2; cf_clearance=cf_ok; session=old_sess",
+            &deltas,
+            false,
+        )
+        .expect("non-refresh deltas should still merge non-refresh cookies");
+        let parsed = parse_cookie_header(&merged);
+        assert_eq!(
+            parsed.get("new_api_refresh").map(String::as_str),
+            Some("rotated_v2")
+        );
+        assert_eq!(
+            parsed.get("__cf_bm").map(String::as_str),
+            Some("fresh_bm_val")
+        );
+        assert_eq!(
+            parsed.get("session").map(String::as_str),
+            Some("rotated_legacy_sess")
+        );
+        assert_eq!(
+            parsed.get("cf_clearance").map(String::as_str),
+            Some("cf_ok")
+        );
+
+        // Refresh endpoint (allow_refresh_rotation = true) can rotate new_api_refresh
+        let mut rot_headers = HeaderMap::new();
+        rot_headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("new_api_refresh=rotated_v3; Path=/api/user/auth; HttpOnly"),
+        );
+        let rot_deltas = extract_set_cookie_deltas(&rot_headers);
+        let rotated = apply_cookie_deltas("new_api_refresh=rotated_v2", &rot_deltas, true)
+            .expect("refresh rotation should update new_api_refresh");
+        assert_eq!(rotated, "new_api_refresh=rotated_v3");
+    }
+
+    #[test]
+    fn push_cookie_secrets_extracts_individual_cookie_values_for_redaction() {
+        let cookie = "new_api_refresh=secret_refresh_value_999; short=abc; cf_clearance=secret_cf_clearance_888";
+        let mut secrets = Vec::new();
+        push_cookie_secrets(cookie, &mut secrets);
+        assert!(secrets.contains(&cookie));
+        assert!(secrets.contains(&"secret_refresh_value_999"));
+        assert!(secrets.contains(&"secret_cf_clearance_888"));
+        assert!(!secrets.contains(&"abc"));
+
+        let sanitized = sanitize_upstream_text(
+            "proxy failed echoing secret_refresh_value_999 and secret_cf_clearance_888",
+            &secrets,
+        );
+        assert!(
+            !sanitized.contains("secret_refresh_value_999"),
+            "{sanitized}"
+        );
+        assert!(
+            !sanitized.contains("secret_cf_clearance_888"),
+            "{sanitized}"
+        );
     }
 }

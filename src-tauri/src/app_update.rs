@@ -166,18 +166,47 @@ pub fn begin_install() -> Option<InstallGuard> {
     }
 }
 
+fn resolve_updater_proxy_url(raw: Option<&str>) -> Option<url::Url> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => match parsed.scheme() {
+            "http" | "https" => Some(parsed),
+            scheme => {
+                log::warn!(
+                    "应用更新器暂不支持 {scheme} 协议代理（{}），将回退默认网络路径",
+                    crate::proxy::http_client::mask_url(trimmed)
+                );
+                None
+            }
+        },
+        Err(err) => {
+            log::warn!(
+                "解析应用更新器代理地址失败（{}）: {err}",
+                crate::proxy::http_client::mask_url(trimmed)
+            );
+            None
+        }
+    }
+}
+
 pub fn build_updater(app: &AppHandle) -> Result<Updater, String> {
     if !plugin_initialized() {
         return Err("更新器插件未初始化".to_string());
     }
-    let builder = app.updater_builder();
+    let mut builder = app.updater_builder();
+    let current_proxy = crate::proxy::http_client::get_current_proxy_url();
+    if let Some(parsed_url) = resolve_updater_proxy_url(current_proxy.as_deref()) {
+        builder = builder.proxy(parsed_url);
+    }
     // Windows 上 updater 以 `msiexec /passive /promptrestart` 安装 MSI。passive 没有模态框、
     // 未指定重启选项时，安装目录里有文件被占用，Windows Installer 会不经确认直接重启系统
     // （#8534）。`/promptrestart` 只对应 REBOOTPROMPT，挡不住这一点，因此显式追加
     // REBOOT=ReallySuppress（即 `/norestart`）。旧版本的 updater 不带这个参数，
     // 由 MSI 模板自身的 REBOOT 属性兜底。
     #[cfg(target_os = "windows")]
-    let builder = builder.installer_arg("REBOOT=ReallySuppress");
+    {
+        builder = builder.installer_arg("REBOOT=ReallySuppress");
+    }
     builder
         .build()
         .map_err(|e| format!("初始化更新器失败: {e}"))
@@ -309,5 +338,26 @@ mod tests {
         assert!(plugin_initialized());
         // 还原全局标志，避免影响同进程其它单测
         PLUGIN_INITIALIZED.store(prev, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn resolve_updater_proxy_url_accepts_http_https_and_skips_socks() {
+        assert_eq!(
+            resolve_updater_proxy_url(Some("http://127.0.0.1:7890"))
+                .map(|u| u.as_str().to_string())
+                .as_deref(),
+            Some("http://127.0.0.1:7890/")
+        );
+        assert_eq!(
+            resolve_updater_proxy_url(Some("https://proxy.example.com:8443"))
+                .map(|u| u.as_str().to_string())
+                .as_deref(),
+            Some("https://proxy.example.com:8443/")
+        );
+        assert!(resolve_updater_proxy_url(Some("socks5://127.0.0.1:7891")).is_none());
+        assert!(resolve_updater_proxy_url(Some("socks5h://127.0.0.1:7891")).is_none());
+        assert!(resolve_updater_proxy_url(Some("   ")).is_none());
+        assert!(resolve_updater_proxy_url(None).is_none());
+        assert!(resolve_updater_proxy_url(Some("not-a-valid-url")).is_none());
     }
 }

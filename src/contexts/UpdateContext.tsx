@@ -184,6 +184,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         } else {
           setHasUpdate(false);
           setUpdateInfo(null);
+          setReadyUpdate(null);
           setIsDismissed(false);
           return false; // 已是最新
         }
@@ -295,6 +296,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         if (!installed) {
           setHasUpdate(false);
           setUpdateInfo(null);
+          setReadyUpdate(null);
           setIsDismissed(false);
           await refreshAutoUpdate();
         }

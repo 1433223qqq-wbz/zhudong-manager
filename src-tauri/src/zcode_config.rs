@@ -304,7 +304,7 @@ struct LockMetadata {
 /// 镜像 ZCode parseLockMetadata：只有 `{"pid", "createdAt"}` 对象才有 owner
 /// 语义；裸数字（旧版单文件锁）、空串等一律视为 ownerless，交给宽限期回收。
 fn parse_lock_metadata(raw: &str, observed_at_ms: u64) -> LockMetadata {
-    let parsed = match serde_json::from_str::<Value>(raw) {
+    let parsed = match serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
         Ok(Value::Object(object)) => object,
         _ => {
             return LockMetadata {
@@ -650,7 +650,7 @@ pub fn read_zcode_provider_config() -> Result<Value, AppError> {
     }
 
     let content = std::fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
-    serde_json::from_str(&content).map_err(|e| {
+    serde_json::from_str(content.trim_start_matches('\u{feff}')).map_err(|e| {
         AppError::Config(format!(
             "Failed to parse ZCode provider config: {}: {e}",
             path.display()
@@ -1265,7 +1265,7 @@ pub fn read_zcode_cli_config() -> Result<Value, AppError> {
     }
 
     let content = std::fs::read_to_string(&path).map_err(|e| AppError::io(&path, e))?;
-    serde_json::from_str(&content).map_err(|e| {
+    serde_json::from_str(content.trim_start_matches('\u{feff}')).map_err(|e| {
         AppError::Config(format!(
             "Failed to parse ZCode CLI config: {}: {e}",
             path.display()

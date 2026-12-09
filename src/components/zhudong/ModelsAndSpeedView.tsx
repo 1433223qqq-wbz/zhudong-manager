@@ -112,6 +112,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     modelCount?: number;
     checkedAt: string;
   } | null>(null);
+  const [isTestingSpeed, setIsTestingSpeed] = useState(false);
   const mountedRef = useRef(true);
   const speedTestingRef = useRef(false);
   const speedTestRunIdRef = useRef(0);
@@ -130,6 +131,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   useEffect(() => {
     speedTestRunIdRef.current += 1;
     speedTestingRef.current = false;
+    setIsTestingSpeed(false);
     setSpeedResult(null);
   }, [
     session?.authenticated,
@@ -383,6 +385,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     if (speedTestingRef.current) return;
     const runId = ++speedTestRunIdRef.current;
     speedTestingRef.current = true;
+    setIsTestingSpeed(true);
     try {
       const enabledTokens = (tokensQuery.data?.items ?? []).filter(
         (t) => t.status === 1 && Boolean(t.key),
@@ -502,11 +505,15 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     } finally {
       if (speedTestRunIdRef.current === runId) {
         speedTestingRef.current = false;
+        if (mountedRef.current) {
+          setIsTestingSpeed(false);
+        }
       }
     }
   };
 
-  const testingSpeed = siteStatusQuery.isFetching || probeMutation.isPending;
+  const testingSpeed =
+    isTestingSpeed || siteStatusQuery.isFetching || probeMutation.isPending;
   const effectiveReachable = speedResult
     ? speedResult.reachable
     : siteStatusQuery.data?.reachable;

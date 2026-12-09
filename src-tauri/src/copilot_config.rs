@@ -145,11 +145,12 @@ pub(crate) fn read_json_document(path: &Path) -> Result<Option<Value>, AppError>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(AppError::io(path, e)),
     };
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Ok(Some(json!({})));
     }
-    let value: Value = serde_json::from_str(&text)
-        .or_else(|_| json5::from_str(&text))
+    let value: Value = serde_json::from_str(text)
+        .or_else(|_| json5::from_str(text))
         .map_err(|e| {
             AppError::Config(format!("Invalid Copilot CLI JSON {}: {e}", path.display()))
         })?;
@@ -822,6 +823,7 @@ fn parse_providers(path: &Path, raw: Option<&[u8]>) -> Result<Value, AppError> {
             format!("{} is not valid UTF-8: {e}", path.display()),
         )
     })?;
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Ok(json!({}));
     }

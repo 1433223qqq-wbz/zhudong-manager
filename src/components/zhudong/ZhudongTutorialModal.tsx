@@ -37,6 +37,7 @@ export function ZhudongTutorialModal({
   useEffect(() => {
     if (!open) {
       pendingSeekRef.current = null;
+      setActiveIndex(0);
       const el = videoRef.current;
       if (el) {
         try {
@@ -62,8 +63,12 @@ export function ZhudongTutorialModal({
 
   const handleJumpChapter = (index: number, timeSec: number) => {
     setActiveIndex(index);
-    setLoadError(false);
     pendingSeekRef.current = timeSec;
+    if (loadError) {
+      setLoadError(false);
+      setReloadNonce((n) => n + 1);
+      return;
+    }
     const el = videoRef.current;
     if (!el) return;
 
@@ -82,7 +87,12 @@ export function ZhudongTutorialModal({
     if (el.readyState >= 1) {
       pendingSeekRef.current = null;
       seekAndPlay();
-    } else {
+    } else if (
+      !(
+        el.readyState === 0 &&
+        el.networkState === HTMLMediaElement.NETWORK_LOADING
+      )
+    ) {
       el.load();
     }
   };

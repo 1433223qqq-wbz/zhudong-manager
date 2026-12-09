@@ -3043,7 +3043,7 @@
   },
   "dbUpgrade": {
     "title": "데이터베이스 버전이 너무 최신입니다.",
-    "description": "이 데이터베이스는 현재 앱보다 새로운 버전의 CC Switch에서 생성되었습니다. 계속 사용하려면 앱을 업그레이드하세요. 업그레이드해도 데이터는 삭제되지 않습니다.",
+    "description": "이 데이터베이스는 현재 앱보다 새로운 버전의 Zhudong AI Manager에서 생성되었습니다. 계속 사용하려면 앱을 업그레이드하세요. 업그레이드해도 데이터는 삭제되지 않습니다.",
     "versionInfo": "데이터베이스 v{{db}} · 앱은 v{{supported}}을(를) 지원합니다",
     "dbPath": "데이터베이스 파일",
     "checking": "사용 가능한 업데이트를 확인하는 중…",
@@ -4187,7 +4187,7 @@
     },
     "modelsDevSyncFailed": {
       "title": "모델 요금을 동기화하지 못했습니다",
-      "description": "CC Switch는 사용 비용을 계산하기 위해 주기적으로 models.dev에서 모델 요금을 가져오는데, 이번에는 실패했습니다: {{detail}}. 다른 기능에는 영향이 없습니다."
+      "description": "Zhudong AI Manager는 사용 비용을 계산하기 위해 주기적으로 models.dev에서 모델 요금을 가져오는데, 이번에는 실패했습니다: {{detail}}. 다른 기능에는 영향이 없습니다."
     },
     "networkError": "서버에 연결할 수 없습니다",
     "mute": "다시 표시 안 함",
@@ -5708,8 +5708,8 @@
     "toggleHelp": "새 버전을 백그라운드에서 다운로드한 뒤 설치 여부를 묻습니다. 사용자가 확인하기 전에는 설치하지 않습니다.",
     "unsupported": "포터블 버전과 Linux deb / rpm 패키지에서는 사용할 수 없습니다",
     "readyTitle": "새 버전 v{{version}} 다운로드가 완료되었습니다",
-    "readyBody": "지금 설치할까요? CC Switch가 다시 시작됩니다.",
-    "readyBodyRouting": "지금 설치할까요? CC Switch가 다시 시작되며, 로컬 라우팅을 거쳐 진행 중인 요청이 중단됩니다.",
+    "readyBody": "지금 설치할까요? Zhudong AI Manager가 다시 시작됩니다.",
+    "readyBodyRouting": "지금 설치할까요? Zhudong AI Manager가 다시 시작되며, 로컬 라우팅을 거쳐 진행 중인 요청이 중단됩니다.",
     "later": "나중에",
     "installNow": "설치 후 다시 시작",
     "installFailed": "업데이트 설치에 실패했습니다",

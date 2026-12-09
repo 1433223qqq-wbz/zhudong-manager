@@ -44,10 +44,10 @@ import {
   useZhudongDesktopClients,
   useZhudongDesktopInstaller,
   useZhudongEvents,
+  useZhudongQuickKeyBilling,
   useZhudongRefreshProfile,
   useZhudongRestartAndOpenApp,
   useZhudongSession,
-  useZhudongTokens,
 } from "@/hooks/useZhudong";
 import { useTheme } from "@/components/theme-provider";
 import { SkillsIcon } from "@/components/BrandIcons";
@@ -153,6 +153,7 @@ const DESKTOP_INSTALLER_LABELS = {
   toggleMoreToolsShow: "展开更多开发者工具（终端命令版）",
   toggleMoreToolsHide: "收起开发者工具（终端命令版）",
   moreToolsHint: "普通用户只需安装上方桌面客户端，无需关注下方命令行工具",
+  desktopClientsRefreshed: "已刷新桌面客户端安装状态（当前尚未安装命令行工具）",
   workbuddyDesc: "腾讯官方桌面端 AI 办公与代码助手，支持多模型自由切换",
   dshCardName: "DeepSeek 官方桌面端",
   dshDesc: "DeepSeek 官方原版桌面客户端，开箱即用支持诛冬低倍率线路",
@@ -444,27 +445,38 @@ export function ZhudongShell({
   const session = sessionQuery.data;
   const isApiKeyMode =
     Boolean(session?.authenticated) && session?.authMode === "api_key";
-  const quickKeyTokensQuery = useZhudongTokens({
-    page: 1,
-    size: 100,
-    enabled: isApiKeyMode,
-  });
-  const quickKeyToken = isApiKeyMode
-    ? quickKeyTokensQuery.data?.items[0]
-    : undefined;
+  const quickKeyBillingQuery = useZhudongQuickKeyBilling(isApiKeyMode);
+  const quickKeyBilling = isApiKeyMode ? quickKeyBillingQuery.data : undefined;
+  const quickKeyBillingOffline =
+    isApiKeyMode &&
+    !quickKeyBillingQuery.isLoading &&
+    (quickKeyBillingQuery.isError ||
+      !quickKeyBilling ||
+      Boolean(quickKeyBilling.networkError) ||
+      (!quickKeyBilling.billingAvailable && !quickKeyBilling.valid));
   const balanceCny = getSessionBalanceCny(session);
   const sidebarBalanceText =
     balanceCny !== null
       ? formatCny(balanceCny, 2)
       : isApiKeyMode
-        ? quickKeyTokensQuery.isLoading
+        ? quickKeyBillingQuery.isLoading
           ? "检测中..."
-          : quickKeyToken
-            ? quickKeyToken.unlimitedQuota
-              ? "无限额度"
-              : formatCny(quickKeyToken.remainCny, 2)
-            : "单 Key"
+          : quickKeyBillingOffline
+            ? "离线/待探测"
+            : quickKeyBilling?.billingAvailable === false
+              ? "待联网检测"
+              : quickKeyBilling &&
+                  (quickKeyBilling.hardLimitUsd >= 100_000_000 ||
+                    quickKeyBilling.hardLimitUsd <= 0)
+                ? "无限额度"
+                : quickKeyBilling
+                  ? formatCny(quickKeyBilling.remainingUsd, 2)
+                  : "离线/待探测"
         : "—";
+  const sidebarBalanceTitle =
+    quickKeyBillingOffline || quickKeyBilling?.billingAvailable === false
+      ? quickKeyBilling?.message || "暂未获取到密钥实时额度，点击右上角刷新重试"
+      : undefined;
 
   useEffect(() => {
     try {
@@ -694,7 +706,10 @@ export function ZhudongShell({
                   <div className="text-[10.5px] text-fg-3">
                     {isApiKeyMode ? "密钥额度" : "可用余额"}
                   </div>
-                  <div className="font-mono text-[15px] font-bold tabular-nums text-fg-1">
+                  <div
+                    className="font-mono text-[15px] font-bold tabular-nums text-fg-1"
+                    title={sidebarBalanceTitle}
+                  >
                     {sidebarBalanceText}
                   </div>
                 </div>

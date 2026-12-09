@@ -490,17 +490,26 @@ export function UsageCenterView({
                     <div
                       className={cn(
                         "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
-                        isTransitioningRange && "opacity-60",
+                        !logsQuery.isError &&
+                          isTransitioningRange &&
+                          "opacity-60",
                       )}
                     >
-                      {formatCny(displayCny, 4)}
+                      {logsQuery.isError ? "—" : formatCny(displayCny, 4)}
                     </div>
-                    <div className="mt-1 text-[11px] text-fg-3">
-                      {isInitialLoading
-                        ? "统计加载中..."
-                        : hasPeriodCny
-                          ? "全区间汇总"
-                          : "当前页合计"}
+                    <div
+                      className={cn(
+                        "mt-1 text-[11px]",
+                        logsQuery.isError ? "text-danger-text" : "text-fg-3",
+                      )}
+                    >
+                      {logsQuery.isError
+                        ? "拉取失败"
+                        : isInitialLoading
+                          ? "统计加载中..."
+                          : hasPeriodCny
+                            ? "全区间汇总"
+                            : "当前页合计"}
                     </div>
                   </div>
                   <div className="zd-card rounded-panel p-4">
@@ -508,7 +517,16 @@ export function UsageCenterView({
                       <Cpu className="h-3.5 w-3.5 text-action-text" />
                       {activeWindow.rangePrefix}总 Token
                     </div>
-                    {hasMultiPagePeriodTokens ? (
+                    {logsQuery.isError ? (
+                      <>
+                        <div className="mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1">
+                          —
+                        </div>
+                        <div className="mt-1 text-[11px] text-danger-text">
+                          拉取失败
+                        </div>
+                      </>
+                    ) : hasMultiPagePeriodTokens ? (
                       <>
                         <div
                           className={cn(
@@ -555,13 +573,24 @@ export function UsageCenterView({
                     <div
                       className={cn(
                         "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
-                        isTransitioningRange && "opacity-60",
+                        !logsQuery.isError &&
+                          isTransitioningRange &&
+                          "opacity-60",
                       )}
                     >
-                      {total.toLocaleString()}
+                      {logsQuery.isError ? "—" : total.toLocaleString()}
                     </div>
-                    <div className="mt-1 font-mono text-[11px] tabular-nums text-fg-3">
-                      {activeWindow.windowCaption}
+                    <div
+                      className={cn(
+                        "mt-1 text-[11px] tabular-nums",
+                        logsQuery.isError
+                          ? "text-danger-text"
+                          : "font-mono text-fg-3",
+                      )}
+                    >
+                      {logsQuery.isError
+                        ? "拉取失败"
+                        : activeWindow.windowCaption}
                     </div>
                   </div>
                 </div>

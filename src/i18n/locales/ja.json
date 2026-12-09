@@ -3043,7 +3043,7 @@
   },
   "dbUpgrade": {
     "title": "データベースのバージョンが新しすぎます",
-    "description": "このデータベースは新しいバージョンの CC Switch で作成されています。続行するにはアプリを更新してください。更新してもデータは削除されません。",
+    "description": "このデータベースは新しいバージョンの Zhudong AI Manager で作成されています。続行するにはアプリを更新してください。更新してもデータは削除されません。",
     "versionInfo": "データベース v{{db}} · アプリ対応 v{{supported}}",
     "dbPath": "データベースファイル",
     "checking": "利用可能な更新を確認中…",
@@ -4187,7 +4187,7 @@
     },
     "modelsDevSyncFailed": {
       "title": "モデル料金を同期できませんでした",
-      "description": "CC Switch は利用料金の計算のため、定期的に models.dev からモデル料金を取得しますが、今回は失敗しました：{{detail}}。ほかの機能には影響しません。"
+      "description": "Zhudong AI Manager は利用料金の計算のため、定期的に models.dev からモデル料金を取得しますが、今回は失敗しました：{{detail}}。ほかの機能には影響しません。"
     },
     "networkError": "サーバーに接続できませんでした",
     "mute": "今後表示しない",
@@ -5708,8 +5708,8 @@
     "toggleHelp": "新しいバージョンをバックグラウンドでダウンロードし、インストール前に確認します。確認なしにインストールすることはありません。",
     "unsupported": "ポータブル版と Linux の deb / rpm パッケージでは利用できません",
     "readyTitle": "新しいバージョン v{{version}} のダウンロードが完了しました",
-    "readyBody": "今すぐインストールしますか？CC Switch が再起動します。",
-    "readyBodyRouting": "今すぐインストールしますか？CC Switch が再起動し、ローカルルーティングを経由中のリクエストは中断されます。",
+    "readyBody": "今すぐインストールしますか？Zhudong AI Manager が再起動します。",
+    "readyBodyRouting": "今すぐインストールしますか？Zhudong AI Manager が再起動し、ローカルルーティングを経由中のリクエストは中断されます。",
     "later": "後で",
     "installNow": "インストールして再起動",
     "installFailed": "アップデートのインストールに失敗しました",

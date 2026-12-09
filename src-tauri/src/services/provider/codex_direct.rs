@@ -277,6 +277,23 @@ pub(crate) fn predicted_official_login(
     )
 }
 
+/// 解析磁盘上的 `auth.json`：容忍 UTF-8 BOM 和全空白文件（当作 `Value::Null`）；
+/// 非空但无法解析为合法 JSON 时返回解析错误，绝不静默降级为 `Value::Null` 以防误删用户登录。
+fn parse_live_auth_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<Value, AppError> {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if std::str::from_utf8(stripped).is_ok_and(|text| text.trim().is_empty()) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice::<Value>(stripped).map_err(|err| {
+        AppError::from(crate::live::patch::LiveWriteError::Parse {
+            path: path.to_path_buf(),
+            line: err.line(),
+            column: err.column(),
+            message: err.to_string(),
+        })
+    })
+}
+
 /// 按未加锁读到的内容预测这次操作对 `auth.json` 的去向，和读到的 live `auth.json`。只读。
 fn predicted_auth(
     db: &Database,
@@ -286,10 +303,12 @@ fn predicted_auth(
 ) -> Result<(AuthPlan, Option<Value>), AppError> {
     // 先按没有官方行算一遍，拿到这次对 auth.json 的去向（目录在第二遍才算）。
     let planned = plan(db, owner, target, prepared)?;
-    let live = read_current(&get_codex_auth_path())
+    let auth_path = get_codex_auth_path();
+    let live = read_current(&auth_path)
         .ok()
         .flatten()
-        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null));
+        .map(|bytes| parse_live_auth_bytes(&auth_path, &bytes))
+        .transpose()?;
     let stash = load_stash(
         &DeviceStore::for_device(),
         &planned.official_logins,
@@ -1147,7 +1166,11 @@ struct LoadedStash {
 fn load_stash(store: &DeviceStore, official_logins: &[Value], live: Option<&Value>) -> LoadedStash {
     let path = store.file(STASH_FILENAME);
     let pre = read_current(&path).ok().flatten();
-    let (stash, unreadable) = match pre.as_deref().map(serde_json::from_slice::<LoginStash>) {
+    let (stash, unreadable) = match pre
+        .as_deref()
+        .map(|bytes| bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+        .map(serde_json::from_slice::<LoginStash>)
+    {
         Some(Ok(stash)) => (stash.loaded(official_logins, live), None),
         Some(Err(err)) => {
             log::warn!("Codex 登录暂存 {} 无法解析: {err}", path.display());
@@ -1217,7 +1240,8 @@ pub(crate) fn run_with_edits(
     };
     let live_auth = auth_pre
         .as_deref()
-        .map(|bytes| serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null));
+        .map(|bytes| parse_live_auth_bytes(&auth_path, bytes))
+        .transpose()?;
     let live_is_managed = live_is_managed(prepared, live_auth.as_ref());
     let outgoing_missing = prepared
         .outgoing
@@ -1486,6 +1510,36 @@ mod tests {
             "http://10.0.0.1:54321/v1",
             "127.0.0.1",
             0
+        ));
+    }
+
+    #[test]
+    fn parse_live_auth_bytes_strips_bom_and_refuses_corrupt_json() {
+        let path = std::path::Path::new("auth.json");
+
+        let mut bom_auth = vec![0xEF, 0xBB, 0xBF];
+        bom_auth.extend_from_slice(br#"{"auth_mode":"chatgpt","tokens":{"access_token":"tok"}}"#);
+        let parsed = super::parse_live_auth_bytes(path, &bom_auth).expect("BOM auth must parse");
+        assert_eq!(parsed["auth_mode"], "chatgpt");
+        assert_eq!(parsed["tokens"]["access_token"], "tok");
+
+        assert_eq!(
+            super::parse_live_auth_bytes(path, b"").unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            super::parse_live_auth_bytes(path, b"\xEF\xBB\xBF  \r\n").unwrap(),
+            serde_json::Value::Null
+        );
+
+        let err = super::parse_live_auth_bytes(path, br#"{"auth_mode": "#)
+            .expect_err("corrupt non-empty auth.json must fail instead of falling back to Null");
+        assert!(matches!(
+            err,
+            crate::error::AppError::Localized {
+                key: "live.parse_error",
+                ..
+            }
         ));
     }
 }

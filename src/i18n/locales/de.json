@@ -3043,7 +3043,7 @@
   },
   "dbUpgrade": {
     "title": "Datenbankversion ist zu neu",
-    "description": "Diese Datenbank wurde von einer neueren Version von CC Switch erstellt. Aktualisieren Sie die App, um fortzufahren. Durch die Aktualisierung gehen keine Daten verloren.",
+    "description": "Diese Datenbank wurde von einer neueren Version von Zhudong AI Manager erstellt. Aktualisieren Sie die App, um fortzufahren. Durch die Aktualisierung gehen keine Daten verloren.",
     "versionInfo": "Datenbank v{{db}} · App unterstützt v{{supported}}",
     "dbPath": "Datenbankdatei",
     "checking": "Suche nach verfügbaren Updates …",
@@ -4187,7 +4187,7 @@
     },
     "modelsDevSyncFailed": {
       "title": "Modellpreise konnten nicht synchronisiert werden",
-      "description": "CC Switch lädt regelmäßig Modellpreise von models.dev, um Nutzungskosten zu berechnen, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter."
+      "description": "Zhudong AI Manager lädt regelmäßig Modellpreise von models.dev, um Nutzungskosten zu berechnen, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter."
     },
     "networkError": "Server nicht erreichbar",
     "mute": "Nicht mehr anzeigen",
@@ -5708,8 +5708,8 @@
     "toggleHelp": "Lädt neue Versionen im Hintergrund herunter und fragt vor der Installation nach. Ohne Ihre Bestätigung wird nichts installiert.",
     "unsupported": "Nicht verfügbar für die portable Version und Linux-deb-/rpm-Pakete",
     "readyTitle": "v{{version}} wurde heruntergeladen",
-    "readyBody": "Jetzt installieren? CC Switch wird neu gestartet.",
-    "readyBodyRouting": "Jetzt installieren? CC Switch wird neu gestartet, laufende Anfragen über das lokale Routing werden abgebrochen.",
+    "readyBody": "Jetzt installieren? Zhudong AI Manager wird neu gestartet.",
+    "readyBodyRouting": "Jetzt installieren? Zhudong AI Manager wird neu gestartet, laufende Anfragen über das lokale Routing werden abgebrochen.",
     "later": "Später",
     "installNow": "Installieren und neu starten",
     "installFailed": "Update-Installation fehlgeschlagen",

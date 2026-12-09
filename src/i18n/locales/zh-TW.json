@@ -3043,7 +3043,7 @@
   },
   "dbUpgrade": {
     "title": "資料庫版本過新",
-    "description": "目前資料庫由較新版本的 CC Switch 建立，需要升級應用後才能繼續使用。升級不會刪除你的資料。",
+    "description": "目前資料庫由較新版本的誅冬AI管家建立，需要升級應用後才能繼續使用。升級不會刪除你的資料。",
     "versionInfo": "資料庫版本 v{{db}} · 應用支援 v{{supported}}",
     "dbPath": "資料庫檔案",
     "checking": "正在檢查可用更新…",
@@ -4187,7 +4187,7 @@
     },
     "modelsDevSyncFailed": {
       "title": "同步模型定價失敗",
-      "description": "CC Switch 會定期從 models.dev 取得模型價格，用來計算用量費用，這次沒有成功：{{detail}}。不影響其他功能。"
+      "description": "誅冬AI管家會定期從 models.dev 取得模型價格，用來計算用量費用，這次沒有成功：{{detail}}。不影響其他功能。"
     },
     "networkError": "連不上伺服器",
     "mute": "不再提示",
@@ -5708,8 +5708,8 @@
     "toggleHelp": "在背景下載新版本，下載完成後詢問是否安裝，不會未經確認就安裝。",
     "unsupported": "可攜版和 Linux 的 deb / rpm 安裝套件不支援自動更新",
     "readyTitle": "新版本 v{{version}} 已下載完成",
-    "readyBody": "現在安裝嗎？CC Switch 會重新啟動。",
-    "readyBodyRouting": "現在安裝嗎？CC Switch 會重新啟動，正在經本地路由的請求會中斷。",
+    "readyBody": "現在安裝嗎？誅冬AI管家會重新啟動。",
+    "readyBodyRouting": "現在安裝嗎？誅冬AI管家會重新啟動，正在經本地路由的請求會中斷。",
     "later": "稍後",
     "installNow": "安裝並重新啟動",
     "installFailed": "安裝更新失敗",

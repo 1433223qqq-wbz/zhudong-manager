@@ -339,6 +339,10 @@ pub struct ZhudongKeyBilling {
     pub models: Vec<String>,
     pub latency_ms: u64,
     pub message: String,
+    #[serde(default)]
+    pub network_error: bool,
+    #[serde(default)]
+    pub billing_available: bool,
 }
 
 /// 单个 AI 应用的诛冬同步状态

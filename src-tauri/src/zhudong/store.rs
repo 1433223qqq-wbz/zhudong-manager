@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::sync_utils::MutexExt;
 
 use super::client::{
-    compact_cookie_str, parse_cookie_header, serialize_cookie_map, MAX_STORED_COOKIE_BYTES,
+    apply_cookie_deltas, compact_cookie_str, parse_cookie_header, serialize_cookie_map,
+    MAX_STORED_COOKIE_BYTES,
 };
 use super::types::{
     canonicalize_zhudong_base_url, is_legacy_zhudong_host, mask_secret, ZhudongSessionSnapshot,
@@ -195,6 +196,24 @@ impl ZhudongStore {
         self.to_snapshot(&data)
     }
 
+    /// 在单次持锁下原子读取 `(session_generation, snapshot, secrets)`，
+    /// 彻底消除并发登录/登出/切号时的跨代际读取撕裂（TOCTOU）。
+    pub fn snapshot_and_secrets_with_generation(
+        &self,
+        session_generation: &AtomicU64,
+    ) -> Result<(u64, ZhudongSessionSnapshot, StoredSecrets)> {
+        let _guard = self.lock.lock_recover();
+        let generation = session_generation.load(Ordering::SeqCst);
+        let data = self.read_persisted().unwrap_or_default();
+        let secrets = StoredSecrets {
+            web_cookie: self.read_secret_locked(&data, SECRET_WEB_COOKIE)?,
+            access_token: self.read_secret_locked(&data, SECRET_ACCESS_TOKEN)?,
+            quick_api_key: self.read_secret_locked(&data, SECRET_QUICK_API_KEY)?,
+        };
+        let snapshot = Self::to_snapshot_with_secrets(&data, &secrets);
+        Ok((generation, snapshot, secrets))
+    }
+
     /// 读取当前 base_url 和 quota_per_unit
     pub fn base_url_and_unit(&self) -> (String, i64) {
         let _guard = self.lock.lock_recover();
@@ -273,7 +292,7 @@ impl ZhudongStore {
     }
 
     /// 在持锁状态下校验轮询代际号后再保存网页会话，彻底消除与显式登录/登出的 TOCTOU 竞态。
-    /// 若代际号已变更则不写盘直接返回 `Ok(None)`；写入成功后递增会话代际号防止旧会话 Cookie 回写覆盖。
+    /// 若代际号已变更则不写盘直接返回 `Ok(None)`；仅在写盘成功后原子递增会话代际号并返回新代际号。
     #[allow(clippy::too_many_arguments)]
     pub fn save_web_session_if_current(
         &self,
@@ -285,14 +304,17 @@ impl ZhudongStore {
         cookie: &str,
         access_token: Option<&str>,
         user: ZhudongUserProfile,
-    ) -> Result<Option<ZhudongSessionSnapshot>> {
+    ) -> Result<Option<(ZhudongSessionSnapshot, u64)>> {
         let _guard = self.lock.lock_recover();
         if generation_counter.load(Ordering::SeqCst) != expected_generation {
             return Ok(None);
         }
-        session_generation.fetch_add(1, Ordering::SeqCst);
-        self.save_web_session_locked(base_url, quota_per_unit, cookie, access_token, user)
-            .map(Some)
+        let snapshot =
+            self.save_web_session_locked(base_url, quota_per_unit, cookie, access_token, user)?;
+        let committed_generation = session_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        Ok(Some((snapshot, committed_generation)))
     }
 
     fn save_web_session_locked(
@@ -326,8 +348,42 @@ impl ZhudongStore {
         Ok(self.to_snapshot(&data))
     }
 
+    /// 在持锁状态下基于 Keychain 当前最新 `SECRET_WEB_COOKIE` 原子合并 `Set-Cookie` 增量：
+    /// - 校验会话代际号与当前模式仍为 `web_session`，防止登出后旧请求回写复活 Cookie；
+    /// - 仅当 `allow_refresh_rotation == true`（经 `web_refresh_lock` 串行化的刷新接口）时允许修改/删除 `new_api_refresh`，
+    ///   普通接口绝不会用陈旧请求前的 `new_api_refresh` 覆盖已轮换的新刷新令牌。
+    pub fn merge_web_cookie_deltas(
+        &self,
+        session_generation: &AtomicU64,
+        expected_generation: u64,
+        deltas: &[(String, Option<String>)],
+        allow_refresh_rotation: bool,
+    ) -> Result<Option<String>> {
+        if deltas.is_empty() {
+            return Ok(None);
+        }
+        let _guard = self.lock.lock_recover();
+        if session_generation.load(Ordering::SeqCst) != expected_generation {
+            return Ok(None);
+        }
+        let mut data = self.read_persisted().unwrap_or_default();
+        if data.auth_mode.as_deref() != Some(AUTH_MODE_WEB_SESSION) {
+            return Ok(None);
+        }
+        let current = self
+            .read_secret_locked(&data, SECRET_WEB_COOKIE)?
+            .unwrap_or_default();
+        let Some(merged) = apply_cookie_deltas(&current, deltas, allow_refresh_rotation) else {
+            return Ok(None);
+        };
+        self.write_secret_locked(&mut data, SECRET_WEB_COOKIE, &merged)?;
+        self.write_persisted(&data)?;
+        Ok(Some(merged))
+    }
+
     /// 仅刷新保存的网页 Cookie（当服务端返回新的 Set-Cookie 时经 2400B 裁剪后原地轮换）。
     /// 在持锁状态下同时校验会话代际号与当前模式仍为 `web_session`，防止登出后旧请求回写复活 Cookie。
+    #[cfg(test)]
     pub fn update_web_cookie(
         &self,
         session_generation: &AtomicU64,
@@ -348,7 +404,25 @@ impl ZhudongStore {
         Ok(true)
     }
 
-    /// 保存 Access Token 登录会话（同步清理网页 Cookie 与快速 API Key 遗留）
+    /// 保存 Access Token 登录会话（同步清理网页 Cookie 与快速 API Key 遗留），
+    /// 仅在落盘成功后于持锁状态下执行 `on_commit`（用于原子递增会话代际号并清空短期令牌缓存）。
+    pub fn save_access_token_session_with_commit(
+        &self,
+        base_url: &str,
+        quota_per_unit: i64,
+        access_token: &str,
+        user: ZhudongUserProfile,
+        on_commit: impl FnOnce(),
+    ) -> Result<ZhudongSessionSnapshot> {
+        let _guard = self.lock.lock_recover();
+        let snapshot =
+            self.save_access_token_session_locked(base_url, quota_per_unit, access_token, user)?;
+        on_commit();
+        Ok(snapshot)
+    }
+
+    /// 保存 Access Token 登录会话（测试辅助入口）
+    #[cfg(test)]
     pub fn save_access_token_session(
         &self,
         base_url: &str,
@@ -356,12 +430,17 @@ impl ZhudongStore {
         access_token: &str,
         user: ZhudongUserProfile,
     ) -> Result<ZhudongSessionSnapshot> {
-        let _guard = self.lock.lock_recover();
-        self.save_access_token_session_locked(base_url, quota_per_unit, access_token, user)
+        self.save_access_token_session_with_commit(
+            base_url,
+            quota_per_unit,
+            access_token,
+            user,
+            || {},
+        )
     }
 
-    /// 在持锁状态下校验会话代际号后再将失效网页会话提升为 Access Token 模式，并原子递增会话代际号，
-    /// 彻底消除并发刷新与登出或切换账号之间的 TOCTOU 竞态。若代际号已变更则不写盘直接返回 `Ok(None)`。
+    /// 在持锁状态下校验会话代际号与当前模式仍为 `web_session` 后再提升为 Access Token 模式，
+    /// 仅在落盘成功后原子递增会话代际号，彻底消除并发刷新与登出/切号之间的 TOCTOU 竞态。
     pub fn promote_access_token_session_if_current(
         &self,
         session_generation: &AtomicU64,
@@ -372,19 +451,17 @@ impl ZhudongStore {
         user: ZhudongUserProfile,
     ) -> Result<Option<ZhudongSessionSnapshot>> {
         let _guard = self.lock.lock_recover();
-        if session_generation
-            .compare_exchange(
-                expected_generation,
-                expected_generation.wrapping_add(1),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_err()
-        {
+        if session_generation.load(Ordering::SeqCst) != expected_generation {
             return Ok(None);
         }
-        self.save_access_token_session_locked(base_url, quota_per_unit, access_token, user)
-            .map(Some)
+        let data = self.read_persisted().unwrap_or_default();
+        if data.auth_mode.as_deref() != Some(AUTH_MODE_WEB_SESSION) {
+            return Ok(None);
+        }
+        let snapshot =
+            self.save_access_token_session_locked(base_url, quota_per_unit, access_token, user)?;
+        session_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(snapshot))
     }
 
     fn save_access_token_session_locked(
@@ -412,14 +489,15 @@ impl ZhudongStore {
         Ok(self.to_snapshot(&data))
     }
 
-    /// 保存免登极速 API Key 会话
-    pub fn save_api_key_session(
+    /// 保存免登极速 API Key 会话，仅在落盘成功后于持锁状态下执行 `on_commit`。
+    pub fn save_api_key_session_with_commit(
         &self,
         base_url: &str,
         quota_per_unit: i64,
         api_key: &str,
         group: Option<String>,
         label: Option<String>,
+        on_commit: impl FnOnce(),
     ) -> Result<ZhudongSessionSnapshot> {
         let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
@@ -437,15 +515,37 @@ impl ZhudongStore {
         data.quick_key_label = label.filter(|s| !s.trim().is_empty());
         data.last_synced_at = Some(chrono::Utc::now().timestamp());
         self.write_persisted(&data)?;
+        on_commit();
         Ok(self.to_snapshot(&data))
     }
 
-    /// 在持锁状态下校验会话代际号后再更新缓存的用户画像与同步时间戳，防止过期刷新覆盖登出或新账号。
-    /// 若代际号已变更或当前未处于登录态，则不写盘直接返回 `Ok(None)`。
+    /// 保存免登极速 API Key 会话（测试辅助入口）
+    #[cfg(test)]
+    pub fn save_api_key_session(
+        &self,
+        base_url: &str,
+        quota_per_unit: i64,
+        api_key: &str,
+        group: Option<String>,
+        label: Option<String>,
+    ) -> Result<ZhudongSessionSnapshot> {
+        self.save_api_key_session_with_commit(
+            base_url,
+            quota_per_unit,
+            api_key,
+            group,
+            label,
+            || {},
+        )
+    }
+
+    /// 在持锁状态下校验会话代际号与当前模式匹配后再更新缓存的用户画像与同步时间戳，
+    /// 防止过期刷新覆盖登出、API Key 模式或其他认证模式。
     pub fn update_user_profile_if_current(
         &self,
         session_generation: &AtomicU64,
         expected_generation: u64,
+        expected_auth_mode: &str,
         user: ZhudongUserProfile,
         quota_per_unit: Option<i64>,
     ) -> Result<Option<ZhudongSessionSnapshot>> {
@@ -453,8 +553,13 @@ impl ZhudongStore {
         if session_generation.load(Ordering::SeqCst) != expected_generation {
             return Ok(None);
         }
+        if expected_auth_mode != AUTH_MODE_WEB_SESSION
+            && expected_auth_mode != AUTH_MODE_ACCESS_TOKEN
+        {
+            return Ok(None);
+        }
         let mut data = self.read_persisted().unwrap_or_default();
-        if data.auth_mode.is_none() {
+        if data.auth_mode.as_deref() != Some(expected_auth_mode) {
             return Ok(None);
         }
         if let Some(unit) = quota_per_unit.filter(|&u| u > 0) {
@@ -466,8 +571,8 @@ impl ZhudongStore {
         Ok(Some(self.to_snapshot(&data)))
     }
 
-    /// 在持锁状态下校验会话代际号后再更新同步时间戳（如免登 API Key 模式刷新探测后）。
-    /// 若代际号已变更或当前未处于登录态，则不写盘直接返回 `Ok(None)`。
+    /// 在持锁状态下校验会话代际号与当前为 `api_key` 模式后再更新同步时间戳（免登 API Key 探测后）。
+    /// 若代际号已变更或当前不处于 API Key 模式，则不写盘直接返回 `Ok(None)`。
     pub fn touch_last_synced_if_current(
         &self,
         session_generation: &AtomicU64,
@@ -479,7 +584,7 @@ impl ZhudongStore {
             return Ok(None);
         }
         let mut data = self.read_persisted().unwrap_or_default();
-        if data.auth_mode.is_none() {
+        if data.auth_mode.as_deref() != Some(AUTH_MODE_API_KEY) {
             return Ok(None);
         }
         if let Some(unit) = quota_per_unit.filter(|&u| u > 0) {
@@ -501,9 +606,13 @@ impl ZhudongStore {
         })
     }
 
-    /// 登出：彻底清空 OS 凭据管理器中的全部诛冬凭据与本地会话状态，并将站点地址重置为默认值。
+    /// 登出：彻底清空 OS 凭据管理器中的全部诛冬凭据与本地会话状态，并将站点地址重置为默认值；
+    /// 仅在落盘成功后于持锁状态下执行 `on_commit`。
     /// 有意保留 `pre_zhudong_restore`，确保用户登出后仍能安全还原接入诛冬前的原有本地配置。
-    pub fn clear_session(&self) -> Result<ZhudongSessionSnapshot> {
+    pub fn clear_session_with_commit(
+        &self,
+        on_commit: impl FnOnce(),
+    ) -> Result<ZhudongSessionSnapshot> {
         let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
         let mut first_err: Option<anyhow::Error> = None;
@@ -525,10 +634,17 @@ impl ZhudongStore {
         data.fallback_secrets.clear();
         // 注意：绝不清空 data.pre_zhudong_restore
         self.write_persisted(&data)?;
+        on_commit();
         if let Some(err) = first_err {
             log::warn!("[ZhudongStore] 登出时存在非致命凭据清理告警: {err}");
         }
         Ok(self.to_snapshot(&data))
+    }
+
+    /// 登出（测试辅助入口）
+    #[cfg(test)]
+    pub fn clear_session(&self) -> Result<ZhudongSessionSnapshot> {
+        self.clear_session_with_commit(|| {})
     }
 
     /// 读取指定应用在接入诛冬前记录的还原目标
@@ -579,7 +695,26 @@ impl ZhudongStore {
             Some(AUTH_MODE_API_KEY) => has_secret(SECRET_QUICK_API_KEY),
             _ => false,
         };
+        Self::build_snapshot(data, authenticated)
+    }
 
+    fn to_snapshot_with_secrets(
+        data: &PersistedSession,
+        secrets: &StoredSecrets,
+    ) -> ZhudongSessionSnapshot {
+        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let authenticated = match data.auth_mode.as_deref() {
+            Some(AUTH_MODE_WEB_SESSION) => {
+                non_empty(&secrets.web_cookie) || non_empty(&secrets.access_token)
+            }
+            Some(AUTH_MODE_ACCESS_TOKEN) => non_empty(&secrets.access_token),
+            Some(AUTH_MODE_API_KEY) => non_empty(&secrets.quick_api_key),
+            _ => false,
+        };
+        Self::build_snapshot(data, authenticated)
+    }
+
+    fn build_snapshot(data: &PersistedSession, authenticated: bool) -> ZhudongSessionSnapshot {
         ZhudongSessionSnapshot {
             authenticated,
             auth_mode: if authenticated {
@@ -1234,13 +1369,25 @@ mod tests {
         updated_user.quota = 2_500_000;
         updated_user.quota_cny = 5.0;
         assert!(store
-            .update_user_profile_if_current(&session_gen, 2, updated_user.clone(), Some(500_000))
+            .update_user_profile_if_current(
+                &session_gen,
+                2,
+                AUTH_MODE_WEB_SESSION,
+                updated_user.clone(),
+                Some(500_000),
+            )
             .unwrap()
             .is_none());
         assert_eq!(store.snapshot().user.unwrap().quota, 1_500_000);
 
         let snap = store
-            .update_user_profile_if_current(&session_gen, 3, updated_user.clone(), Some(500_000))
+            .update_user_profile_if_current(
+                &session_gen,
+                3,
+                AUTH_MODE_WEB_SESSION,
+                updated_user.clone(),
+                Some(500_000),
+            )
             .unwrap()
             .expect("matching generation updates profile");
         assert_eq!(snap.user.unwrap().quota, 2_500_000);
@@ -1294,10 +1441,19 @@ mod tests {
             .is_some());
 
         // 4. Logout clears session; stale refresh with old generation cannot resurrect anything
-        session_gen.fetch_add(1, Ordering::SeqCst);
-        store.clear_session().unwrap();
+        store
+            .clear_session_with_commit(|| {
+                session_gen.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
         assert!(store
-            .update_user_profile_if_current(&session_gen, 4, updated_user.clone(), Some(500_000))
+            .update_user_profile_if_current(
+                &session_gen,
+                4,
+                AUTH_MODE_WEB_SESSION,
+                updated_user.clone(),
+                Some(500_000),
+            )
             .unwrap()
             .is_none());
         assert!(store
@@ -1466,5 +1622,259 @@ mod tests {
             .update_site_meta(Some("https://zzz.wbzai.cn"), 500_000)
             .unwrap();
         assert_eq!(store.base_url_and_unit().0, DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn non_refresh_cookie_deltas_merge_against_latest_and_never_overwrite_rotated_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
+        let session_gen = AtomicU64::new(10);
+
+        store
+            .save_web_session(
+                DEFAULT_BASE_URL,
+                500_000,
+                "new_api_refresh=tok_v1; cf_clearance=cf_1",
+                None,
+                sample_user(),
+            )
+            .unwrap();
+
+        // Refresh endpoint rotates new_api_refresh under allow_refresh_rotation = true
+        let rotated = store
+            .merge_web_cookie_deltas(
+                &session_gen,
+                10,
+                &[("new_api_refresh".into(), Some("tok_v2_fresh".into()))],
+                true,
+            )
+            .unwrap()
+            .expect("refresh rotation must persist");
+        assert!(
+            rotated.contains("new_api_refresh=tok_v2_fresh"),
+            "{rotated}"
+        );
+
+        // Concurrent non-refresh endpoint returns __cf_bm and attempts stale refresh write/delete
+        let merged = store
+            .merge_web_cookie_deltas(
+                &session_gen,
+                10,
+                &[
+                    ("__cf_bm".into(), Some("bm_new".into())),
+                    ("new_api_refresh".into(), Some("tok_v1_stale".into())),
+                    ("New_Api_Refresh".into(), None),
+                ],
+                false,
+            )
+            .unwrap()
+            .expect("non-refresh delta should still persist __cf_bm");
+        let parsed = parse_cookie_header(&merged);
+        assert_eq!(
+            parsed.get("new_api_refresh").map(String::as_str),
+            Some("tok_v2_fresh")
+        );
+        assert_eq!(parsed.get("cf_clearance").map(String::as_str), Some("cf_1"));
+        assert_eq!(parsed.get("__cf_bm").map(String::as_str), Some("bm_new"));
+
+        // Non-refresh delta carrying ONLY new_api_refresh is a clean no-op
+        assert!(store
+            .merge_web_cookie_deltas(
+                &session_gen,
+                10,
+                &[("new_api_refresh".into(), Some("tok_v1_stale".into()))],
+                false,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            parse_cookie_header(&store.load_secrets().unwrap().web_cookie.unwrap())
+                .get("new_api_refresh")
+                .map(String::as_str),
+            Some("tok_v2_fresh")
+        );
+    }
+
+    #[test]
+    fn promote_and_profile_updates_refuse_logged_out_or_mismatched_auth_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
+        let session_gen = AtomicU64::new(7);
+
+        // Logged-out store: even if expected_generation matches session_gen, promote MUST NOT resurrect session
+        assert!(store
+            .promote_access_token_session_if_current(
+                &session_gen,
+                7,
+                DEFAULT_BASE_URL,
+                500_000,
+                "at-resurrect",
+                sample_user(),
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(session_gen.load(Ordering::SeqCst), 7);
+        assert!(!store.snapshot().authenticated);
+        assert!(store.load_secrets().unwrap().access_token.is_none());
+
+        // API Key mode: promote and update_user_profile MUST both be refused even with matching generation
+        store
+            .save_api_key_session_with_commit(
+                DEFAULT_BASE_URL,
+                500_000,
+                "sk-quick-only-123456",
+                None,
+                None,
+                || {
+                    session_gen.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        assert_eq!(session_gen.load(Ordering::SeqCst), 8);
+        assert!(store
+            .promote_access_token_session_if_current(
+                &session_gen,
+                8,
+                DEFAULT_BASE_URL,
+                500_000,
+                "at-hijack",
+                sample_user(),
+            )
+            .unwrap()
+            .is_none());
+        assert!(store
+            .update_user_profile_if_current(
+                &session_gen,
+                8,
+                AUTH_MODE_API_KEY,
+                sample_user(),
+                Some(500_000),
+            )
+            .unwrap()
+            .is_none());
+        assert!(store
+            .update_user_profile_if_current(
+                &session_gen,
+                8,
+                AUTH_MODE_WEB_SESSION,
+                sample_user(),
+                Some(500_000),
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(session_gen.load(Ordering::SeqCst), 8);
+
+        // Atomic snapshot + secrets + generation reader matches committed state
+        let (read_gen, snap, secrets) = store
+            .snapshot_and_secrets_with_generation(&session_gen)
+            .unwrap();
+        assert_eq!(read_gen, 8);
+        assert!(snap.authenticated);
+        assert_eq!(snap.auth_mode.as_deref(), Some(AUTH_MODE_API_KEY));
+        assert_eq!(
+            secrets.quick_api_key.as_deref(),
+            Some("sk-quick-only-123456")
+        );
+
+        // Access Token mode rejects web_session profile update and accepts access_token profile update
+        store
+            .save_access_token_session_with_commit(
+                DEFAULT_BASE_URL,
+                500_000,
+                "at-live-token",
+                sample_user(),
+                || {
+                    session_gen.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        assert_eq!(session_gen.load(Ordering::SeqCst), 9);
+        assert!(store
+            .update_user_profile_if_current(
+                &session_gen,
+                9,
+                AUTH_MODE_WEB_SESSION,
+                sample_user(),
+                Some(500_000),
+            )
+            .unwrap()
+            .is_none());
+        assert!(store
+            .update_user_profile_if_current(
+                &session_gen,
+                9,
+                AUTH_MODE_ACCESS_TOKEN,
+                sample_user(),
+                Some(500_000),
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn failing_secret_write_does_not_bump_session_generation() {
+        struct FailingBackend;
+        impl SecretBackend for FailingBackend {
+            fn read(&self, _account: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn write(&self, _account: &str, _value: &str) -> Result<()> {
+                Err(anyhow!("simulated keychain write error"))
+            }
+            fn delete(&self, _account: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let store = ZhudongStore::with_backend(path, Some(Box::new(FailingBackend)));
+        let poll_gen = AtomicU64::new(1);
+        let session_gen = AtomicU64::new(5);
+
+        assert!(store
+            .save_web_session_if_current(
+                &poll_gen,
+                1,
+                &session_gen,
+                DEFAULT_BASE_URL,
+                500_000,
+                "session=abc",
+                None,
+                sample_user(),
+            )
+            .is_err());
+        assert_eq!(session_gen.load(Ordering::SeqCst), 5);
+
+        assert!(store
+            .save_access_token_session_with_commit(
+                DEFAULT_BASE_URL,
+                500_000,
+                "at-fail",
+                sample_user(),
+                || {
+                    session_gen.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .is_err());
+        assert_eq!(session_gen.load(Ordering::SeqCst), 5);
+
+        assert!(store
+            .save_api_key_session_with_commit(
+                DEFAULT_BASE_URL,
+                500_000,
+                "sk-fail-1234",
+                None,
+                None,
+                || {
+                    session_gen.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .is_err());
+        assert_eq!(session_gen.load(Ordering::SeqCst), 5);
     }
 }
