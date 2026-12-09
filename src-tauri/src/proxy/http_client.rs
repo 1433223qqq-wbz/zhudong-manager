@@ -209,8 +209,45 @@ pub(crate) fn adopt_system_proxy_candidate(candidate: Client, generation: u64) {
     log::info!("[GlobalProxy] [GP-011] System proxy changed, rebuilt client for the current one");
 }
 
+/// 按当前系统代理状态新建一个不跟随重定向的候选客户端（用于 `no_redirect` 链路在系统代理变更后自愈）。
+/// 配置了显式全局代理时返回 `None`。
+pub(crate) fn no_redirect_system_proxy_candidate() -> Option<(Client, u64)> {
+    let generation = {
+        let state = PROXY_STATE.read().ok()?;
+        if state.proxy_url.is_some() {
+            return None;
+        }
+        state.generation
+    };
+    let client = build_no_redirect_client(None).ok()?;
+    Some((client, generation))
+}
+
+/// 用重试成功的不跟随重定向候选客户端刷新全局状态（同时重建主客户端并失效其余辅助槽位）。
+pub(crate) fn adopt_no_redirect_system_proxy_candidate(candidate: Client, generation: u64) {
+    let refreshed_main = build_client(None).ok();
+    let Ok(mut state) = PROXY_STATE.write() else {
+        log::warn!(
+            "[GlobalProxy] [GP-012] Failed to adopt no-redirect system-proxy client: lock poisoned"
+        );
+        return;
+    };
+    if state.generation != generation || state.proxy_url.is_some() {
+        return;
+    }
+    if let Some(main_client) = refreshed_main {
+        state.client = Some(main_client);
+    }
+    state.no_redirect = Some(candidate);
+    state.https_only = None;
+    state.generation = generation.wrapping_add(1);
+    drop(state);
+    log::info!(
+        "[GlobalProxy] [GP-013] System proxy changed, refreshed no-redirect client for the current one"
+    );
+}
+
 /// 全局客户端的代际，每次替换递增
-#[cfg(test)]
 pub(crate) fn generation() -> u64 {
     PROXY_STATE
         .read()
@@ -305,19 +342,57 @@ pub fn get_current_proxy_url() -> Option<String> {
         .and_then(|state| state.proxy_url.clone())
 }
 
+/// 加载并缓存经 `rustls::RootCertStore` 预校验通过的 OS 原生根证书。
+///
+/// - 保留 reqwest 内置 `webpki-roots`（无需依赖老旧 Windows 根证书库即可验证最新 Let's Encrypt 链）；
+/// - 追加本机受信任的原生根证书（兼容企业/校园代理、Clash MITM 与安全软件 HTTPS 扫描 CA）；
+/// - 预先跳过畸形/古早证书，确保 `reqwest::ClientBuilder::build()` 永不因单张坏证书整体失败。
+fn native_root_certificates() -> &'static [reqwest::Certificate] {
+    static NATIVE_CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    NATIVE_CERTS.get_or_init(|| {
+        let load_results = rustls_native_certs::load_native_certs();
+        let mut test_store = rustls::RootCertStore::empty();
+        let mut certs = Vec::new();
+        for cert in load_results.certs {
+            if test_store.add(cert.clone()).is_err() {
+                continue;
+            }
+            if let Ok(req_cert) = reqwest::Certificate::from_der(cert.as_ref()) {
+                certs.push(req_cert);
+            }
+        }
+        log::debug!(
+            "[GlobalProxy] Loaded {} valid native OS root certificates for rustls",
+            certs.len()
+        );
+        certs
+    })
+}
+
+/// 显式切换至 `rustls`（绕开 Windows Schannel TLS 1.3 重协商与在线 CRL/OCSP 阻断问题）并附加原生根证书。
+fn apply_rustls_with_native_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder = builder.use_rustls_tls();
+    for cert in native_root_certificates() {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    builder
+}
+
 /// 两种客户端共用的参数
 fn base_builder() -> reqwest::ClientBuilder {
-    Client::builder()
-        .timeout(Duration::from_secs(600))
-        .connect_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(10)
-        .tcp_keepalive(Duration::from_secs(60))
-        // 禁用 reqwest 自动解压：防止 reqwest 覆盖客户端原始 accept-encoding header。
-        // 响应解压由 response_processor 根据 content-encoding 手动处理。
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
+    apply_rustls_with_native_roots(
+        Client::builder()
+            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(10)
+            .tcp_keepalive(Duration::from_secs(60))
+            // 禁用 reqwest 自动解压：防止 reqwest 覆盖客户端原始 accept-encoding header。
+            // 响应解压由 response_processor 根据 content-encoding 手动处理。
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -414,9 +489,15 @@ pub(crate) fn no_redirect_with_proxy(
     )
 }
 
+/// 不走任何代理且不跟随重定向的直连客户端（供本机地址及系统代理故障直连自愈使用）。
+pub(crate) fn direct_no_redirect() -> Result<Client, String> {
+    direct_no_redirect_client()
+}
+
 /// 用调用方自己的参数建客户端，代理规则同 [`get_for_url`]：本机地址直连，其余走设置里的
 /// 全局代理，没配时跟随系统代理。
 pub(crate) fn build_for_url(builder: reqwest::ClientBuilder, url: &str) -> Result<Client, String> {
+    let builder = apply_rustls_with_native_roots(builder);
     if is_loopback_url(url) {
         return builder
             .no_proxy()
@@ -1006,5 +1087,50 @@ mod tests {
                 .as_u16(),
             200
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_direct_no_redirect_and_system_proxy_refresh_for_no_redirect() {
+        let env = test_support::SystemProxyEnv::enter();
+        let url = spawn_ok_server();
+
+        env.set(Some("http://127.0.0.1:1"));
+        apply_proxy(None).expect("build global client while dead proxy is active");
+        assert!(
+            no_redirect()
+                .unwrap()
+                .get(&url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .is_err(),
+            "no_redirect client should fail against dead system proxy"
+        );
+
+        // direct_no_redirect bypasses the dead system proxy immediately
+        let resp = direct_no_redirect()
+            .unwrap()
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("direct_no_redirect should bypass dead system proxy");
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // Once system proxy turns off, no_redirect_system_proxy_candidate picks it up and adopts it
+        env.set(None);
+        let (candidate, seen) =
+            no_redirect_system_proxy_candidate().expect("no explicit proxy set");
+        adopt_no_redirect_system_proxy_candidate(candidate, seen);
+        assert_eq!(generation(), seen.wrapping_add(1));
+        let refreshed = no_redirect()
+            .unwrap()
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("refreshed no_redirect client should succeed directly");
+        assert_eq!(refreshed.status().as_u16(), 200);
     }
 }

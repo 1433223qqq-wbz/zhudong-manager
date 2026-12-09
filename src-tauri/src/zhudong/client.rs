@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -863,6 +864,196 @@ pub(crate) fn sanitize_site_url(raw: &str, base_url: &str) -> String {
     String::new()
 }
 
+/// 当系统代理不可达、拒连或拦截 `zdai.xyz`（且未在设置中配置显式代理）时，
+/// 记住在当前全局代理代际内优先直连，避免后续每次请求重复等待坏代理超时。
+static ZHUDONG_PREFER_DIRECT_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn is_direct_preferred_for_current_gen() -> bool {
+    if crate::proxy::http_client::get_current_proxy_url().is_some() {
+        return false;
+    }
+    let current_gen = crate::proxy::http_client::generation();
+    ZHUDONG_PREFER_DIRECT_GEN.load(Ordering::Relaxed) == current_gen
+}
+
+fn mark_direct_preferred_for_current_gen() {
+    if crate::proxy::http_client::get_current_proxy_url().is_none() {
+        let current_gen = crate::proxy::http_client::generation();
+        ZHUDONG_PREFER_DIRECT_GEN.store(current_gen, Ordering::Relaxed);
+    }
+}
+
+fn clear_direct_preference() {
+    ZHUDONG_PREFER_DIRECT_GEN.store(u64::MAX, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryPolicy {
+    /// 只读/幂等接口：建连失败、超时或请求中断均可切换链路重试
+    Idempotent,
+    /// 有副作用的写接口（创建/删除令牌、兑换码核销）：仅在未成功建立连接（`is_connect()`）时重试，避免重复提交
+    ConnectOnly,
+}
+
+fn should_retry_transport(err: &reqwest::Error, policy: RetryPolicy) -> bool {
+    match policy {
+        RetryPolicy::Idempotent => err.is_connect() || err.is_timeout() || err.is_request(),
+        RetryPolicy::ConnectOnly => err.is_connect(),
+    }
+}
+
+enum ZhudongSendError {
+    Build(String),
+    Transport(reqwest::Error),
+}
+
+/// 将 reqwest 网络传输错误展开为中文排查提示 + 脱敏底层原因链（替代无信息的 `error sending request for url`）。
+pub(crate) fn format_zhudong_transport_error(
+    action: &str,
+    err: reqwest::Error,
+    active_secrets: &[&str],
+) -> String {
+    use crate::proxy::error::{classify_reqwest_error, describe_reqwest_error, NetworkErrorKind};
+
+    let kind = classify_reqwest_error(&err);
+    let detail = sanitize_upstream_text(&describe_reqwest_error(err), active_secrets);
+    let hint = match kind {
+        NetworkErrorKind::Refused => {
+            "连接被拒绝（常见于已关闭但仍残留的系统代理端口，请关闭系统代理或检查代理软件后重试）"
+        }
+        NetworkErrorKind::Dns => {
+            "域名解析失败（请检查网络连接，或尝试更换 DNS 为 223.5.5.5 / 114.114.114.114）"
+        }
+        NetworkErrorKind::Tls => {
+            "HTTPS 安全握手失败（请检查本机系统时间是否准确，或暂时关闭安全软件/代理的 HTTPS 扫描）"
+        }
+        NetworkErrorKind::Blocked => {
+            "连接被本机防火墙或安全软件拦截（请在防火墙或安全软件中放行诛冬AI管家联网权限）"
+        }
+        NetworkErrorKind::Timeout => "连接网关超时（请检查网络连接，或切换/关闭代理节点后重试）",
+        NetworkErrorKind::Other => "网络传输异常（请检查网络连接，或切换/关闭代理软件后重试）",
+    };
+    if detail.is_empty() {
+        format!("{action}: {hint}")
+    } else {
+        format!("{action}: {hint} ({detail})")
+    }
+}
+
+async fn send_with_resilient_client_inner<F>(
+    url: &str,
+    allow_fallback: bool,
+    policy: RetryPolicy,
+    build: F,
+) -> Result<(reqwest::Response, reqwest::Client), ZhudongSendError>
+where
+    F: Fn(&reqwest::Client) -> Result<reqwest::RequestBuilder, String>,
+{
+    let primary_is_direct = allow_fallback && is_direct_preferred_for_current_gen();
+    let primary_client = if primary_is_direct {
+        crate::proxy::http_client::direct_no_redirect().map_err(ZhudongSendError::Build)?
+    } else if allow_fallback {
+        // 测试或远端非回环 URL 统一走跟随系统代理的 no_redirect 槽位
+        crate::proxy::http_client::no_redirect().map_err(ZhudongSendError::Build)?
+    } else {
+        crate::proxy::http_client::no_redirect_for_url(url).map_err(ZhudongSendError::Build)?
+    };
+
+    let req = build(&primary_client).map_err(ZhudongSendError::Build)?;
+    let primary_err = match req.send().await {
+        Ok(resp) => return Ok((resp, primary_client)),
+        Err(err) => err,
+    };
+
+    if !allow_fallback || !should_retry_transport(&primary_err, policy) {
+        return Err(ZhudongSendError::Transport(primary_err));
+    }
+
+    if !primary_is_direct {
+        // 回退 1：绕过失效/残留/拦截 `zdai.xyz` 的系统代理，尝试直连（限制 10s 超时避免离线场景长阻塞）
+        if let Ok(direct_client) = crate::proxy::http_client::direct_no_redirect() {
+            if let Ok(direct_req) = build(&direct_client) {
+                if let Ok(resp) = direct_req.timeout(Duration::from_secs(10)).send().await {
+                    mark_direct_preferred_for_current_gen();
+                    log::info!("[ZhudongClient] 系统代理请求失败，已自动切换直连并恢复连通");
+                    return Ok((resp, direct_client));
+                }
+            }
+        }
+        // 回退 2：重新读取实时系统代理（处理启动后新开代理或切换端口的场景）
+        if let Some((candidate, seen_gen)) =
+            crate::proxy::http_client::no_redirect_system_proxy_candidate()
+        {
+            if let Ok(fresh_req) = build(&candidate) {
+                match fresh_req.timeout(Duration::from_secs(10)).send().await {
+                    Ok(resp) => {
+                        clear_direct_preference();
+                        crate::proxy::http_client::adopt_no_redirect_system_proxy_candidate(
+                            candidate.clone(),
+                            seen_gen,
+                        );
+                        log::info!(
+                            "[ZhudongClient] 检测到系统代理变更，已刷新代理客户端并恢复连通"
+                        );
+                        return Ok((resp, candidate));
+                    }
+                    Err(fresh_err) => return Err(ZhudongSendError::Transport(fresh_err)),
+                }
+            }
+        }
+    } else if let Some((candidate, seen_gen)) =
+        crate::proxy::http_client::no_redirect_system_proxy_candidate()
+    {
+        // 此前直连优先，但当前网络变为必须走系统代理：按最新系统代理重试并恢复
+        if let Ok(fresh_req) = build(&candidate) {
+            if let Ok(resp) = fresh_req.timeout(Duration::from_secs(10)).send().await {
+                clear_direct_preference();
+                crate::proxy::http_client::adopt_no_redirect_system_proxy_candidate(
+                    candidate.clone(),
+                    seen_gen,
+                );
+                log::info!("[ZhudongClient] 直连不可达，已自动恢复跟随最新系统代理并连通");
+                return Ok((resp, candidate));
+            }
+        }
+    }
+
+    Err(ZhudongSendError::Transport(primary_err))
+}
+
+async fn send_with_resilient_client<F>(
+    url: &str,
+    policy: RetryPolicy,
+    build: F,
+) -> Result<(reqwest::Response, reqwest::Client), ZhudongSendError>
+where
+    F: Fn(&reqwest::Client) -> Result<reqwest::RequestBuilder, String>,
+{
+    let allow_fallback = !crate::proxy::http_client::is_loopback_url(url)
+        && crate::proxy::http_client::get_current_proxy_url().is_none();
+    send_with_resilient_client_inner(url, allow_fallback, policy, build).await
+}
+
+async fn send_zhudong_request<F>(
+    url: &str,
+    action: &str,
+    policy: RetryPolicy,
+    active_secrets: &[&str],
+    build: F,
+) -> Result<(reqwest::Response, reqwest::Client), String>
+where
+    F: Fn(&reqwest::Client) -> Result<reqwest::RequestBuilder, String>,
+{
+    send_with_resilient_client(url, policy, build)
+        .await
+        .map_err(|err| match err {
+            ZhudongSendError::Build(msg) => msg,
+            ZhudongSendError::Transport(e) => {
+                format_zhudong_transport_error(action, e, active_secrets)
+            }
+        })
+}
+
 /// 诛冬API 异步客户端入口
 pub struct ZhudongClient;
 
@@ -870,15 +1061,20 @@ impl ZhudongClient {
     /// 获取站点状态（公开接口 `GET /api/status`）
     pub async fn get_site_status(base_url: &str) -> Result<ZhudongSiteStatus, String> {
         let url = format!("{}/api/status", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let resp = client
-            .get(&url)
-            .header(ACCEPT, "application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| format!("连接诛冬站点失败: {e}"))?;
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "连接诛冬站点失败",
+            RetryPolicy::Idempotent,
+            &[],
+            |client| {
+                Ok(client
+                    .get(&url)
+                    .header(ACCEPT, "application/json")
+                    .header(ACCEPT_ENCODING, "identity")
+                    .timeout(REQUEST_TIMEOUT))
+            },
+        )
+        .await?;
 
         let (status, _headers, body) = read_response_text(resp).await?;
         let json = parse_json_body(status, &body, "/api/status", &[])?;
@@ -1038,41 +1234,53 @@ impl ZhudongClient {
         quota_per_unit: i64,
     ) -> WebAuthRefreshResult {
         let url = format!("{}/api/user/auth/refresh", base_url.trim_end_matches('/'));
-        let client = match crate::proxy::http_client::no_redirect_for_url(&url) {
-            Ok(c) => c,
-            Err(err) => return WebAuthRefreshResult::TransientError(err),
-        };
         let Ok(cookie_val) = HeaderValue::from_str(cookie.trim()) else {
             return WebAuthRefreshResult::Unauthorized;
         };
-        let mut req = client
-            .post(&url)
-            .header(ACCEPT, "application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .header(CACHE_CONTROL, "no-cache, no-store")
-            .header(COOKIE, cookie_val)
-            .timeout(Duration::from_secs(12));
-        if let Ok(parsed) = url::Url::parse(base_url.trim()) {
-            let origin = parsed.origin().ascii_serialization();
-            if origin != "null" {
-                if let Ok(origin_val) = HeaderValue::from_str(&origin) {
-                    req = req.header(ORIGIN, origin_val);
+        let origin_header = url::Url::parse(base_url.trim())
+            .ok()
+            .map(|parsed| parsed.origin().ascii_serialization())
+            .filter(|origin| origin != "null");
+        let origin_val = origin_header
+            .as_deref()
+            .and_then(|o| HeaderValue::from_str(o).ok());
+        let referer_val = origin_header
+            .as_deref()
+            .and_then(|o| HeaderValue::from_str(&format!("{o}/")).ok());
+        let sid_val = expected_sid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| HeaderValue::from_str(s).ok());
+
+        let resp = match send_zhudong_request(
+            &url,
+            "刷新网页会话请求失败",
+            RetryPolicy::Idempotent,
+            &[cookie],
+            |client| {
+                let mut req = client
+                    .post(&url)
+                    .header(ACCEPT, "application/json")
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(CACHE_CONTROL, "no-cache, no-store")
+                    .header(COOKIE, cookie_val.clone())
+                    .timeout(Duration::from_secs(12));
+                if let Some(ref val) = origin_val {
+                    req = req.header(ORIGIN, val.clone());
                 }
-                if let Ok(referer_val) = HeaderValue::from_str(&format!("{origin}/")) {
-                    req = req.header(REFERER, referer_val);
+                if let Some(ref val) = referer_val {
+                    req = req.header(REFERER, val.clone());
                 }
-            }
-        }
-        if let Some(sid) = expected_sid.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(sid_val) = HeaderValue::from_str(sid) {
-                req = req.header(AUTH_SESSION_HEADER, sid_val);
-            }
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                return WebAuthRefreshResult::TransientError(format!("刷新网页会话请求失败: {err}"))
-            }
+                if let Some(ref val) = sid_val {
+                    req = req.header(AUTH_SESSION_HEADER, val.clone());
+                }
+                Ok(req)
+            },
+        )
+        .await
+        {
+            Ok((r, _)) => r,
+            Err(err) => return WebAuthRefreshResult::TransientError(err),
         };
         let (status, headers, body) = match read_response_text(resp).await {
             Ok(triple) => triple,
@@ -1088,17 +1296,19 @@ impl ZhudongClient {
         quota_per_unit: i64,
     ) -> Result<(ZhudongUserProfile, Option<String>), String> {
         let url = format!("{}/api/user/self", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let req = auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT))?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("获取用户信息失败: {e}"))?;
+        let active_secrets = auth.active_secrets();
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "获取用户信息失败",
+            RetryPolicy::Idempotent,
+            &active_secrets,
+            |client| auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
         let (status, headers, body) = read_response_text(resp).await?;
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let active_secrets = auth.active_secrets();
         let json = parse_json_body(status, &body, "/api/user/self", &active_secrets)
             .map_err(|err| attach_self_access_token_hint(auth, status, err))?;
         check_new_api_envelope(status, &json, "/api/user/self", &active_secrets)
@@ -1122,17 +1332,19 @@ impl ZhudongClient {
             "{}/api/token/?p={safe_page}&size={safe_size}",
             base_url.trim_end_matches('/')
         );
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let req = auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT))?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("拉取令牌列表失败: {e}"))?;
+        let active_secrets = auth.active_secrets();
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "拉取令牌列表失败",
+            RetryPolicy::Idempotent,
+            &active_secrets,
+            |client| auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
         let (status, headers, body) = read_response_text(resp).await?;
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let active_secrets = auth.active_secrets();
         let json = parse_json_body(status, &body, "/api/token/", &active_secrets)?;
         check_new_api_envelope(status, &json, "/api/token/", &active_secrets)?;
 
@@ -1227,17 +1439,19 @@ impl ZhudongClient {
             "{}/api/token/{token_id}/key",
             base_url.trim_end_matches('/')
         );
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let req = auth.apply_headers(client.post(&url).timeout(REQUEST_TIMEOUT))?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("获取令牌明文密钥失败: {e}"))?;
+        let active_secrets = auth.active_secrets();
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "获取令牌明文密钥失败",
+            RetryPolicy::Idempotent,
+            &active_secrets,
+            |client| auth.apply_headers(client.post(&url).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
         let (status, headers, body) = read_response_text(resp).await?;
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let active_secrets = auth.active_secrets();
         let full_key = parse_token_key_response(status, &body, &active_secrets)?;
         Ok((full_key, refreshed_cookie))
     }
@@ -1259,23 +1473,28 @@ impl ZhudongClient {
         }
 
         let url = format!("{}/api/token/batch/keys", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
         let mut merged: HashMap<i64, String> = HashMap::new();
         let mut refreshed_cookie: Option<String> = None;
 
         for chunk in unique_ids.chunks(100) {
             let step_auth = with_updated_cookie(auth, refreshed_cookie.as_deref());
-            let req = step_auth.apply_headers(
-                client
-                    .post(&url)
-                    .header(CONTENT_TYPE, "application/json")
-                    .json(&json!({ "ids": chunk }))
-                    .timeout(REQUEST_TIMEOUT),
-            )?;
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("批量获取令牌明文密钥失败: {e}"))?;
+            let active_secrets = step_auth.active_secrets();
+            let (resp, _) = send_zhudong_request(
+                &url,
+                "批量获取令牌明文密钥失败",
+                RetryPolicy::Idempotent,
+                &active_secrets,
+                |client| {
+                    step_auth.apply_headers(
+                        client
+                            .post(&url)
+                            .header(CONTENT_TYPE, "application/json")
+                            .json(&json!({ "ids": chunk }))
+                            .timeout(REQUEST_TIMEOUT),
+                    )
+                },
+            )
+            .await?;
             let (status, headers, body) = read_response_text(resp).await?;
             if let Some(next_cookie) = step_auth
                 .current_cookie()
@@ -1283,7 +1502,6 @@ impl ZhudongClient {
             {
                 refreshed_cookie = Some(next_cookie);
             }
-            let active_secrets = step_auth.active_secrets();
             let chunk_map = parse_token_keys_batch_response(status, &body, &active_secrets)?;
             merged.extend(chunk_map);
         }
@@ -1323,20 +1541,27 @@ impl ZhudongClient {
         });
 
         let url = format!("{}/api/token/", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let req = auth.apply_headers(
-            client
-                .post(&url)
-                .header(CONTENT_TYPE, "application/json")
-                .json(&payload)
-                .timeout(REQUEST_TIMEOUT),
-        )?;
-        let resp = req.send().await.map_err(|e| format!("创建令牌失败: {e}"))?;
+        let active_secrets = auth.active_secrets();
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "创建令牌失败",
+            RetryPolicy::ConnectOnly,
+            &active_secrets,
+            |client| {
+                auth.apply_headers(
+                    client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/json")
+                        .json(&payload)
+                        .timeout(REQUEST_TIMEOUT),
+                )
+            },
+        )
+        .await?;
         let (status, headers, body) = read_response_text(resp).await?;
         let mut refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let active_secrets = auth.active_secrets();
         let json = parse_json_body(status, &body, "POST /api/token/", &active_secrets)?;
         check_new_api_envelope(status, &json, "POST /api/token/", &active_secrets)?;
 
@@ -1382,14 +1607,19 @@ impl ZhudongClient {
             return Err("无效的令牌 ID".to_string());
         }
         let url = format!("{}/api/token/{id}", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let req = auth.apply_headers(client.delete(&url).timeout(REQUEST_TIMEOUT))?;
-        let resp = req.send().await.map_err(|e| format!("删除令牌失败: {e}"))?;
+        let active_secrets = auth.active_secrets();
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "删除令牌失败",
+            RetryPolicy::ConnectOnly,
+            &active_secrets,
+            |client| auth.apply_headers(client.delete(&url).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
         let (status, headers, body) = read_response_text(resp).await?;
         let refreshed_cookie = auth
             .current_cookie()
             .and_then(|c| merge_set_cookies(c, &headers));
-        let active_secrets = auth.active_secrets();
         let json = parse_json_body(status, &body, "DELETE /api/token", &active_secrets)?;
         check_new_api_envelope(status, &json, "DELETE /api/token", &active_secrets)?;
         Ok((true, refreshed_cookie))
@@ -1407,17 +1637,19 @@ impl ZhudongClient {
         let url_str = build_logs_url(base_url, query, page, page_size)?;
 
         let logs_fut = async {
-            let client = crate::proxy::http_client::no_redirect_for_url(&url_str)?;
-            let req = auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT))?;
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("获取站内日志失败: {e}"))?;
+            let active_secrets = auth.active_secrets();
+            let (resp, _) = send_zhudong_request(
+                &url_str,
+                "获取站内日志失败",
+                RetryPolicy::Idempotent,
+                &active_secrets,
+                |client| auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT)),
+            )
+            .await?;
             let (status, headers, body) = read_response_text(resp).await?;
             let refreshed_cookie = auth
                 .current_cookie()
                 .and_then(|c| merge_set_cookies(c, &headers));
-            let active_secrets = auth.active_secrets();
             let json = parse_json_body(status, &body, "/api/log/self", &active_secrets)?;
             check_new_api_envelope(status, &json, "/api/log/self", &active_secrets)?;
             Ok::<(Value, Option<String>), String>((json, refreshed_cookie))
@@ -1500,18 +1732,24 @@ impl ZhudongClient {
             return Err("请输入兑换码".to_string());
         }
         let url = format!("{}/api/user/topup", base_url.trim_end_matches('/'));
-        let client = crate::proxy::http_client::no_redirect_for_url(&url)?;
-        let req = auth.apply_headers(
-            client
-                .post(&url)
-                .header(CONTENT_TYPE, "application/json")
-                .json(&json!({ "key": key }))
-                .timeout(REQUEST_TIMEOUT),
-        )?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("兑换码核销请求失败: {e}"))?;
+        let mut active_secrets = auth.active_secrets();
+        active_secrets.push(key);
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "兑换码核销请求失败",
+            RetryPolicy::ConnectOnly,
+            &active_secrets,
+            |client| {
+                auth.apply_headers(
+                    client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/json")
+                        .json(&json!({ "key": key }))
+                        .timeout(REQUEST_TIMEOUT),
+                )
+            },
+        )
+        .await?;
         let (status, headers, body) = read_response_text(resp).await?;
         parse_redeem_response(status, &headers, &body, auth, key, quota_per_unit)
     }
@@ -1535,17 +1773,18 @@ impl ZhudongClient {
             active_secrets.push(trimmed_raw);
         }
 
-        // 1. 测速并拉取 /v1/models
+        // 1. 测速并拉取 /v1/models（支持系统代理故障自动直连回退与代理变更自愈）
         let models_url = format!("{base}/v1/models");
-        let client = crate::proxy::http_client::no_redirect_for_url(&models_url)?;
         let started = Instant::now();
-        let models_resp = client
-            .get(&models_url)
-            .header(ACCEPT, "application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .header(AUTHORIZATION, bearer.clone())
-            .timeout(REQUEST_TIMEOUT)
-            .send()
+        let models_outcome =
+            send_with_resilient_client(&models_url, RetryPolicy::Idempotent, |client| {
+                Ok(client
+                    .get(&models_url)
+                    .header(ACCEPT, "application/json")
+                    .header(ACCEPT_ENCODING, "identity")
+                    .header(AUTHORIZATION, bearer.clone())
+                    .timeout(REQUEST_TIMEOUT))
+            })
             .await;
 
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1553,36 +1792,42 @@ impl ZhudongClient {
         let mut models = Vec::new();
         let mut status_msg;
 
-        match models_resp {
-            Ok(resp) => match read_response_text(resp).await {
-                Ok((status, _headers, body)) => {
-                    match parse_probe_models_response(status, &body, &active_secrets) {
-                        Ok(parsed_models) => {
-                            valid = true;
-                            models = parsed_models;
-                            status_msg = format!("密钥有效，可用模型 {} 个", models.len());
-                        }
-                        Err(detail) => {
-                            status_msg = format!("模型探测未通过: {detail}");
+        let working_client = match models_outcome {
+            Ok((resp, client)) => {
+                match read_response_text(resp).await {
+                    Ok((status, _headers, body)) => {
+                        match parse_probe_models_response(status, &body, &active_secrets) {
+                            Ok(parsed_models) => {
+                                valid = true;
+                                models = parsed_models;
+                                status_msg = format!("密钥有效，可用模型 {} 个", models.len());
+                            }
+                            Err(detail) => {
+                                status_msg = format!("模型探测未通过: {detail}");
+                            }
                         }
                     }
+                    Err(err) => {
+                        let safe_err = sanitize_upstream_text(&err, &active_secrets);
+                        return Ok(ZhudongKeyBilling {
+                            valid: false,
+                            hard_limit_usd: 0.0,
+                            used_usd: 0.0,
+                            remaining_usd: 0.0,
+                            models: Vec::new(),
+                            latency_ms,
+                            message: format!("读取模型探测响应失败: {safe_err}"),
+                        });
+                    }
                 }
-                Err(err) => {
-                    let safe_err = sanitize_upstream_text(&err, &active_secrets);
-                    return Ok(ZhudongKeyBilling {
-                        valid: false,
-                        hard_limit_usd: 0.0,
-                        used_usd: 0.0,
-                        remaining_usd: 0.0,
-                        models: Vec::new(),
-                        latency_ms,
-                        message: format!("读取模型探测响应失败: {safe_err}"),
-                    });
-                }
-            },
-            Err(err) => {
+                client
+            }
+            Err(ZhudongSendError::Build(err)) => {
+                return Err(err);
+            }
+            Err(ZhudongSendError::Transport(err)) => {
                 // 传输/超时错误立即短路，避免再串联等待两个 12s billing 请求
-                let safe_err = sanitize_upstream_text(&err.to_string(), &active_secrets);
+                let message = format_zhudong_transport_error("连接网关失败", err, &active_secrets);
                 return Ok(ZhudongKeyBilling {
                     valid: false,
                     hard_limit_usd: 0.0,
@@ -1590,12 +1835,12 @@ impl ZhudongClient {
                     remaining_usd: 0.0,
                     models: Vec::new(),
                     latency_ms,
-                    message: format!("连接网关失败: {safe_err}"),
+                    message,
                 });
             }
-        }
+        };
 
-        // 2. 查询 /v1/dashboard/billing/subscription 与 usage
+        // 2. 查询 /v1/dashboard/billing/subscription 与 usage（复用已连通的 working_client）
         //    - /v1/models 已通过时并发拉取 subscription 与 usage
         //    - /v1/models 未通过时先查 subscription（部分场景下 models 被限但 billing 仍可验证），
         //      若两者均失败则跳过 usage。
@@ -1603,14 +1848,16 @@ impl ZhudongClient {
         let usage_url = format!("{base}/v1/dashboard/billing/usage");
         let (hard_limit_usd, used_usd) = if valid {
             let (sub_limit, usage) = tokio::join!(
-                fetch_probe_subscription(&client, &sub_url, &bearer),
-                fetch_probe_usage(&client, &usage_url, &bearer)
+                fetch_probe_subscription(&working_client, &sub_url, &bearer),
+                fetch_probe_usage(&working_client, &usage_url, &bearer)
             );
             (sub_limit.unwrap_or(0.0), usage)
-        } else if let Some(limit) = fetch_probe_subscription(&client, &sub_url, &bearer).await {
+        } else if let Some(limit) =
+            fetch_probe_subscription(&working_client, &sub_url, &bearer).await
+        {
             valid = true;
             status_msg = "密钥已通过额度接口验证".to_string();
-            let usage = fetch_probe_usage(&client, &usage_url, &bearer).await;
+            let usage = fetch_probe_usage(&working_client, &usage_url, &bearer).await;
             (limit, usage)
         } else {
             (0.0, 0.0)
@@ -1638,16 +1885,13 @@ impl ZhudongClient {
     ) -> ZhudongPricingSnapshot {
         let base = base_url.trim_end_matches('/');
         let pricing_url = format!("{base}/api/pricing");
-        let Ok(client) = crate::proxy::http_client::no_redirect_for_url(&pricing_url) else {
-            return fallback_pricing_snapshot();
-        };
         let groups_url = format!("{base}/api/user/self/groups");
         let models_url = format!("{base}/api/user/models");
 
         let (live_pricing, usable_groups, user_models) = tokio::join!(
-            fetch_pricing_payload(&client, &pricing_url, auth),
-            fetch_usable_groups(&client, &groups_url, auth),
-            fetch_user_models(&client, &models_url, auth),
+            fetch_pricing_payload(&pricing_url, auth),
+            fetch_usable_groups(&groups_url, auth),
+            fetch_user_models(&models_url, auth),
         );
 
         merge_pricing_snapshot(
@@ -1665,16 +1909,13 @@ impl ZhudongClient {
     ) -> Result<(ZhudongPricingSnapshot, Option<String>), String> {
         let base = base_url.trim_end_matches('/');
         let pricing_url = format!("{base}/api/pricing");
-        let Ok(client) = crate::proxy::http_client::no_redirect_for_url(&pricing_url) else {
-            return Ok((fallback_pricing_snapshot(), None));
-        };
         let groups_url = format!("{base}/api/user/self/groups");
         let models_url = format!("{base}/api/user/models");
 
         let (live_pricing, usable_groups, user_models) = tokio::join!(
-            fetch_pricing_payload(&client, &pricing_url, Some(auth)),
-            fetch_usable_groups(&client, &groups_url, Some(auth)),
-            fetch_user_models(&client, &models_url, Some(auth)),
+            fetch_pricing_payload(&pricing_url, Some(auth)),
+            fetch_usable_groups(&groups_url, Some(auth)),
+            fetch_user_models(&models_url, Some(auth)),
         );
 
         if live_pricing.unauthorized || usable_groups.unauthorized || user_models.unauthorized {
@@ -1933,11 +2174,11 @@ async fn fetch_logs_stat(
     quota_per_unit: i64,
 ) -> Option<f64> {
     let url_str = build_logs_stat_url(base_url, query)?;
-    let client = crate::proxy::http_client::no_redirect_for_url(&url_str).ok()?;
-    let req = auth
-        .apply_headers(client.get(&url_str).timeout(Duration::from_secs(12)))
-        .ok()?;
-    let resp = req.send().await.ok()?;
+    let (resp, _) = send_with_resilient_client(&url_str, RetryPolicy::Idempotent, |client| {
+        auth.apply_headers(client.get(&url_str).timeout(Duration::from_secs(12)))
+    })
+    .await
+    .ok()?;
     let (status, _headers, body) = read_response_text(resp).await.ok()?;
     parse_logs_stat_response(status, &body, quota_per_unit)
 }
@@ -1948,11 +2189,11 @@ async fn fetch_data_self_tokens(
     query: &ZhudongLogsQuery,
 ) -> Option<i64> {
     let url_str = build_data_self_url(base_url, query)?;
-    let client = crate::proxy::http_client::no_redirect_for_url(&url_str).ok()?;
-    let req = auth
-        .apply_headers(client.get(&url_str).timeout(Duration::from_secs(12)))
-        .ok()?;
-    let resp = req.send().await.ok()?;
+    let (resp, _) = send_with_resilient_client(&url_str, RetryPolicy::Idempotent, |client| {
+        auth.apply_headers(client.get(&url_str).timeout(Duration::from_secs(12)))
+    })
+    .await
+    .ok()?;
     let (status, _headers, body) = read_response_text(resp).await.ok()?;
     parse_data_self_tokens_response(status, &body, query.model_name.as_deref())
 }
@@ -2142,23 +2383,25 @@ struct SubFetchOutcome<T> {
 }
 
 async fn fetch_pricing_payload(
-    client: &reqwest::Client,
     url: &str,
     auth: Option<&ZhudongAuth>,
 ) -> SubFetchOutcome<Option<Value>> {
-    let req = auth
-        .and_then(|a| {
-            a.apply_headers(client.get(url).timeout(Duration::from_secs(12)))
-                .ok()
-        })
-        .unwrap_or_else(|| {
-            client
-                .get(url)
-                .header(ACCEPT, "application/json")
-                .header(ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(12))
-        });
-    let Ok(resp) = req.send().await else {
+    let Ok((resp, _)) = send_with_resilient_client(url, RetryPolicy::Idempotent, |client| {
+        Ok(auth
+            .and_then(|a| {
+                a.apply_headers(client.get(url).timeout(Duration::from_secs(12)))
+                    .ok()
+            })
+            .unwrap_or_else(|| {
+                client
+                    .get(url)
+                    .header(ACCEPT, "application/json")
+                    .header(ACCEPT_ENCODING, "identity")
+                    .timeout(Duration::from_secs(12))
+            }))
+    })
+    .await
+    else {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
@@ -2197,7 +2440,6 @@ async fn fetch_pricing_payload(
 }
 
 async fn fetch_usable_groups(
-    client: &reqwest::Client,
     url: &str,
     auth: Option<&ZhudongAuth>,
 ) -> SubFetchOutcome<Option<HashMap<String, (f64, String)>>> {
@@ -2208,14 +2450,11 @@ async fn fetch_usable_groups(
             refreshed_cookie: None,
         };
     };
-    let Ok(req) = a.apply_headers(client.get(url).timeout(Duration::from_secs(8))) else {
-        return SubFetchOutcome {
-            data: None,
-            unauthorized: false,
-            refreshed_cookie: None,
-        };
-    };
-    let Ok(resp) = req.send().await else {
+    let Ok((resp, _)) = send_with_resilient_client(url, RetryPolicy::Idempotent, |client| {
+        a.apply_headers(client.get(url).timeout(Duration::from_secs(8)))
+    })
+    .await
+    else {
         return SubFetchOutcome {
             data: None,
             unauthorized: false,
@@ -2270,11 +2509,7 @@ async fn fetch_usable_groups(
     }
 }
 
-async fn fetch_user_models(
-    client: &reqwest::Client,
-    url: &str,
-    auth: Option<&ZhudongAuth>,
-) -> SubFetchOutcome<Vec<String>> {
+async fn fetch_user_models(url: &str, auth: Option<&ZhudongAuth>) -> SubFetchOutcome<Vec<String>> {
     let Some(a) = auth else {
         return SubFetchOutcome {
             data: Vec::new(),
@@ -2282,14 +2517,11 @@ async fn fetch_user_models(
             refreshed_cookie: None,
         };
     };
-    let Ok(req) = a.apply_headers(client.get(url).timeout(Duration::from_secs(8))) else {
-        return SubFetchOutcome {
-            data: Vec::new(),
-            unauthorized: false,
-            refreshed_cookie: None,
-        };
-    };
-    let Ok(resp) = req.send().await else {
+    let Ok((resp, _)) = send_with_resilient_client(url, RetryPolicy::Idempotent, |client| {
+        a.apply_headers(client.get(url).timeout(Duration::from_secs(8)))
+    })
+    .await
+    else {
         return SubFetchOutcome {
             data: Vec::new(),
             unauthorized: false,
@@ -3773,5 +4005,55 @@ mod tests {
         assert_eq!(map.get(&18448).map(String::as_str), Some("sk-RealKeyA111"));
         assert_eq!(map.get(&18449).map(String::as_str), Some("sk-RealKeyB222"));
         assert!(!map.contains_key(&18450));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resilient_zhudong_request_falls_back_to_direct_when_system_proxy_refuses() {
+        use crate::proxy::http_client::{
+            apply_proxy,
+            test_support::{spawn_ok_server, SystemProxyEnv},
+        };
+
+        let env = SystemProxyEnv::enter();
+        let url = spawn_ok_server();
+        clear_direct_preference();
+
+        // 模拟客户 Windows 残留已关闭的 Clash/VPN 系统代理端口
+        env.set(Some("http://127.0.0.1:1"));
+        apply_proxy(None).expect("build global client while dead system proxy is active");
+
+        let (resp, _) =
+            send_with_resilient_client_inner(&url, true, RetryPolicy::Idempotent, |client| {
+                Ok(client.get(&url).timeout(Duration::from_secs(5)))
+            })
+            .await
+            .expect("resilient client should rescue dead system proxy via direct fallback");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(is_direct_preferred_for_current_gen());
+
+        // 显式配置了全局代理时不应被标记为直连优先
+        apply_proxy(Some("http://127.0.0.1:1")).expect("apply explicit proxy");
+        assert!(!is_direct_preferred_for_current_gen());
+        clear_direct_preference();
+    }
+
+    #[tokio::test]
+    async fn format_zhudong_transport_error_includes_actionable_cause_and_redacts_secrets() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let err = reqwest::Client::new()
+            .get(format!(
+                "http://127.0.0.1:{port}/v1/models?key=sk-SecretLeak999"
+            ))
+            .send()
+            .await
+            .expect_err("closed local port should refuse connection");
+        let msg = format_zhudong_transport_error("连接网关失败", err, &["sk-SecretLeak999"]);
+        assert!(msg.contains("连接网关失败"), "{msg}");
+        assert!(msg.contains("连接被拒绝"), "{msg}");
+        assert!(!msg.contains("sk-SecretLeak999"), "{msg}");
     }
 }
