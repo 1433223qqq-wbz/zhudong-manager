@@ -44,10 +44,14 @@ fn profile_path_in(home: &Path, name: &str) -> PathBuf {
     profile_dir_in(home, name).join("cordis.patch.yml")
 }
 
+fn strip_utf8_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Read the active profile name from DSH Desktop / DSH NEXT's `desktop-next.json`, if present.
 fn read_desktop_next_active_profile(home: &Path) -> Option<String> {
     let text = fs::read_to_string(home.join("desktop-next.json")).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    let value: Value = serde_json::from_str(strip_utf8_bom(&text)).ok()?;
     let name = value.get("active").and_then(Value::as_str)?.trim();
     if is_valid_custom_profile_name(name) {
         Some(name.to_string())
@@ -70,6 +74,18 @@ fn is_valid_custom_profile_name(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn is_backup_profile_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("_backup")
+        || lower.contains("-backup")
+        || lower.ends_with("_bak")
+        || lower.ends_with("-bak")
+        || lower.contains("_bak_")
+        || lower.contains("-bak-")
+        || lower.ends_with("_old")
+        || lower.ends_with("-old")
+}
+
 /// Discover custom profiles created in DSH Desktop / DSH NEXT (`profiles/<name>/package.json`
 /// with a `dsh` manifest section, or the active profile recorded in `desktop-next.json`).
 fn discover_custom_desktop_profiles(home: &Path) -> Vec<String> {
@@ -89,13 +105,17 @@ fn discover_custom_desktop_profiles(home: &Path) -> Vec<String> {
             if TARGET_PROFILES.contains(&name.as_str()) || !is_valid_custom_profile_name(&name) {
                 continue;
             }
+            let is_active = active.as_deref() == Some(name.as_str());
+            if !is_active && is_backup_profile_dir_name(&name) {
+                continue;
+            }
             let manifest_path = path.join("package.json");
             let is_dsh_profile = manifest_path.is_file()
                 && fs::read_to_string(&manifest_path)
                     .ok()
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|text| serde_json::from_str::<Value>(strip_utf8_bom(&text)).ok())
                     .is_some_and(|json| json.get("dsh").is_some_and(Value::is_object));
-            if is_dsh_profile || active.as_deref() == Some(name.as_str()) {
+            if is_dsh_profile || is_active {
                 names.push(name);
             }
         }
@@ -219,7 +239,10 @@ pub(crate) fn credentials_path() -> PathBuf {
 
 fn read_text(path: &Path) -> Result<String, AppError> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
+        Ok(text) => Ok(text
+            .strip_prefix('\u{feff}')
+            .map(str::to_owned)
+            .unwrap_or(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(AppError::io(path, error)),
     }
@@ -228,6 +251,7 @@ fn read_text(path: &Path) -> Result<String, AppError> {
 const INVALID_PROFILE_YAML: &str = "Invalid DeepSeek Harness profile YAML";
 
 pub(crate) fn entries(text: &str) -> Result<Vec<Yaml>, AppError> {
+    let text = strip_utf8_bom(text);
     let value: Yaml = serde_yaml::from_str(text)
         .map_err(|error| AppError::Config(format!("{INVALID_PROFILE_YAML}: {error}")))?;
     match value {
@@ -264,14 +288,148 @@ fn replace_patch(
     index: Option<usize>,
     entry: Option<Yaml>,
 ) -> Result<String, AppError> {
+    let expected_len = match (index, entry.is_some()) {
+        (Some(_), true) => parsed.len(),
+        (Some(_), false) => parsed.len().saturating_sub(1),
+        (None, true) => parsed.len() + 1,
+        (None, false) => parsed.len(),
+    };
     let next = splice_patch(text, parsed, index, entry)?;
     // Removing or rewriting an entry can strand an alias whose anchor lived in it; refuse rather
     // than write a profile DSH can no longer load.
-    entries(&next).map_err(|_| {
+    let reparsed = entries(&next).map_err(|_| {
         AppError::Config(
             "This change would leave a YAML alias without its anchor; edit cordis.patch.yml directly".into(),
         )
     })?;
+    if reparsed.len() != expected_len {
+        return Err(AppError::Config(
+            "DeepSeek Harness profile structure changed unexpectedly; edit cordis.patch.yml directly".into(),
+        ));
+    }
+    Ok(next)
+}
+
+fn is_block_seq_item_at_indent(line: &str, indent: usize) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() <= indent || !bytes[..indent].iter().all(|&b| b == b' ') {
+        return false;
+    }
+    if bytes[indent] != b'-' {
+        return false;
+    }
+    matches!(
+        bytes.get(indent + 1),
+        None | Some(b' ' | b'\t' | b'\r' | b'\n')
+    )
+}
+
+fn is_yaml_doc_start_only(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("---") else {
+        return false;
+    };
+    match rest.as_bytes().first() {
+        None | Some(b'\r' | b'\n') => true,
+        Some(b' ' | b'\t') => {
+            let trimmed = rest.trim();
+            trimmed.is_empty() || trimmed.starts_with('#')
+        }
+        _ => false,
+    }
+}
+
+fn is_yaml_doc_end(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("...") else {
+        return false;
+    };
+    matches!(
+        rest.as_bytes().first(),
+        None | Some(b' ' | b'\t' | b'\r' | b'\n')
+    )
+}
+
+fn detect_root_block_indent(text: &str) -> Option<usize> {
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || is_yaml_doc_start_only(line) {
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        return is_block_seq_item_at_indent(line, indent).then_some(indent);
+    }
+    None
+}
+
+fn leading_header_comments(text: &str) -> String {
+    let mut header = String::new();
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            header.push_str(line);
+        } else {
+            break;
+        }
+    }
+    header
+}
+
+fn indent_block_yaml(yaml: &str, indent: usize) -> String {
+    if indent == 0 {
+        return yaml.to_owned();
+    }
+    let pad = " ".repeat(indent);
+    yaml.split_inclusive('\n')
+        .map(|line| {
+            if line.trim().is_empty() {
+                line.to_owned()
+            } else {
+                format!("{pad}{line}")
+            }
+        })
+        .collect()
+}
+
+/// Safe fallback for valid non-standard YAML layouts (flow sequences like `[{...}]`, JSON arrays,
+/// mixed indentation, or multiline scalars containing column-0 `- ` lines). Refuses if the file
+/// contains YAML tags (`!!js`), anchors, aliases, or merge keys so dynamic entries are never
+/// silently lost.
+fn reserialize_patch_sequence(
+    text: &str,
+    parsed: &[Yaml],
+    index: Option<usize>,
+    entry: Option<Yaml>,
+) -> Result<String, AppError> {
+    if index.is_none() && entry.is_none() {
+        return Ok(text.to_owned());
+    }
+    let mut next_entries = parsed.to_vec();
+    match (index, entry) {
+        (Some(i), Some(e)) => next_entries[i] = e,
+        (Some(i), None) => {
+            next_entries.remove(i);
+        }
+        (None, Some(e)) => next_entries.push(e),
+        (None, None) => unreachable!(),
+    }
+    if !next_entries.is_empty()
+        && text
+            .lines()
+            .any(crate::omp_config::has_yaml_reference_tokens)
+    {
+        return Err(AppError::Config(
+            "This DeepSeek Harness profile uses YAML tags (such as !!js), anchors or aliases in non-standard layout; edit cordis.patch.yml directly".into(),
+        ));
+    }
+    let body = if next_entries.is_empty() {
+        "[]\n".to_owned()
+    } else {
+        serde_yaml::to_string(&next_entries).map_err(|error| AppError::Config(error.to_string()))?
+    };
+    let mut next = leading_header_comments(text);
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&body);
     Ok(next)
 }
 
@@ -281,6 +439,7 @@ fn splice_patch(
     index: Option<usize>,
     entry: Option<Yaml>,
 ) -> Result<String, AppError> {
+    let text = strip_utf8_bom(text);
     // DSH requires a sequence even when the last patch is removed.
     let empty = if parsed.is_empty() || (parsed.len() == 1 && index.is_some()) {
         "[]\n"
@@ -289,7 +448,8 @@ fn splice_patch(
     };
     let reserialized = entry.is_some();
     let replacement = entry
-        .map(|entry| serde_yaml::to_string(&vec![entry]))
+        .as_ref()
+        .map(|entry| serde_yaml::to_string(&[entry]))
         .transpose()
         .map_err(|error| AppError::Config(error.to_string()))?
         .unwrap_or_else(|| empty.to_owned());
@@ -306,21 +466,33 @@ fn splice_patch(
         next.push_str(&replacement);
         return Ok(next);
     }
+    let Some(root_indent) = detect_root_block_indent(text) else {
+        return reserialize_patch_sequence(text, parsed, index, entry);
+    };
     let mut starts = vec![];
+    let mut doc_end = None;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        if line.starts_with("- ") || line.trim_end() == "-" {
+        if !starts.is_empty() && is_yaml_doc_end(line) {
+            doc_end = Some(offset);
+            break;
+        }
+        if is_block_seq_item_at_indent(line, root_indent) {
             starts.push(offset);
         }
         offset += line.len();
     }
     if parsed.len() != starts.len() {
-        return Err(AppError::Config(
-            "Use block-style YAML for the DeepSeek Harness profile".into(),
-        ));
+        return reserialize_patch_sequence(text, parsed, index, entry);
     }
+    let formatted_replacement = if reserialized {
+        indent_block_yaml(&replacement, root_indent)
+    } else {
+        replacement
+    };
+    let content_end = doc_end.unwrap_or(text.len());
     if let Some(index) = index {
-        let end = starts.get(index + 1).copied().unwrap_or(text.len());
+        let end = starts.get(index + 1).copied().unwrap_or(content_end);
         // serde_yaml drops `!!js` tags and expands anchors, so rewriting an entry
         // that uses them would silently change what DSH evaluates.
         if reserialized
@@ -335,21 +507,24 @@ fn splice_patch(
         Ok(format!(
             "{}{}{}",
             &text[..starts[index]],
-            replacement,
+            formatted_replacement,
             &text[end..]
         ))
-    } else if replacement.is_empty() {
+    } else if formatted_replacement.is_empty() {
         Ok(text.into())
     } else {
+        let prefix = &text[..content_end];
+        let suffix = &text[content_end..];
         Ok(format!(
-            "{}{}{}",
-            text,
-            if text.is_empty() || text.ends_with('\n') {
+            "{}{}{}{}",
+            prefix,
+            if prefix.is_empty() || prefix.ends_with('\n') {
                 ""
             } else {
                 "\n"
             },
-            replacement
+            formatted_replacement,
+            suffix
         ))
     }
 }
@@ -630,6 +805,7 @@ fn credential_document(path: &Path) -> Result<Yaml, AppError> {
 }
 
 fn credential_document_from(text: &str) -> Result<Yaml, AppError> {
+    let text = strip_utf8_bom(text);
     if text.trim().is_empty() {
         return Ok(serde_yaml::to_value(json!({"version":1,"refs":{},"records":{}})).unwrap());
     }
@@ -1018,7 +1194,7 @@ pub(crate) fn save_and_commit<T>(
 #[cfg(not(test))]
 fn read_json_abs_path(path: &Path, key: &str) -> Option<PathBuf> {
     let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    let value: Value = serde_json::from_str(strip_utf8_bom(&text)).ok()?;
     let raw = value.get(key).and_then(Value::as_str)?.trim();
     if raw.is_empty() {
         return None;
@@ -3408,5 +3584,136 @@ mod tests {
         let extra_after = profile_text(extra.path(), "desktop").unwrap();
         assert!(!extra_after.contains("zhudong-tok-7"));
         assert!(extra_after.contains("beta-user"));
+    }
+
+    #[test]
+    fn utf8_bom_indented_flow_and_doc_markers_are_handled_safely() {
+        // 1. UTF-8 BOM on line 1 preserves untouched !!js entry byte-for-byte
+        let bom_profile = "\u{feff}- id: other\n  config: { dynamic: !!js process.env.KEEP }\n";
+        let next = update_provider(
+            bom_profile,
+            "zhudong-bom",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap();
+        assert!(!next.starts_with('\u{feff}'));
+        assert!(next.contains("dynamic: !!js process.env.KEEP"));
+        assert!(provider_entry(&next).unwrap()["config"]["providers"]
+            .get("zhudong-bom")
+            .is_some());
+
+        // 2. Uniformly indented root sequence preserves untouched !!js entry
+        let indented =
+            "# header\n  - id: other\n    config:\n      dynamic: !!js process.env.KEEP\n";
+        let next = update_provider(
+            indented,
+            "zhudong-indent",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap();
+        assert!(next.contains("dynamic: !!js process.env.KEEP"));
+        assert_eq!(entries(&next).unwrap().len(), 2);
+        assert!(provider_entry(&next).unwrap()["config"]["providers"]
+            .get("zhudong-indent")
+            .is_some());
+
+        // 3. Flow-style YAML / JSON array converts cleanly to block-style YAML while preserving
+        //    existing plugins, customer providers, and leading comments
+        let flow = "# keep header\n[{\"id\":\"ui-theme\",\"config\":{\"preference\":\"dark\"}},{\"id\":\"llm-pi-ai\",\"config\":{\"providers\":{\"own\":{\"apiKeyEnv\":\"OWN_KEY\"}}}}]\n";
+        let next = update_provider(
+            flow,
+            "zhudong-flow",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap();
+        assert!(next.starts_with("# keep header\n"));
+        assert_eq!(entries(&next).unwrap().len(), 2);
+        let providers = &provider_entry(&next).unwrap()["config"]["providers"];
+        assert_eq!(providers["own"]["apiKeyEnv"], "OWN_KEY");
+        assert!(providers.get("zhudong-flow").is_some());
+
+        // 4. Multiline quoted scalar containing a column-0 `- ` line converts cleanly
+        let multiline_dash =
+            "- id: custom-note\n  config:\n    note: \"line1\n- not-a-root-item\"\n";
+        let next = update_provider(
+            multiline_dash,
+            "zhudong-multi",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap();
+        let parsed_next = entries(&next).unwrap();
+        assert_eq!(parsed_next.len(), 2);
+        assert_eq!(parsed_next[0]["id"], "custom-note");
+        assert!(provider_entry(&next).unwrap()["config"]["providers"]
+            .get("zhudong-multi")
+            .is_some());
+
+        // 5. YAML document markers (`---` ... `...`) keep `...` at the end and preserve !!js
+        let with_markers = "---\n- id: other\n  config: { dynamic: !!js process.env.KEEP }\n...\n";
+        let next = update_provider(
+            with_markers,
+            "zhudong-doc",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap();
+        assert!(next.contains("dynamic: !!js process.env.KEEP"));
+        assert!(next.trim_end().ends_with("..."));
+        assert_eq!(entries(&next).unwrap().len(), 2);
+
+        // 6. Flow-style YAML containing !!js / anchors is still refused (never silently dropped)
+        let flow_tagged = "[{ id: other, config: { dyn: !!js process.env.KEEP } }]\n";
+        let err = update_provider(
+            flow_tagged,
+            "zhudong-tagged",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("YAML tags"), "{err}");
+
+        // 7. UTF-8 BOM on empty/factory profile and credentials document
+        let bom_factory = format!("\u{feff}{FACTORY_PROFILE}");
+        let next = update_provider(
+            &bom_factory,
+            "zhudong-empty",
+            Some(json!({"api":"openai-completions","models":[{"id":"m1"}]})),
+            true,
+        )
+        .unwrap();
+        assert!(!next.starts_with('\u{feff}'));
+        assert!(next.starts_with("# Your patch layer"));
+        assert_eq!(entries(&next).unwrap().len(), 1);
+        assert!(credential_document_from("\u{feff}version: 1\nrefs: {}\n").is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn backup_profile_directories_are_skipped_unless_explicitly_active() {
+        let home = DshHome::new();
+        let root = home.dir.path();
+        init_profiles(root, &["web", "desktop"]);
+
+        let backup_dir = root.join("profiles/desktop_backup_20261009");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(
+            backup_dir.join("package.json"),
+            r#"{"name":"dsh-profile-desktop","private":true,"dsh":{"profile":{"bundles":[]}}}"#,
+        )
+        .unwrap();
+        fs::write(backup_dir.join("cordis.patch.yml"), "{broken").unwrap();
+
+        // Broken backup snapshot must not be picked up or block writes to real profiles
+        let paths = target_paths();
+        assert!(!paths.iter().any(|p| p.starts_with(&backup_dir)));
+        set_provider("zhudong-tok-8", editor_config()).unwrap();
+        assert_eq!(
+            fs::read_to_string(backup_dir.join("cordis.patch.yml")).unwrap(),
+            "{broken"
+        );
     }
 }
