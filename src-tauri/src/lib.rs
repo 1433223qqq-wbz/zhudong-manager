@@ -2063,6 +2063,7 @@ pub fn run() {
             zhudong::commands::zhudong_detect_desktop_clients,
             zhudong::commands::zhudong_reveal_token_key,
             zhudong::commands::zhudong_migrate_legacy_providers,
+            zhudong::commands::zhudong_clear_token_model_limits,
         ]);
 
     let app = builder

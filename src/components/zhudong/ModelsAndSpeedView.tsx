@@ -81,7 +81,7 @@ function inferVendorFromModelId(id: string, liveVendor?: string): string {
   if (lower.startsWith("gemini")) return "Google";
   if (lower.startsWith("grok")) return "xAI";
   if (lower.startsWith("qwen")) return "通义千问";
-  if (lower.startsWith("minimax") || lower.startsWith("abab")) {
+  if (lower.includes("minimax") || lower.startsWith("abab")) {
     return "MiniMax";
   }
   return "其他";

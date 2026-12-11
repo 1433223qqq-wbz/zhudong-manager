@@ -33,7 +33,7 @@ body:
       description: |
         See Settings → About in the app.
         在应用的「设置 → 关于」中查看版本号。
-      placeholder: "e.g. 0.1.23"
+      placeholder: "e.g. 0.1.24"
     validations:
       required: true
 

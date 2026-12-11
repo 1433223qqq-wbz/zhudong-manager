@@ -1694,6 +1694,77 @@ impl ZhudongClient {
         Ok((matched, cookie_deltas))
     }
 
+    /// 清除指定站内令牌的模型白名单限制（先 `GET /api/token/{id}` 读取完整字段，再 `PUT /api/token/` 仅将 `model_limits_enabled` 置为 `false`、`model_limits` 置空，完整保留额度、过期时间、IP 白名单与分组）。
+    pub async fn clear_token_model_limits(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        id: i64,
+        quota_per_unit: i64,
+    ) -> Result<(Option<ZhudongToken>, CookieDeltas), String> {
+        if id <= 0 {
+            return Err("无效的令牌 ID".to_string());
+        }
+        let get_url = format!("{}/api/token/{id}", base_url.trim_end_matches('/'));
+        let active_secrets = auth.active_secrets();
+        let (get_resp, _) = send_zhudong_request(
+            &get_url,
+            "读取令牌详情失败",
+            RetryPolicy::Idempotent,
+            &active_secrets,
+            |client| auth.apply_headers(client.get(&get_url).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
+        let (get_status, get_headers, get_body) = read_response_text(get_resp).await?;
+        let mut cookie_deltas = extract_deltas_for_auth(auth, &get_headers);
+        let get_json = parse_json_body(
+            get_status,
+            &get_body,
+            "GET /api/token/{id}",
+            &active_secrets,
+        )?;
+        check_new_api_envelope(
+            get_status,
+            &get_json,
+            "GET /api/token/{id}",
+            &active_secrets,
+        )?;
+
+        let existing = get_json
+            .get("data")
+            .ok_or_else(|| "站点未返回令牌详情，无法解除模型限制".to_string())?;
+        let payload = build_clear_model_limits_payload(existing, id)?;
+
+        let put_url = format!("{}/api/token/", base_url.trim_end_matches('/'));
+        let next_auth = with_applied_cookie_deltas(auth, &cookie_deltas);
+        let next_secrets = next_auth.active_secrets();
+        let (put_resp, _) = send_zhudong_request(
+            &put_url,
+            "解除令牌模型限制失败",
+            RetryPolicy::ConnectOnly,
+            &next_secrets,
+            |client| {
+                next_auth.apply_headers(
+                    client
+                        .put(&put_url)
+                        .header(CONTENT_TYPE, "application/json")
+                        .json(&payload)
+                        .timeout(REQUEST_TIMEOUT),
+                )
+            },
+        )
+        .await?;
+        let (put_status, put_headers, put_body) = read_response_text(put_resp).await?;
+        cookie_deltas.extend(extract_deltas_for_auth(&next_auth, &put_headers));
+        let put_json = parse_json_body(put_status, &put_body, "PUT /api/token/", &next_secrets)?;
+        check_new_api_envelope(put_status, &put_json, "PUT /api/token/", &next_secrets)?;
+
+        let updated = put_json
+            .get("data")
+            .filter(|d| d.is_object())
+            .map(|d| parse_token_item(d, quota_per_unit));
+        Ok((updated, cookie_deltas))
+    }
+
     /// 删除站内令牌（`DELETE /api/token/{id}`）
     pub async fn delete_token(
         base_url: &str,
@@ -1977,7 +2048,7 @@ impl ZhudongClient {
     }
 
     /// 获取定价与商业分组目录：并发拉取在线 `/api/pricing` + `/api/user/self/groups` + `/api/user/models`
-    /// 并与内置 18 分组 / 37 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
+    /// 并与内置 18 分组 / 38 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
     pub async fn fetch_pricing(
         base_url: &str,
         auth: Option<&ZhudongAuth>,
@@ -2031,6 +2102,29 @@ impl ZhudongClient {
         );
         Ok((snapshot, cookie_deltas))
     }
+}
+
+/// 基于 `GET /api/token/{id}` 返回的完整对象构造「解除模型限制」`PUT /api/token/` 请求体：
+/// 保留原有分组、额度、过期时间、IP 白名单与状态，仅移除 `key` 并将 `model_limits_enabled` 置为 `false`、`model_limits` 置空。
+pub(crate) fn build_clear_model_limits_payload(
+    existing: &Value,
+    expected_id: i64,
+) -> Result<Value, String> {
+    let Some(obj) = existing.as_object() else {
+        return Err("令牌详情格式异常，无法解除模型限制".to_string());
+    };
+    let actual_id = i64_field(existing, &["id"]);
+    if actual_id != expected_id {
+        return Err(format!(
+            "令牌详情 ID 不匹配（期望 {expected_id}，实际 {actual_id}），已中止更新"
+        ));
+    }
+    let mut next = obj.clone();
+    next.remove("key");
+    next.remove("Key");
+    next.insert("model_limits_enabled".to_string(), Value::Bool(false));
+    next.insert("model_limits".to_string(), Value::String(String::new()));
+    Ok(Value::Object(next))
 }
 
 fn with_applied_cookie_deltas(
@@ -2772,7 +2866,7 @@ fn fallback_with_usable_groups(
     snap
 }
 
-/// 将在线 `/api/pricing` 数据与 18 分组 / 37 模型兜底合并（纯函数，便于单测）
+/// 将在线 `/api/pricing` 数据与 18 分组 / 38 模型兜底合并（纯函数，便于单测）
 pub fn merge_pricing_snapshot(
     live_pricing: Option<&Value>,
     usable_groups: Option<&HashMap<String, (f64, String)>>,
@@ -3079,12 +3173,42 @@ mod tests {
         let snap = merge_pricing_snapshot(None, None, &[]);
         assert_eq!(snap.source, "fallback");
         assert_eq!(snap.groups.len(), 18);
-        assert_eq!(snap.models.len(), 37);
+        assert_eq!(snap.models.len(), 38);
 
         let unauth = json!({ "success": false, "message": "无权进行此操作，未登录" });
         let snap2 = merge_pricing_snapshot(Some(&unauth), None, &[]);
         assert_eq!(snap2.source, "fallback");
         assert_eq!(snap2.groups.len(), 18);
+    }
+
+    #[test]
+    fn build_clear_model_limits_payload_preserves_fields_and_strips_key() {
+        let existing = json!({
+            "id": 42,
+            "name": "重型科研测试密钥",
+            "key": "sk-test**********9999",
+            "status": 1,
+            "expired_time": -1,
+            "remain_quota": 0,
+            "unlimited_quota": true,
+            "model_limits_enabled": true,
+            "model_limits": "deepseek-v4.1-flash,deepseek-v4-pro",
+            "allow_ips": "1.2.3.4",
+            "group": "诛冬重型科研",
+            "cross_group_retry": false
+        });
+        let payload = build_clear_model_limits_payload(&existing, 42).unwrap();
+        assert_eq!(payload["id"], 42);
+        assert_eq!(payload["name"], "重型科研测试密钥");
+        assert_eq!(payload["group"], "诛冬重型科研");
+        assert_eq!(payload["unlimited_quota"], true);
+        assert_eq!(payload["allow_ips"], "1.2.3.4");
+        assert_eq!(payload["model_limits_enabled"], false);
+        assert_eq!(payload["model_limits"], "");
+        assert!(payload.get("key").is_none());
+
+        assert!(build_clear_model_limits_payload(&existing, 99999).is_err());
+        assert!(build_clear_model_limits_payload(&json!(null), 42).is_err());
     }
 
     #[test]

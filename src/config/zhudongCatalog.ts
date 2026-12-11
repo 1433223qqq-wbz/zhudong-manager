@@ -120,13 +120,14 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek",
       "deepseek科研",
       "deepseek官key",
+      "诛冬重型科研",
       "deepseek不限量科研卡专属",
       "deepseek不限量卡专属",
       "deepseek低速高并发不限量科研卡专属",
       "deepseek低速高并发不限量卡专属",
     ],
     defaultModel: "deepseek-v4.1-flash",
-    suggestedModels: ["deepseek-v4.1-flash", "deepseek-v4-pro"],
+    suggestedModels: ["deepseek-v4.1-flash", "deepseek-v4-pro", "诛冬"],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -151,13 +152,14 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek",
       "deepseek科研",
       "deepseek官key",
+      "诛冬重型科研",
       "deepseek不限量科研卡专属",
       "deepseek不限量卡专属",
       "deepseek低速高并发不限量科研卡专属",
       "deepseek低速高并发不限量卡专属",
     ],
     defaultModel: "deepseek-v4.1-flash",
-    suggestedModels: ["deepseek-v4.1-flash", "deepseek-v4-pro"],
+    suggestedModels: ["deepseek-v4.1-flash", "deepseek-v4-pro", "诛冬"],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -188,6 +190,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "claude-opus-5-5",
       "gpt-6.2-astra",
       "deepseek-v4-pro",
+      "诛冬",
     ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
@@ -302,6 +305,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek-v4-pro",
       "claude-sonnet-5-5",
       "kimi-k3.1-pro",
+      "诛冬",
     ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
@@ -361,7 +365,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "Claude Code官方纯血max-可外接",
     ],
     defaultModel: "gpt-6.2-sol",
-    suggestedModels: ["gpt-6.2-sol", "deepseek-v4-pro", "claude-sonnet-5-5"],
+    suggestedModels: [
+      "gpt-6.2-sol",
+      "deepseek-v4-pro",
+      "claude-sonnet-5-5",
+      "诛冬",
+    ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -387,6 +396,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "claude-sonnet-5-5",
       "claude-opus-5-5",
       "deepseek-v4-pro",
+      "诛冬",
     ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
@@ -408,7 +418,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "ChatGPT【企业】pro",
     ],
     defaultModel: "claude-sonnet-5-5",
-    suggestedModels: ["claude-sonnet-5-5", "deepseek-v4-pro", "gpt-6.2-sol"],
+    suggestedModels: [
+      "claude-sonnet-5-5",
+      "deepseek-v4-pro",
+      "gpt-6.2-sol",
+      "诛冬",
+    ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -472,20 +487,34 @@ function prioritizeAppModelsWithin(
   return ordered;
 }
 
+export interface GroupModelResolution {
+  /** 严格可用的模型列表（所属分组可用模型 ∩ 令牌白名单），绝不泄露跨分组模型 */
+  options: string[];
+  /** 所属分组本身支持的全部模型（未套用令牌白名单前） */
+  groupModels: string[];
+  /** 令牌启用的模型白名单（未启用或为空时为 null） */
+  tokenLimits: string[] | null;
+  /** 令牌白名单与所属分组可用模型零交集（分组有可用模型，但令牌白名单全部落在该分组之外） */
+  hasModelLimitsConflict: boolean;
+  /** 令牌白名单中不属于当前分组的无效模型（含完全冲突或部分越界） */
+  invalidTokenLimits: string[];
+}
+
 /**
- * 严格按令牌所在分组（及令牌自身模型白名单）解析可选模型列表：
+ * 严格按令牌所在分组（及令牌自身模型白名单）解析可选模型列表与冲突诊断：
  * - 分组有匹配模型时，绝不混入其他分组或应用通用推荐模型；
- * - 仅在分组内对当前应用默认/推荐模型做置顶排序；
- * - 仅当未指定分组或在线/离线均未查到该分组模型时，才回退到通用候选模型。
+ * - 令牌启用 `modelLimitsEnabled` 时，严格取「分组可用模型 ∩ 令牌白名单」，交集为空时返回空数组并标记 `hasModelLimitsConflict = true`（绝不把跨分组的无效白名单展示为可选项）；
+ * - 实时目录确认某专属分组当前无任何可用模型时，同样返回空数组，不泄露无效白名单；
+ * - 仅在未指定分组，或离线兜底目录未收录该自定义新分组时，才回退使用令牌白名单或应用通用推荐模型。
  */
-export function resolveGroupModelOptions(params: {
+export function inspectGroupModelOptions(params: {
   app: Pick<ZhudongAppSpec, "defaultModel" | "suggestedModels">;
   group?: string | null;
   token?: TokenModelLimitsLike | null;
   hasLivePricing: boolean;
   liveModels?: readonly GroupModelCandidate[] | null;
   fallbackModels?: readonly GroupModelCandidate[];
-}): string[] {
+}): GroupModelResolution {
   const {
     app,
     group,
@@ -520,28 +549,56 @@ export function resolveGroupModelOptions(params: {
     return matched;
   };
 
-  const applyTokenLimits = (models: string[]): string[] => {
-    if (!tokenLimits) return models;
-    const limitSet = new Set(tokenLimits);
-    const intersected = models.filter((id) => limitSet.has(id));
-    if (intersected.length > 0) {
-      return prioritizeAppModelsWithin(intersected, app);
+  const resolveWithinGroup = (
+    rawGroupModels: string[],
+  ): GroupModelResolution => {
+    const groupModels = prioritizeAppModelsWithin(rawGroupModels, app);
+    if (!tokenLimits) {
+      return {
+        options: groupModels,
+        groupModels,
+        tokenLimits: null,
+        hasModelLimitsConflict: false,
+        invalidTokenLimits: [],
+      };
     }
-    return prioritizeAppModelsWithin(tokenLimits, app);
+    const groupSet = new Set(groupModels);
+    const limitSet = new Set(tokenLimits);
+    const intersected = groupModels.filter((id) => limitSet.has(id));
+    const invalidTokenLimits = tokenLimits.filter((id) => !groupSet.has(id));
+    return {
+      options: intersected,
+      groupModels,
+      tokenLimits,
+      hasModelLimitsConflict: intersected.length === 0,
+      invalidTokenLimits,
+    };
   };
 
   if (hasLivePricing && liveModels) {
     const groupMatched = collectGroupModels([liveModels]);
     if (groupMatched.length > 0) {
-      return applyTokenLimits(prioritizeAppModelsWithin(groupMatched, app));
-    }
-
-    if (tokenLimits) {
-      return prioritizeAppModelsWithin(tokenLimits, app);
+      return resolveWithinGroup(groupMatched);
     }
 
     if (trimmedGroup !== "") {
-      return [];
+      return {
+        options: [],
+        groupModels: [],
+        tokenLimits,
+        hasModelLimitsConflict: false,
+        invalidTokenLimits: tokenLimits ? [...tokenLimits] : [],
+      };
+    }
+
+    if (tokenLimits) {
+      return {
+        options: prioritizeAppModelsWithin(tokenLimits, app),
+        groupModels: [],
+        tokenLimits,
+        hasModelLimitsConflict: false,
+        invalidTokenLimits: [],
+      };
     }
 
     const liveIds = new Set(liveModels.map((m) => m.id).filter(Boolean));
@@ -567,22 +624,54 @@ export function resolveGroupModelOptions(params: {
         pushUnique(id);
       }
     }
-    return prioritizeAppModelsWithin(fallback, app);
+    return {
+      options: prioritizeAppModelsWithin(fallback, app),
+      groupModels: [],
+      tokenLimits: null,
+      hasModelLimitsConflict: false,
+      invalidTokenLimits: [],
+    };
   }
 
   const offlineMatched = collectGroupModels([liveModels, fallbackModels]);
   if (offlineMatched.length > 0) {
-    return applyTokenLimits(prioritizeAppModelsWithin(offlineMatched, app));
+    return resolveWithinGroup(offlineMatched);
   }
 
   if (tokenLimits) {
-    return prioritizeAppModelsWithin(tokenLimits, app);
+    return {
+      options: prioritizeAppModelsWithin(tokenLimits, app),
+      groupModels: [],
+      tokenLimits,
+      hasModelLimitsConflict: false,
+      invalidTokenLimits: [],
+    };
   }
 
-  return prioritizeAppModelsWithin(
-    [app.defaultModel, ...app.suggestedModels],
-    app,
-  );
+  return {
+    options: prioritizeAppModelsWithin(
+      [app.defaultModel, ...app.suggestedModels],
+      app,
+    ),
+    groupModels: [],
+    tokenLimits: null,
+    hasModelLimitsConflict: false,
+    invalidTokenLimits: [],
+  };
+}
+
+/**
+ * 严格按令牌所在分组（及令牌自身模型白名单）解析可选模型列表（与 `inspectGroupModelOptions` 共用单一真源）。
+ */
+export function resolveGroupModelOptions(params: {
+  app: Pick<ZhudongAppSpec, "defaultModel" | "suggestedModels">;
+  group?: string | null;
+  token?: TokenModelLimitsLike | null;
+  hasLivePricing: boolean;
+  liveModels?: readonly GroupModelCandidate[] | null;
+  fallbackModels?: readonly GroupModelCandidate[];
+}): string[] {
+  return inspectGroupModelOptions(params).options;
 }
 
 export interface FallbackGroupCatalogItem {
@@ -1144,7 +1233,14 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     id: "deepseek-v4-pro",
     vendor: "DeepSeek",
     protocol: "OpenAI Chat",
-    groups: ["deepseek官key", "default"],
+    groups: [
+      "deepseek",
+      "deepseek科研",
+      "deepseek官key",
+      "deepseek不限量卡专属",
+      "deepseek不限量科研卡专属",
+      "default",
+    ],
     billing: "token",
     inPrice: 1.08,
     outPrice: 3.24,
@@ -1202,16 +1298,26 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     outPrice: 5.44,
     tag: "新",
   },
-  // MiniMax (1)
+  // MiniMax (2)
   {
     id: "MiniMax-M4",
     vendor: "MiniMax",
     protocol: "OpenAI / Anthropic",
-    groups: ["MiniMax官key无限制"],
+    groups: ["MiniMax官key无限制", "default"],
     billing: "token",
     inPrice: 0.6,
     outPrice: 2.4,
     tag: "科研",
+  },
+  {
+    id: "sn-minimax-m4",
+    vendor: "MiniMax",
+    protocol: "OpenAI / Anthropic",
+    groups: ["MiniMax官key无限制", "default"],
+    billing: "token",
+    inPrice: 0.6,
+    outPrice: 2.4,
+    tag: "",
   },
   // 诛冬 (1)
   {

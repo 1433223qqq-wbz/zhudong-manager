@@ -1,4 +1,4 @@
-//! 诛冬AI管家 24 个 Tauri IPC 命令入口。
+//! 诛冬AI管家 25 个 Tauri IPC 命令入口。
 
 use tauri::{AppHandle, State};
 
@@ -14,8 +14,9 @@ use super::bridge::{
 };
 use super::client::{normalize_page_number, ZhudongClient};
 use super::types::{
-    is_masked_api_key, mask_secret, normalize_api_key, normalize_base_url, AccessTokenLoginInput,
-    ApiKeyLoginInput, ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput,
+    is_masked_api_key, mask_secret, normalize_api_key, normalize_base_url,
+    resolve_quick_key_group_and_models, AccessTokenLoginInput, ApiKeyLoginInput,
+    ZhudongAppLaunchResult, ZhudongAppSyncStatus, ZhudongCreateTokenInput,
     ZhudongDesktopClientsStatus, ZhudongInjectRequest, ZhudongInjectResult, ZhudongInstallerResult,
     ZhudongKeyBilling, ZhudongLegacyMigrationReport, ZhudongLoginWindowResult, ZhudongLogsPage,
     ZhudongLogsQuery, ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus,
@@ -135,6 +136,13 @@ pub async fn zhudong_list_tokens(
             .ok();
         let (status, remain_cny, used_cny, unlimited_quota) =
             resolve_quick_key_billing_fields(billing.as_ref());
+        let probed_models: &[String] = billing
+            .as_ref()
+            .filter(|b| b.valid)
+            .map(|b| b.models.as_slice())
+            .unwrap_or(&[]);
+        let (resolved_group, model_limits_enabled, model_limits) =
+            resolve_quick_key_group_and_models(snapshot.quick_key_group.as_deref(), probed_models);
         let unit = snapshot.quota_per_unit.max(1) as f64;
         let synthetic = ZhudongToken {
             id: 0,
@@ -149,14 +157,12 @@ pub async fn zhudong_list_tokens(
             remain_cny,
             used_cny,
             unlimited_quota,
-            group: snapshot
-                .quick_key_group
-                .unwrap_or_else(|| "default".to_string()),
+            group: resolved_group,
             expired_time: -1,
             created_time: snapshot.last_synced_at.unwrap_or(0),
             accessed_time: snapshot.last_synced_at.unwrap_or(0),
-            model_limits_enabled: false,
-            model_limits: String::new(),
+            model_limits_enabled,
+            model_limits,
         };
         return Ok(ZhudongTokenListResponse {
             items: vec![synthetic],
@@ -513,6 +519,24 @@ pub async fn zhudong_migrate_legacy_providers(
     tauri::async_runtime::spawn_blocking(move || migrate_legacy_domain_providers(&app_state))
         .await
         .map_err(|e| format!("迁移旧域名供应商任务失败: {e}"))
+}
+
+/// 25. 一键解除指定站内令牌的模型白名单限制（解决模型限制与所属分组不匹配问题）
+#[tauri::command]
+pub async fn zhudong_clear_token_model_limits(
+    zhudong: State<'_, ZhudongState>,
+    id: i64,
+) -> Result<bool, String> {
+    with_account_auth(
+        zhudong.inner(),
+        move |base_url, quota_per_unit, auth| async move {
+            let (_, deltas) =
+                ZhudongClient::clear_token_model_limits(&base_url, &auth, id, quota_per_unit)
+                    .await?;
+            Ok((true, deltas))
+        },
+    )
+    .await
 }
 
 fn resolve_quick_key_billing_fields(billing: Option<&ZhudongKeyBilling>) -> (i32, f64, f64, bool) {

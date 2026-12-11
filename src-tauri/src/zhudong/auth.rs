@@ -19,10 +19,10 @@ use super::client::{
 };
 use super::store::ZhudongStore;
 use super::types::{
-    normalize_api_key, normalize_base_url, validate_same_origin_path, AccessTokenLoginInput,
-    ApiKeyLoginInput, ZhudongLoginWindowResult, ZhudongSessionSnapshot, AUTH_CHANGED_EVENT,
-    AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY, AUTH_MODE_WEB_SESSION, LOGIN_WINDOW_LABEL,
-    WEB_LOGIN_COMPLETED_EVENT,
+    normalize_api_key, normalize_base_url, resolve_quick_key_group_and_models,
+    validate_same_origin_path, AccessTokenLoginInput, ApiKeyLoginInput, ZhudongLoginWindowResult,
+    ZhudongSessionSnapshot, AUTH_CHANGED_EVENT, AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY,
+    AUTH_MODE_WEB_SESSION, LOGIN_WINDOW_LABEL, WEB_LOGIN_COMPLETED_EVENT,
 };
 use super::ZhudongState;
 
@@ -1205,7 +1205,13 @@ pub async fn login_with_api_key(
     let store_save = state.store.clone();
     let save_base_url = base_url.clone();
     let save_key = normalized_key.clone();
-    let group = input.group;
+    let (resolved_group, _, _) =
+        resolve_quick_key_group_and_models(input.group.as_deref(), &probe.models);
+    let group = if resolved_group.is_empty() {
+        input.group
+    } else {
+        Some(resolved_group)
+    };
     let label = input.label;
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
         store_save.save_api_key_session_with_commit(

@@ -496,6 +496,16 @@ export function useZhudongDeleteToken() {
   });
 }
 
+export function useZhudongClearTokenModelLimits() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => zhudongApi.clearTokenModelLimits(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+    },
+  });
+}
+
 export function useZhudongRedeemCode() {
   const queryClient = useQueryClient();
   return useMutation({

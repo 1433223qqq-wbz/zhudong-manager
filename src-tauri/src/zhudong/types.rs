@@ -1,4 +1,4 @@
-//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 18 分组 / 37 模型兜底目录。
+//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 18 分组 / 38 模型兜底目录。
 
 use serde::{Deserialize, Serialize};
 
@@ -749,7 +749,7 @@ pub fn sanitize_slug(input: &str) -> String {
 }
 
 // ============================================================================
-// 内置权威兜底目录：18 分组（14 商业分组 + 4 订阅卡分组）+ 37 活跃模型（与 zdai.xyz 同步）
+// 内置权威兜底目录：18 分组（14 商业分组 + 4 订阅卡分组）+ 38 活跃模型（与 zdai.xyz 同步）
 // ============================================================================
 
 /// 18 个诛冬分组兜底列表（14 个商业分组 + 4 个 DeepSeek 不限量订阅卡分组）
@@ -937,7 +937,7 @@ fn mk_model(
     }
 }
 
-/// 37 个诛冬活跃模型兜底目录
+/// 38 个诛冬活跃模型兜底目录
 pub fn fallback_models() -> Vec<ZhudongModelInfo> {
     vec![
         // Anthropic Claude (15)
@@ -1334,7 +1334,14 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "deepseek-v4-pro",
             "DeepSeek",
             "OpenAI Chat",
-            &["deepseek官key", "default"],
+            &[
+                "deepseek",
+                "deepseek科研",
+                "deepseek官key",
+                "deepseek不限量卡专属",
+                "deepseek不限量科研卡专属",
+                "default",
+            ],
             "token",
             1.08,
             3.24,
@@ -1392,16 +1399,26 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             8.0,
             "高稳",
         ),
-        // MiniMax (1)
+        // MiniMax (2)
         mk_model(
             "MiniMax-M4",
             "MiniMax",
             "OpenAI / Anthropic",
-            &["MiniMax官key无限制"],
+            &["MiniMax官key无限制", "default"],
             "token",
             0.6,
             2.4,
             "科研",
+        ),
+        mk_model(
+            "sn-minimax-m4",
+            "MiniMax",
+            "OpenAI / Anthropic",
+            &["MiniMax官key无限制", "default"],
+            "token",
+            0.6,
+            2.4,
+            "",
         ),
         // Zhudong (1)
         mk_model(
@@ -1440,7 +1457,7 @@ pub fn infer_vendor(model_id: &str) -> String {
         "xAI".into()
     } else if lower.starts_with("qwen") {
         "通义千问".into()
-    } else if lower.starts_with("minimax") || lower.starts_with("abab") {
+    } else if lower.contains("minimax") || lower.starts_with("abab") {
         "MiniMax".into()
     } else if model_id.contains("诛冬") {
         "诛冬".into()
@@ -1456,6 +1473,114 @@ pub fn fallback_pricing_snapshot() -> ZhudongPricingSnapshot {
         groups: fallback_groups(),
         models: fallback_models(),
     }
+}
+
+/// 依据单 Key 实测 `/v1/models` 返回的真实可用模型列表，校准用户所选分组并锁定该 Key 实测模型集合：
+/// - 若 `/v1/models` 未返回模型（离线或受限），保留用户所选分组且不启用模型白名单；
+/// - 若所选分组本身已支持至少 1 个实测模型，保留该分组并用实测模型集合作为 `model_limits`；
+/// - 若所选分组与实测模型完全不兼容（例如粘贴了「诛冬重型科研」Key 却误选成 Claude/DeepSeek 分组），
+///   按内置目录精确匹配最契合的专属分组（如 `["诛冬"]` -> `"诛冬重型科研"`）；若实测模型属于未知新分组则置空分组以直接展示实测模型。
+pub fn resolve_quick_key_group_and_models(
+    selected_group: Option<&str>,
+    probed_models: &[String],
+) -> (String, bool, String) {
+    let selected = selected_group.map(str::trim).unwrap_or("");
+    let mut cleaned_models: Vec<String> = Vec::new();
+    for m in probed_models {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && !cleaned_models.iter().any(|existing| existing == trimmed) {
+            cleaned_models.push(trimmed.to_string());
+        }
+    }
+
+    if cleaned_models.is_empty() {
+        let fallback_group = if selected.is_empty() {
+            "default".to_string()
+        } else {
+            selected.to_string()
+        };
+        return (fallback_group, false, String::new());
+    }
+
+    let catalog = fallback_models();
+    let models_for_group = |group_name: &str| -> Vec<&str> {
+        catalog
+            .iter()
+            .filter(|m| m.groups.iter().any(|g| g.trim() == group_name))
+            .map(|m| m.id.as_str())
+            .collect()
+    };
+
+    let selected_known_models = if selected.is_empty() {
+        Vec::new()
+    } else {
+        models_for_group(selected)
+    };
+
+    let resolved_group = if !selected.is_empty()
+        && !selected_known_models.is_empty()
+        && cleaned_models
+            .iter()
+            .any(|pm| selected_known_models.iter().any(|gm| gm == pm))
+    {
+        selected.to_string()
+    } else {
+        let mut group_order: Vec<String> = fallback_groups().into_iter().map(|g| g.name).collect();
+        for m in &catalog {
+            for g in &m.groups {
+                let name = g.trim();
+                if !name.is_empty()
+                    && name != "default"
+                    && !group_order.iter().any(|existing| existing == name)
+                {
+                    group_order.push(name.to_string());
+                }
+            }
+        }
+
+        let mut best_group: Option<(String, usize, usize, bool)> = None;
+        for group_name in &group_order {
+            if group_name == "default" {
+                continue;
+            }
+            let gm = models_for_group(group_name);
+            if gm.is_empty() {
+                continue;
+            }
+            let overlap = cleaned_models
+                .iter()
+                .filter(|pm| gm.iter().any(|m| m == pm))
+                .count();
+            if overlap == 0 {
+                continue;
+            }
+            let exact_subset = overlap == cleaned_models.len();
+            let extra = gm.len().saturating_sub(overlap);
+            let is_better = match &best_group {
+                None => true,
+                Some((_, best_overlap, best_extra, best_exact)) => {
+                    (exact_subset && !*best_exact)
+                        || (exact_subset == *best_exact
+                            && (overlap > *best_overlap
+                                || (overlap == *best_overlap && extra < *best_extra)))
+                }
+            };
+            if is_better {
+                best_group = Some((group_name.clone(), overlap, extra, exact_subset));
+            }
+        }
+
+        if let Some((matched, _, _, _)) = best_group {
+            matched
+        } else if !selected.is_empty() && selected_known_models.is_empty() {
+            // 用户选择了未收录于兜底目录的站点自定义新分组，保留其分组名
+            selected.to_string()
+        } else {
+            String::new()
+        }
+    };
+
+    (resolved_group, true, cleaned_models.join(","))
 }
 
 #[cfg(test)]
@@ -1647,11 +1772,11 @@ mod tests {
     }
 
     #[test]
-    fn fallback_pricing_has_18_groups_and_37_models() {
+    fn fallback_pricing_has_18_groups_and_38_models() {
         let snapshot = fallback_pricing_snapshot();
         assert_eq!(snapshot.source, "fallback");
         assert_eq!(snapshot.groups.len(), 18);
-        assert_eq!(snapshot.models.len(), 37);
+        assert_eq!(snapshot.models.len(), 38);
         assert!(snapshot.groups.iter().any(|g| g.name == "deepseek"));
         assert!(snapshot.groups.iter().any(|g| g.name == "deepseek科研"));
         assert!(snapshot
@@ -1673,6 +1798,7 @@ mod tests {
         assert!(snapshot.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
         assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.2-astra"));
         assert!(snapshot.models.iter().any(|m| m.id == "MiniMax-M4"));
+        assert!(snapshot.models.iter().any(|m| m.id == "sn-minimax-m4"));
         assert!(snapshot.models.iter().any(|m| m.id == "诛冬"));
 
         let ds_pro = snapshot
@@ -1680,7 +1806,15 @@ mod tests {
             .iter()
             .find(|m| m.id == "deepseek-v4-pro")
             .unwrap();
-        assert_eq!(ds_pro.groups, ["deepseek官key", "default"]);
+        assert!(ds_pro.groups.iter().any(|g| g == "deepseek"));
+        assert!(ds_pro.groups.iter().any(|g| g == "deepseek科研"));
+        assert!(ds_pro.groups.iter().any(|g| g == "deepseek官key"));
+        assert!(ds_pro.groups.iter().any(|g| g == "deepseek不限量卡专属"));
+        assert!(ds_pro
+            .groups
+            .iter()
+            .any(|g| g == "deepseek不限量科研卡专属"));
+        assert!(ds_pro.groups.iter().any(|g| g == "default"));
 
         let ds_flash = snapshot
             .models
@@ -1691,8 +1825,53 @@ mod tests {
         assert!(ds_flash.groups.iter().any(|g| g == "deepseek科研"));
         assert!(ds_flash.groups.iter().any(|g| g == "deepseek官key"));
 
+        let zhudong = snapshot.models.iter().find(|m| m.id == "诛冬").unwrap();
+        assert_eq!(zhudong.groups, ["诛冬重型科研"]);
+
         assert_eq!(infer_vendor("MiniMax-M4"), "MiniMax");
+        assert_eq!(infer_vendor("sn-minimax-m4"), "MiniMax");
         assert_eq!(infer_vendor("诛冬"), "诛冬");
+    }
+
+    #[test]
+    fn quick_key_group_resolution_auto_corrects_mismatched_group_from_probed_models() {
+        // Pasting a 诛冬重型科研 key while leaving group dropdown on deepseek科研 / Claude Code auto-corrects to 诛冬重型科研
+        assert_eq!(
+            resolve_quick_key_group_and_models(Some("deepseek科研"), &["诛冬".to_string()]),
+            ("诛冬重型科研".to_string(), true, "诛冬".to_string())
+        );
+        assert_eq!(
+            resolve_quick_key_group_and_models(
+                Some("Claude Code官方纯血max-可外接"),
+                &["诛冬".to_string()]
+            ),
+            ("诛冬重型科研".to_string(), true, "诛冬".to_string())
+        );
+        // Compatible group is preserved while still scoping model_limits to live probed models
+        assert_eq!(
+            resolve_quick_key_group_and_models(
+                Some("deepseek科研"),
+                &["deepseek-v4.1-flash".to_string()]
+            ),
+            (
+                "deepseek科研".to_string(),
+                true,
+                "deepseek-v4.1-flash".to_string()
+            )
+        );
+        // Unknown brand-new server model does not conflict against a mismatched known group
+        assert_eq!(
+            resolve_quick_key_group_and_models(
+                Some("deepseek"),
+                &["future-unlisted-model".to_string()]
+            ),
+            (String::new(), true, "future-unlisted-model".to_string())
+        );
+        // Empty probed list (offline) preserves selected group without enabling limits
+        assert_eq!(
+            resolve_quick_key_group_and_models(Some("诛冬重型科研"), &[]),
+            ("诛冬重型科研".to_string(), false, String::new())
+        );
     }
 
     #[test]

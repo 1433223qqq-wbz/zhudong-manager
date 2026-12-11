@@ -400,6 +400,10 @@ export const zhudongApi = {
     return await invoke<boolean>("zhudong_delete_token", { id });
   },
 
+  async clearTokenModelLimits(id: number): Promise<boolean> {
+    return await invoke<boolean>("zhudong_clear_token_model_limits", { id });
+  },
+
   async revealTokenKey(id: number): Promise<string> {
     return await invoke<string>("zhudong_reveal_token_key", { id });
   },

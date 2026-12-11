@@ -44,7 +44,7 @@ import {
 import {
   getGroupRatioBadge,
   getZhudongConfigAppId,
-  resolveGroupModelOptions,
+  inspectGroupModelOptions,
   ZHUDONG_APPS,
   ZHUDONG_DOCS_URL,
   ZHUDONG_FALLBACK_GROUPS,
@@ -57,6 +57,7 @@ import {
 import {
   useZhudongAppsSyncStatus,
   useZhudongBatchInjectProviders,
+  useZhudongClearTokenModelLimits,
   useZhudongCreateToken,
   useZhudongDeactivateProvider,
   useZhudongDeleteToken,
@@ -360,6 +361,7 @@ export function MyAiAppsView({
 
   const createTokenMutation = useZhudongCreateToken();
   const deleteTokenMutation = useZhudongDeleteToken();
+  const clearModelLimitsMutation = useZhudongClearTokenModelLimits();
   const injectMutation = useZhudongInjectProvider();
   const batchInjectMutation = useZhudongBatchInjectProviders();
   const migrateLegacyMutation = useZhudongMigrateLegacyProviders();
@@ -415,6 +417,9 @@ export function MyAiAppsView({
   const [deactivatingKeys, setDeactivatingKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [clearingLimitTokenIds, setClearingLimitTokenIds] = useState<
+    ReadonlySet<number>
+  >(() => new Set());
   const [quickCreating, setQuickCreating] = useState(false);
   const [restartingAppId, setRestartingAppId] =
     useState<ZhudongManagedAppId | null>(null);
@@ -429,6 +434,7 @@ export function MyAiAppsView({
   const batchSubmittingRef = useRef(false);
   const injectingKeysRef = useRef<Set<string>>(new Set());
   const deactivatingKeysRef = useRef<Set<string>>(new Set());
+  const clearingLimitTokenIdsRef = useRef<Set<number>>(new Set());
   const probingGatewayAppsRef = useRef<Set<AppId>>(new Set());
 
   // Clear per-account ephemeral selections and targets whenever user / auth state changes
@@ -702,18 +708,24 @@ export function MyAiAppsView({
     }
   }, [createOpen, availableGroups, newTokenGroup, primaryRecommendedGroup]);
 
-  const getModelOptionsFor = (
+  const getModelResolutionFor = (
     app: ZhudongAppSpec,
     group?: string | null,
     token?: ZhudongToken | null,
   ) =>
-    resolveGroupModelOptions({
+    inspectGroupModelOptions({
       app,
       group,
       token,
       hasLivePricing,
       liveModels: pricingQuery.data?.models,
     });
+
+  const getModelOptionsFor = (
+    app: ZhudongAppSpec,
+    group?: string | null,
+    token?: ZhudongToken | null,
+  ) => getModelResolutionFor(app, group, token).options;
 
   const getExpectedProviderIdForToken = (token: ZhudongToken): string => {
     return token.id > 0
@@ -1284,7 +1296,7 @@ export function MyAiAppsView({
         : app.recommendedGroups;
     const isCompatible = (t: ZhudongToken) =>
       !isTokenGroupUnavailable(t) &&
-      getModelOptionsFor(app, t.group || "default", t).length > 0;
+      getModelOptionsFor(app, t.group, t).length > 0;
     return (
       enabledTokens.find(
         (t) => isRecommendedGroup(t.group, recGroups) && isCompatible(t),
@@ -1362,8 +1374,7 @@ export function MyAiAppsView({
     token?: ZhudongToken,
   ): string => {
     if (!token) return "";
-    const group = token.group || "default";
-    return getModelOptionsFor(appSpec, group, token)[0] ?? "";
+    return getModelOptionsFor(appSpec, token.group, token)[0] ?? "";
   };
 
   const batchUniqueConfigCount = useMemo(() => {
@@ -1451,7 +1462,7 @@ export function MyAiAppsView({
       if (!tok) continue;
       seenConfigApps.add(configAppId);
       const group = tok.group || "default";
-      const modelOptions = getModelOptionsFor(appSpec, group, tok);
+      const modelOptions = getModelOptionsFor(appSpec, tok.group, tok);
       const batchModel = getBatchModelForApp(appSpec, tok);
       if (isTokenGroupUnavailable(tok) || !batchModel) {
         skippedApps.push(appSpec.shortName);
@@ -1581,6 +1592,58 @@ export function MyAiAppsView({
         if (!prev.has(targetConfigAppId)) return prev;
         const next = new Set(prev);
         next.delete(targetConfigAppId);
+        return next;
+      });
+    }
+  };
+
+  const handleClearTokenModelLimits = async (
+    token: ZhudongToken,
+    groupModels: readonly string[],
+  ) => {
+    if (!isAccountLoggedIn || token.id <= 0) return;
+    if (clearingLimitTokenIdsRef.current.has(token.id)) return;
+    clearingLimitTokenIdsRef.current.add(token.id);
+    setClearingLimitTokenIds((prev) => {
+      const next = new Set(prev);
+      next.add(token.id);
+      return next;
+    });
+    try {
+      await clearModelLimitsMutation.mutateAsync(token.id);
+      const tokenSuffix = `:tok-${token.id}`;
+      setSelectedModels((prev) => {
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.endsWith(tokenSuffix)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+      const modelsHint =
+        groupModels.length > 0
+          ? `，当前分组可用模型：${groupModels.slice(0, 4).join("、")}${groupModels.length > 4 ? " 等" : ""}`
+          : "";
+      const activeHint = isTokenActiveInCurrentApp(token)
+        ? "；请点击「更新」将正确模型重新写入客户端"
+        : "";
+      toast.success(
+        `已解除密钥「${token.name}」的模型限制${modelsHint}${activeHint}`,
+      );
+    } catch (error) {
+      toast.error("解除令牌模型限制失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      clearingLimitTokenIdsRef.current.delete(token.id);
+      setClearingLimitTokenIds((prev) => {
+        if (!prev.has(token.id)) return prev;
+        const next = new Set(prev);
+        next.delete(token.id);
         return next;
       });
     }
@@ -1906,6 +1969,9 @@ export function MyAiAppsView({
                           诛冬线路生效中
                           {currentAppSync.activeProviderName
                             ? ` · ${currentAppSync.activeProviderName}`
+                            : ""}
+                          {currentActiveProvider?.model
+                            ? ` · 模型 ${currentActiveProvider.model}`
                             : ""}
                         </span>
                       )
@@ -2452,16 +2518,29 @@ export function MyAiAppsView({
                         isActive && tokenProvider?.usesLegacyDomain,
                       );
                       const cardKey = `${selectedConfigAppId}:tok-${token.id}`;
-                      const modelOptions = getModelOptionsFor(
+                      const modelResolution = getModelResolutionFor(
                         selectedApp,
                         token.group,
                         token,
                       );
+                      const modelOptions = modelResolution.options;
+                      const hasModelLimitsConflict =
+                        modelResolution.hasModelLimitsConflict;
                       const selectedModel = getSelectedModelForCard(
                         cardKey,
                         selectedApp,
                         token.group,
                         token,
+                      );
+                      const configuredModel =
+                        tokenProvider?.model?.trim() || "";
+                      const hasStaleWrittenModel = Boolean(
+                        isActive &&
+                          configuredModel &&
+                          modelResolution.groupModels.length > 0 &&
+                          !modelResolution.groupModels.includes(
+                            configuredModel,
+                          ),
                       );
                       const isDisabledToken = token.status !== 1;
                       const isNoAvailableModels = modelOptions.length === 0;
@@ -2474,231 +2553,326 @@ export function MyAiAppsView({
                         ? "该密钥已禁用或额度耗尽，无法写入配置"
                         : isGroupUnavailable
                           ? "该分组已在站点下架或当前账号不可用，无法写入配置"
-                          : isNoAvailableModels
-                            ? "该分组当前暂无可用模型，无法写入配置"
-                            : undefined;
+                          : hasModelLimitsConflict
+                            ? `该密钥模型限制（${(modelResolution.tokenLimits ?? []).join("、")}）与「${token.group || "default"}」分组可用模型（${modelResolution.groupModels.join("、")}）冲突，请先解除模型限制`
+                            : isNoAvailableModels
+                              ? "该分组当前暂无可用模型，无法写入配置"
+                              : undefined;
                       const quotaLabel = token.unlimitedQuota
                         ? "无限额度"
                         : `剩余 ${formatCny(token.remainCny)}`;
                       const busyThis = injectingKeys.has(cardKey);
                       const busyDeactivate = deactivatingKeys.has(cardKey);
+                      const busyClearLimits = clearingLimitTokenIds.has(
+                        token.id,
+                      );
 
                       return (
                         <div
                           key={`${token.id}-${token.maskedKey}`}
                           className={cn(
-                            "zd-card flex flex-wrap items-center justify-between gap-4 rounded-panel px-4 py-3.5 transition-all",
+                            "zd-card flex flex-col gap-2.5 rounded-panel px-4 py-3.5 transition-all",
                             isActive &&
                               "border-[var(--zd-brand-border)] ring-1 ring-[var(--zd-brand-border)]",
                             isDisabledToken && "opacity-65",
                           )}
                         >
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="truncate text-[14px] font-semibold text-fg-1">
-                                {token.name}
-                              </span>
-                              {isApiKeyMode && token.id === 0 && (
-                                <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
-                                  单 Key 极速模式
+                          <div className="flex flex-wrap items-center justify-between gap-4">
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="truncate text-[14px] font-semibold text-fg-1">
+                                  {token.name}
                                 </span>
-                              )}
-                              {recommended && (
-                                <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
-                                  推荐线路
-                                </span>
-                              )}
-                              {isActive &&
-                                (isTokenLegacy ? (
+                                {isApiKeyMode && token.id === 0 && (
+                                  <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
+                                    单 Key 极速模式
+                                  </span>
+                                )}
+                                {recommended && (
+                                  <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
+                                    推荐线路
+                                  </span>
+                                )}
+                                {isActive &&
+                                  (isTokenLegacy ? (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning-text">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      旧域名待迁移
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success-text">
+                                      <Check className="h-3 w-3" />
+                                      使用中
+                                    </span>
+                                  ))}
+                                {hasModelLimitsConflict && (
                                   <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning-text">
                                     <AlertTriangle className="h-3 w-3" />
-                                    旧域名待迁移
+                                    模型限制冲突
                                   </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 text-[10.5px] font-semibold text-success-text">
-                                    <Check className="h-3 w-3" />
-                                    使用中
+                                )}
+                                {!hasModelLimitsConflict &&
+                                  hasStaleWrittenModel && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning-text">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      已写入模型待更新
+                                    </span>
+                                  )}
+                                {isDisabledToken && (
+                                  <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
+                                    已禁用/耗尽
                                   </span>
-                                ))}
-                              {isDisabledToken && (
-                                <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
-                                  已禁用/耗尽
-                                </span>
-                              )}
-                            </div>
+                                )}
+                              </div>
 
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-2">
-                              <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 font-medium text-fg-1">
-                                {token.group || "default"}
-                                <span className="text-action-text">
-                                  · {getLiveGroupRatioBadge(token.group)}
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-2">
+                                <span className="inline-flex items-center gap-1 rounded bg-subtle px-1.5 py-0.5 font-medium text-fg-1">
+                                  {token.group ||
+                                    (isApiKeyMode && token.id === 0
+                                      ? "自动识别分组"
+                                      : "default")}
+                                  {token.group && (
+                                    <span className="text-action-text">
+                                      · {getLiveGroupRatioBadge(token.group)}
+                                    </span>
+                                  )}
                                 </span>
-                              </span>
-                              {isGroupUnavailable && (
-                                <span
-                                  className="rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-medium text-warning-text"
-                                  title="该分组已在站点下架或当前账号不可用，建议新建可用分组密钥"
-                                >
-                                  分组已下架或不可用
-                                </span>
-                              )}
-                              <span className="tabular-nums">{quotaLabel}</span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void (async () => {
-                                    let rawKey = token.key;
-                                    if (
-                                      (rawKey.includes("*") ||
-                                        rawKey.includes("•")) &&
-                                      token.id > 0
-                                    ) {
-                                      rawKey = await zhudongApi.revealTokenKey(
-                                        token.id,
-                                      );
-                                    }
-                                    if (
-                                      !rawKey ||
-                                      rawKey.includes("*") ||
-                                      rawKey.includes("•")
-                                    ) {
-                                      throw new Error(
-                                        "未能获取完整明文密钥，请刷新后重试",
-                                      );
-                                    }
-                                    await copyText(rawKey);
-                                    toast.success(
-                                      `已复制密钥「${token.name}」`,
-                                    );
-                                  })().catch((error) =>
-                                    toast.error("复制密钥失败", {
-                                      description:
-                                        extractErrorMessage(error) || undefined,
-                                    }),
-                                  );
-                                }}
-                                className="inline-flex items-center gap-1 font-mono text-fg-3 hover:text-action-text"
-                                title="点击复制完整 sk- 密钥"
-                              >
-                                {token.maskedKey}
-                                <Copy className="h-3 w-3" />
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Select
-                              disabled={modelOptions.length === 0}
-                              value={
-                                modelOptions.length > 0 ? selectedModel : ""
-                              }
-                              onValueChange={(value) =>
-                                setSelectedModels((prev) => ({
-                                  ...prev,
-                                  [cardKey]: value,
-                                }))
-                              }
-                            >
-                              <SelectTrigger
-                                aria-label={`为 ${token.name} 选择默认模型`}
-                                className="h-control-sm w-[195px] font-mono text-[12px]"
-                              >
-                                <SelectValue placeholder="该分组暂无可用模型" />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {modelOptions.map((m) => (
-                                  <SelectItem
-                                    key={m}
-                                    value={m}
-                                    className="font-mono text-[12px]"
+                                {isGroupUnavailable && (
+                                  <span
+                                    className="rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-medium text-warning-text"
+                                    title="该分组已在站点下架或当前账号不可用，建议新建可用分组密钥"
                                   >
-                                    {m}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
+                                    分组已下架或不可用
+                                  </span>
+                                )}
+                                <span className="tabular-nums">
+                                  {quotaLabel}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void (async () => {
+                                      let rawKey = token.key;
+                                      if (
+                                        (rawKey.includes("*") ||
+                                          rawKey.includes("•")) &&
+                                        token.id > 0
+                                      ) {
+                                        rawKey =
+                                          await zhudongApi.revealTokenKey(
+                                            token.id,
+                                          );
+                                      }
+                                      if (
+                                        !rawKey ||
+                                        rawKey.includes("*") ||
+                                        rawKey.includes("•")
+                                      ) {
+                                        throw new Error(
+                                          "未能获取完整明文密钥，请刷新后重试",
+                                        );
+                                      }
+                                      await copyText(rawKey);
+                                      toast.success(
+                                        `已复制密钥「${token.name}」`,
+                                      );
+                                    })().catch((error) =>
+                                      toast.error("复制密钥失败", {
+                                        description:
+                                          extractErrorMessage(error) ||
+                                          undefined,
+                                      }),
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 font-mono text-fg-3 hover:text-action-text"
+                                  title="点击复制完整 sk- 密钥"
+                                >
+                                  {token.maskedKey}
+                                  <Copy className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
 
-                            {isActive ? (
-                              <>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Select
+                                disabled={modelOptions.length === 0}
+                                value={
+                                  modelOptions.length > 0 ? selectedModel : ""
+                                }
+                                onValueChange={(value) =>
+                                  setSelectedModels((prev) => ({
+                                    ...prev,
+                                    [cardKey]: value,
+                                  }))
+                                }
+                              >
+                                <SelectTrigger
+                                  aria-label={`为 ${token.name} 选择默认模型`}
+                                  className="h-control-sm w-[195px] font-mono text-[12px]"
+                                >
+                                  <SelectValue
+                                    placeholder={
+                                      hasModelLimitsConflict
+                                        ? "模型限制与分组冲突"
+                                        : "该分组暂无可用模型"
+                                    }
+                                  />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {modelOptions.map((m) => (
+                                    <SelectItem
+                                      key={m}
+                                      value={m}
+                                      className="font-mono text-[12px]"
+                                    >
+                                      {m}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+
+                              {isActive ? (
+                                <>
+                                  <Button
+                                    type="button"
+                                    variant="neutral"
+                                    size="compact"
+                                    disabled={cannotInjectToken}
+                                    title={
+                                      injectDisabledTitle ??
+                                      "按当前所选模型重新写入配置"
+                                    }
+                                    onClick={() =>
+                                      void handleInjectToken(
+                                        token,
+                                        selectedModel,
+                                      )
+                                    }
+                                  >
+                                    {busyThis ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <RefreshCw className="h-3.5 w-3.5" />
+                                    )}
+                                    更新
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="neutral"
+                                    size="compact"
+                                    disabled={anyActionPendingCurrentApp}
+                                    title={
+                                      selectedApp.supportsOfficialSwitch
+                                        ? `关闭该密钥并自动还原 ${selectedApp.name} 原有配置（若无则还原官方）`
+                                        : `从 ${selectedApp.name} 当前配置中移除（保留站内密钥）`
+                                    }
+                                    onClick={() =>
+                                      void handleDeactivateToken(token)
+                                    }
+                                    className="text-danger-text hover:bg-danger-soft"
+                                  >
+                                    {busyDeactivate ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <PowerOff className="h-3.5 w-3.5" />
+                                    )}
+                                    关闭
+                                  </Button>
+                                </>
+                              ) : (
                                 <Button
                                   type="button"
-                                  variant="neutral"
+                                  variant="solid"
                                   size="compact"
                                   disabled={cannotInjectToken}
-                                  title={
-                                    injectDisabledTitle ??
-                                    "按当前所选模型重新写入配置"
-                                  }
+                                  title={injectDisabledTitle}
                                   onClick={() =>
                                     void handleInjectToken(token, selectedModel)
                                   }
+                                  className="min-w-[92px]"
                                 >
                                   {busyThis ? (
                                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   ) : (
-                                    <RefreshCw className="h-3.5 w-3.5" />
+                                    <>
+                                      启用
+                                      <ArrowRight className="h-3.5 w-3.5" />
+                                    </>
                                   )}
-                                  更新
                                 </Button>
+                              )}
+
+                              {isAccountLoggedIn && token.id > 0 && (
                                 <Button
                                   type="button"
-                                  variant="neutral"
-                                  size="compact"
-                                  disabled={anyActionPendingCurrentApp}
-                                  title={
-                                    selectedApp.supportsOfficialSwitch
-                                      ? `关闭该密钥并自动还原 ${selectedApp.name} 原有配置（若无则还原官方）`
-                                      : `从 ${selectedApp.name} 当前配置中移除（保留站内密钥）`
-                                  }
-                                  onClick={() =>
-                                    void handleDeactivateToken(token)
-                                  }
-                                  className="text-danger-text hover:bg-danger-soft"
+                                  variant="quiet"
+                                  size="icon-compact"
+                                  aria-label={`删除密钥 ${token.name}`}
+                                  onClick={() => setDeleteTarget(token)}
+                                  className="text-fg-3 hover:text-danger-text"
                                 >
-                                  {busyDeactivate ? (
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+
+                          {hasModelLimitsConflict && (
+                            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-control border border-warning/40 bg-warning-soft/80 px-3 py-2 text-[12px] text-warning-text">
+                              <span className="min-w-0 flex-1 leading-relaxed">
+                                该密钥在后台设置了模型白名单（
+                                <span className="font-mono">
+                                  {(modelResolution.tokenLimits ?? []).join(
+                                    "、",
+                                  )}
+                                </span>
+                                ），但「{token.group || "default"}
+                                」分组仅支持{" "}
+                                <span className="font-mono font-semibold">
+                                  {modelResolution.groupModels.join("、")}
+                                </span>
+                                ，已拦截错误写入。
+                              </span>
+                              {isAccountLoggedIn && token.id > 0 && (
+                                <Button
+                                  type="button"
+                                  variant="solid"
+                                  size="compact"
+                                  disabled={busyClearLimits}
+                                  onClick={() =>
+                                    void handleClearTokenModelLimits(
+                                      token,
+                                      modelResolution.groupModels,
+                                    )
+                                  }
+                                  className="shrink-0"
+                                >
+                                  {busyClearLimits ? (
                                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   ) : (
-                                    <PowerOff className="h-3.5 w-3.5" />
+                                    <RefreshCw className="h-3.5 w-3.5" />
                                   )}
-                                  关闭
+                                  一键解除限制
                                 </Button>
-                              </>
-                            ) : (
-                              <Button
-                                type="button"
-                                variant="solid"
-                                size="compact"
-                                disabled={cannotInjectToken}
-                                title={injectDisabledTitle}
-                                onClick={() =>
-                                  void handleInjectToken(token, selectedModel)
-                                }
-                                className="min-w-[92px]"
-                              >
-                                {busyThis ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <>
-                                    启用
-                                    <ArrowRight className="h-3.5 w-3.5" />
-                                  </>
-                                )}
-                              </Button>
-                            )}
+                              )}
+                            </div>
+                          )}
 
-                            {isAccountLoggedIn && token.id > 0 && (
-                              <Button
-                                type="button"
-                                variant="quiet"
-                                size="icon-compact"
-                                aria-label={`删除密钥 ${token.name}`}
-                                onClick={() => setDeleteTarget(token)}
-                                className="text-fg-3 hover:text-danger-text"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
-                            )}
-                          </div>
+                          {!hasModelLimitsConflict && hasStaleWrittenModel && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-warning/40 bg-warning-soft/70 px-3 py-2 text-[12px] text-warning-text">
+                              <span className="min-w-0 flex-1 leading-relaxed">
+                                当前客户端已写入模型{" "}
+                                <span className="font-mono font-semibold">
+                                  {configuredModel}
+                                </span>{" "}
+                                不属于「{token.group || "default"}」分组（可用：
+                                <span className="font-mono font-semibold">
+                                  {modelResolution.groupModels.join("、")}
+                                </span>
+                                ），请点击上方「更新」重写为正确模型。
+                              </span>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -2936,7 +3110,13 @@ export function MyAiAppsView({
             {ZHUDONG_APPS.map((app) => {
               const checked = batchSelectedApps.includes(app.id);
               const batchToken = getBatchTokenForApp(app.id);
-              const batchModel = getBatchModelForApp(app, batchToken);
+              const batchResolution = batchToken
+                ? getModelResolutionFor(app, batchToken.group, batchToken)
+                : null;
+              const batchModel = batchResolution?.options[0] ?? "";
+              const batchLimitsConflict = Boolean(
+                batchResolution?.hasModelLimitsConflict,
+              );
               const batchGroupUnavailable = Boolean(
                 batchToken && isTokenGroupUnavailable(batchToken),
               );
@@ -2987,7 +3167,9 @@ export function MyAiAppsView({
                           <span className="rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-medium text-warning-text">
                             {batchGroupUnavailable
                               ? "分组不可用 · 将跳过"
-                              : "无可用模型 · 将跳过"}
+                              : batchLimitsConflict
+                                ? "模型限制冲突 · 将跳过"
+                                : "无可用模型 · 将跳过"}
                           </span>
                         )}
                       </div>
@@ -3002,7 +3184,11 @@ export function MyAiAppsView({
                         {!batchToken ? (
                           "暂无已启用密钥"
                         ) : isBatchRowIncompatible ? (
-                          "当前密钥分组无可用模型，请切换右侧密钥（否则批量写入时将跳过）"
+                          batchLimitsConflict ? (
+                            "当前密钥模型限制与所属分组不匹配，请先解除限制或切换右侧密钥（否则批量写入时将跳过）"
+                          ) : (
+                            "当前密钥分组无可用模型，请切换右侧密钥（否则批量写入时将跳过）"
+                          )
                         ) : (
                           <>
                             默认模型：{batchModel}

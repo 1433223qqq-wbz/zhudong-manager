@@ -69,7 +69,8 @@ pub const DEFAULT_SYNC_APPS: &[&str] = &[
 /// 按应用与分组推荐默认模型
 pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
     let lower = group.to_ascii_lowercase();
-    if group.contains("诛冬") {
+    if group.contains("诛冬") || group.contains("重型科研") || group.contains("重型破甲")
+    {
         return "诛冬";
     }
     if lower.contains("minimax") {

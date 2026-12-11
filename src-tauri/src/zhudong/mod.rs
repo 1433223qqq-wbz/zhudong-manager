@@ -6,7 +6,7 @@
 //! - 安全网页登录接力 / Access Token / 免登 API Key（`auth`）
 //! - CC Switch 18 应用配置桥接与官方还原（`bridge`）
 //! - 桌面端/CLI 应用重启启动、官方安装包下载与 Windows 快捷方式（`app_launcher`）
-//! - 24 个 Tauri IPC 命令（`commands`）
+//! - 25 个 Tauri IPC 命令（`commands`）
 
 pub mod app_launcher;
 pub mod auth;
