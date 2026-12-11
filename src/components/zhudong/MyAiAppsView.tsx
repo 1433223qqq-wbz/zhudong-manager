@@ -563,17 +563,36 @@ export function MyAiAppsView({
     const names: string[] = [];
     const seen = new Set<string>();
     for (const item of legacyDomainApps) {
-      const matched = ZHUDONG_APPS.find(
-        (a) => getZhudongConfigAppId(a) === item.app,
-      );
-      const label = matched?.shortName ?? item.app;
+      let label: string;
+      if (
+        item.app === "dsh" &&
+        desktopClientsQuery.data?.dshDesktop &&
+        !desktopClientsQuery.data?.dsh
+      ) {
+        label = "DSH Desktop";
+      } else if (
+        item.app === "dsh" &&
+        desktopClientsQuery.data?.dshDesktop &&
+        desktopClientsQuery.data?.dsh
+      ) {
+        label = "DeepSeek / DSH Desktop";
+      } else {
+        const matched = ZHUDONG_APPS.find(
+          (a) => getZhudongConfigAppId(a) === item.app,
+        );
+        label = matched?.shortName ?? item.app;
+      }
       if (!seen.has(label)) {
         seen.add(label);
         names.push(label);
       }
     }
     return names;
-  }, [legacyDomainApps]);
+  }, [
+    desktopClientsQuery.data?.dsh,
+    desktopClientsQuery.data?.dshDesktop,
+    legacyDomainApps,
+  ]);
 
   const hasLivePricing = pricingQuery.data?.source === "live";
   const hasLiveGroupFilter =
@@ -1682,8 +1701,8 @@ export function MyAiAppsView({
                 <div className="min-w-0 space-y-0.5">
                   <div className="text-[13px] font-semibold">
                     检测到 {legacyDomainApps.length}{" "}
-                    款客户端配置仍在使用旧域名（将于 12 月 10
-                    日停用），建议立即迁移至新域名 {ZHUDONG_SITE_HOST}
+                    款客户端配置仍在使用旧域名（已停用），建议立即迁移至新域名{" "}
+                    {ZHUDONG_SITE_HOST}
                   </div>
                   {legacyDomainAppNames.length > 0 && (
                     <div className="text-[12px] opacity-90">

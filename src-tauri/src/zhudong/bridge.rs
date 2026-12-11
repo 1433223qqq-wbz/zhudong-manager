@@ -31,9 +31,9 @@ use crate::store::AppState;
 
 use super::store::{PreZhudongRestoreTarget, ZhudongStore};
 use super::types::{
-    deterministic_provider_id, is_known_zhudong_host, is_legacy_zhudong_host, is_masked_api_key,
-    normalize_api_key, ZhudongAppSyncStatus, ZhudongBridgedProvider, ZhudongInjectRequest,
-    ZhudongInjectResult, ZhudongLegacyMigrationReport, DEFAULT_BASE_URL, LEGACY_ZHUDONG_HOSTS,
+    deterministic_provider_id, is_known_zhudong_host, is_masked_api_key, normalize_api_key,
+    ZhudongAppSyncStatus, ZhudongBridgedProvider, ZhudongInjectRequest, ZhudongInjectResult,
+    ZhudongLegacyMigrationReport, DEFAULT_BASE_URL, LEGACY_ZHUDONG_HOSTS,
 };
 
 const CLAUDE_OFFICIAL_SEED_ID: &str = "claude-official";
@@ -217,6 +217,27 @@ fn is_zhudong_host(host: &str, active_base_host: Option<&str>) -> bool {
         .is_some_and(|target| !target.is_empty() && normalized == target)
 }
 
+fn url_matches_zhudong_host(raw: &str, active_base_host: Option<&str>) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+    else {
+        return false;
+    };
+    if is_known_zhudong_host(&host) {
+        // 已知诛冬公网域名仅匹配标准 443/80 端口，避免将同域名自定义端口的独立服务（如 :9455）误判为诛冬主站路线
+        return parsed.port().is_none();
+    }
+    active_base_host.is_some_and(|active| host.eq_ignore_ascii_case(active))
+}
+
 fn is_codebuddy_zhudong_entry(entry: &Value, active_base_host: Option<&str>) -> bool {
     entry
         .get("vendor")
@@ -225,8 +246,7 @@ fn is_codebuddy_zhudong_entry(entry: &Value, active_base_host: Option<&str>) -> 
         || entry
             .get("url")
             .and_then(Value::as_str)
-            .and_then(host_of_url)
-            .is_some_and(|h| is_zhudong_host(&h, active_base_host))
+            .is_some_and(|u| url_matches_zhudong_host(u, active_base_host))
 }
 
 fn legacy_zhudong_url_regex() -> &'static regex::Regex {
@@ -238,7 +258,7 @@ fn legacy_zhudong_url_regex() -> &'static regex::Regex {
             .collect::<Vec<_>>()
             .join("|");
         regex::Regex::new(&format!(
-            r#"(?i)https://(?:{hosts})\.?(?P<tail>$|[/?#"'\s,)\]}};])"#
+            r#"(?i)(?:https://(?:{hosts})(?::443)?|http://(?:{hosts})(?::80)?)\.?(?P<tail>$|[/?#"'\s,)\]}};])"#
         ))
         .expect("valid legacy zhudong host regex")
     });
@@ -258,15 +278,6 @@ fn rewrite_legacy_zhudong_urls_in_str(input: &str) -> (String, bool) {
             let changed = rewritten != input;
             (rewritten, changed)
         }
-    }
-}
-
-fn value_contains_legacy_zhudong_url(value: &Value) -> bool {
-    match value {
-        Value::String(text) => str_contains_legacy_zhudong_url(text),
-        Value::Array(items) => items.iter().any(value_contains_legacy_zhudong_url),
-        Value::Object(map) => map.values().any(value_contains_legacy_zhudong_url),
-        _ => false,
     }
 }
 
@@ -307,6 +318,7 @@ fn is_bare_zhudong_v1_url(raw: &str) -> bool {
         return false;
     };
     if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.port().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
@@ -316,27 +328,6 @@ fn is_bare_zhudong_v1_url(raw: &str) -> bool {
         return false;
     };
     is_known_zhudong_host(host) && parsed.path().trim_end_matches('/') == "/v1"
-}
-
-fn workbuddy_settings_have_bare_zhudong_v1_url(settings: &Value) -> bool {
-    if settings
-        .get("url")
-        .and_then(Value::as_str)
-        .is_some_and(is_bare_zhudong_v1_url)
-    {
-        return true;
-    }
-    settings
-        .get("models")
-        .and_then(Value::as_array)
-        .is_some_and(|models| {
-            models.iter().any(|model| {
-                model
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_bare_zhudong_v1_url)
-            })
-        })
 }
 
 fn normalize_workbuddy_zhudong_urls_in_settings(settings: &mut Value) -> bool {
@@ -361,39 +352,71 @@ fn normalize_workbuddy_zhudong_urls_in_settings(settings: &mut Value) -> bool {
     changed
 }
 
-fn provider_uses_legacy_domain(app_type: &AppType, provider: &Provider) -> bool {
-    if *app_type == AppType::WorkBuddy
-        && workbuddy_settings_have_bare_zhudong_v1_url(&provider.settings_config)
-    {
-        return true;
+/// 若该供应商包含可迁移的旧域名（默认端口 `zzz.wbzai.cn`）或旧版 WorkBuddy 裸 `/v1` 地址，
+/// 返回改写后的完整 `Provider`；否则返回 `None`。
+///
+/// `provider_uses_legacy_domain` 与 `migrate_legacy_domain_providers` 共用此函数，
+/// 确保「待迁移横幅提示」与「一键迁移实际执行」100% 口径一致。
+fn rewrite_provider_for_legacy_migration(
+    app_type: &AppType,
+    provider: &Provider,
+) -> Option<Provider> {
+    if *app_type == AppType::Qoder || provider.id.starts_with(USER_BACKUP_ID_PREFIX) {
+        return None;
     }
-    let (resolved_base, _) = provider.resolve_usage_credentials(app_type);
-    if host_of_url(&resolved_base).is_some_and(|h| is_legacy_zhudong_host(&h)) {
-        return true;
+
+    let mut updated = provider.clone();
+    let mut changed = false;
+
+    if let Some(website) = updated.website_url.as_mut() {
+        let (rewritten, url_changed) = rewrite_legacy_zhudong_urls_in_str(website);
+        if url_changed {
+            *website = rewritten;
+            changed = true;
+        }
     }
-    if provider
-        .website_url
-        .as_deref()
-        .is_some_and(str_contains_legacy_zhudong_url)
-    {
-        return true;
-    }
-    if let Some(meta) = &provider.meta {
-        if meta.custom_endpoints.iter().any(|(k, v)| {
+
+    if let Some(meta) = updated.meta.as_mut() {
+        let has_legacy_ep = meta.custom_endpoints.iter().any(|(k, v)| {
             str_contains_legacy_zhudong_url(k) || str_contains_legacy_zhudong_url(&v.url)
-        }) {
-            return true;
+        });
+        if has_legacy_ep {
+            let mut next_endpoints = HashMap::with_capacity(meta.custom_endpoints.len());
+            for (key, mut ep) in meta.custom_endpoints.drain() {
+                let (new_key, key_changed) = rewrite_legacy_zhudong_urls_in_str(&key);
+                let (new_url, url_changed) = rewrite_legacy_zhudong_urls_in_str(&ep.url);
+                if key_changed || url_changed {
+                    changed = true;
+                }
+                ep.url = new_url;
+                next_endpoints.entry(new_key).or_insert(ep);
+            }
+            meta.custom_endpoints = next_endpoints;
         }
-        if meta
-            .usage_script
-            .as_ref()
-            .and_then(|s| s.base_url.as_deref())
-            .is_some_and(str_contains_legacy_zhudong_url)
-        {
-            return true;
+        if let Some(url) = meta.usage_script.as_mut().and_then(|s| s.base_url.as_mut()) {
+            let (rewritten, url_changed) = rewrite_legacy_zhudong_urls_in_str(url);
+            if url_changed {
+                *url = rewritten;
+                changed = true;
+            }
         }
     }
-    value_contains_legacy_zhudong_url(&provider.settings_config)
+
+    if rewrite_legacy_zhudong_urls_in_value(&mut updated.settings_config) {
+        changed = true;
+    }
+
+    if *app_type == AppType::WorkBuddy
+        && normalize_workbuddy_zhudong_urls_in_settings(&mut updated.settings_config)
+    {
+        changed = true;
+    }
+
+    changed.then_some(updated)
+}
+
+fn provider_uses_legacy_domain(app_type: &AppType, provider: &Provider) -> bool {
+    rewrite_provider_for_legacy_migration(app_type, provider).is_some()
 }
 
 fn extract_primary_model(app_type: &AppType, provider: &Provider) -> Option<String> {
@@ -497,13 +520,12 @@ fn is_zhudong_provider(app_type: &AppType, provider: &Provider, base_host: Optio
     if provider
         .website_url
         .as_deref()
-        .and_then(host_of_url)
-        .is_some_and(|h| is_zhudong_host(&h, base_host))
+        .is_some_and(|u| url_matches_zhudong_host(u, base_host))
     {
         return true;
     }
     let (base_url, _) = provider.resolve_usage_credentials(app_type);
-    host_of_url(&base_url).is_some_and(|h| is_zhudong_host(&h, base_host))
+    url_matches_zhudong_host(&base_url, base_host)
 }
 
 fn collect_models(primary: &str, extra: Option<&[String]>) -> Vec<String> {
@@ -1368,56 +1390,9 @@ pub fn migrate_legacy_domain_providers(state: &AppState) -> ZhudongLegacyMigrati
                 continue;
             }
 
-            let mut updated = provider;
-            let mut changed = false;
-
-            if let Some(website) = updated.website_url.as_mut() {
-                let (rewritten, url_changed) = rewrite_legacy_zhudong_urls_in_str(website);
-                if url_changed {
-                    *website = rewritten;
-                    changed = true;
-                }
-            }
-
-            if let Some(meta) = updated.meta.as_mut() {
-                let has_legacy_ep = meta.custom_endpoints.iter().any(|(k, v)| {
-                    str_contains_legacy_zhudong_url(k) || str_contains_legacy_zhudong_url(&v.url)
-                });
-                if has_legacy_ep {
-                    let mut next_endpoints = HashMap::with_capacity(meta.custom_endpoints.len());
-                    for (key, mut ep) in meta.custom_endpoints.drain() {
-                        let (new_key, key_changed) = rewrite_legacy_zhudong_urls_in_str(&key);
-                        let (new_url, url_changed) = rewrite_legacy_zhudong_urls_in_str(&ep.url);
-                        if key_changed || url_changed {
-                            changed = true;
-                        }
-                        ep.url = new_url;
-                        next_endpoints.entry(new_key).or_insert(ep);
-                    }
-                    meta.custom_endpoints = next_endpoints;
-                }
-                if let Some(url) = meta.usage_script.as_mut().and_then(|s| s.base_url.as_mut()) {
-                    let (rewritten, url_changed) = rewrite_legacy_zhudong_urls_in_str(url);
-                    if url_changed {
-                        *url = rewritten;
-                        changed = true;
-                    }
-                }
-            }
-
-            if rewrite_legacy_zhudong_urls_in_value(&mut updated.settings_config) {
-                changed = true;
-            }
-
-            if app_type == AppType::WorkBuddy
-                && normalize_workbuddy_zhudong_urls_in_settings(&mut updated.settings_config)
-            {
-                changed = true;
-            }
-
-            if !changed {
+            let Some(updated) = rewrite_provider_for_legacy_migration(&app_type, &provider) else {
                 continue;
-            }
+            };
 
             match ProviderService::update(
                 state,
@@ -4703,5 +4678,61 @@ mod tests {
             json!({ "OPENAI_API_KEY": "sk-coexisting-codex-key" })
         );
         assert!(saved.settings_config["auth"].get("tokens").is_none());
+    }
+
+    #[test]
+    fn custom_port_legacy_host_is_ignored_while_default_port_and_http_are_detected_and_migrated() {
+        // Custom port on legacy host (e.g. https://zzz.wbzai.cn:9455/v1) is an independent service:
+        // neither flagged as legacy Zhudong nor silently rewritten.
+        let custom_port = Provider::with_id(
+            "gsr".into(),
+            "GSR".into(),
+            json!({
+                "api": "openai-completions",
+                "options": {
+                    "baseURL": "https://zzz.wbzai.cn:9455/v1",
+                    "apiKey": "sk-custom"
+                },
+                "models": { "DeepSeek-V4.1-Flash": { "name": "DeepSeek-V4.1-Flash" } }
+            }),
+            None,
+        );
+        assert!(!is_zhudong_provider(
+            &AppType::Dsh,
+            &custom_port,
+            Some("zdai.xyz")
+        ));
+        assert!(!provider_uses_legacy_domain(&AppType::Dsh, &custom_port));
+
+        // Standard-port https://zzz.wbzai.cn:443/v1 and http://zzz.wbzai.cn/v1 ARE detected AND rewritten identically
+        for legacy_url in [
+            "https://zzz.wbzai.cn/v1",
+            "https://zzz.wbzai.cn:443/v1",
+            "http://zzz.wbzai.cn/v1",
+            "http://zzz.wbzai.cn:80/v1",
+        ] {
+            let p = Provider::with_id(
+                "zhudong-tok-legacy".into(),
+                "Zhudong Legacy".into(),
+                json!({
+                    "api": "openai-completions",
+                    "options": { "baseURL": legacy_url, "apiKey": "sk-test" },
+                    "models": { "deepseek-v4.1-flash": { "name": "deepseek-v4.1-flash" } }
+                }),
+                None,
+            );
+            assert!(is_zhudong_provider(&AppType::Dsh, &p, Some("zdai.xyz")));
+            assert!(
+                provider_uses_legacy_domain(&AppType::Dsh, &p),
+                "{legacy_url} should be detected"
+            );
+            let migrated = rewrite_provider_for_legacy_migration(&AppType::Dsh, &p)
+                .expect("detected provider must be rewritable");
+            assert_eq!(
+                migrated.settings_config["options"]["baseURL"], "https://zdai.xyz/v1",
+                "failed to rewrite {legacy_url}"
+            );
+            assert!(!provider_uses_legacy_domain(&AppType::Dsh, &migrated));
+        }
     }
 }
