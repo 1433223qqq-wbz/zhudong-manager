@@ -42,6 +42,7 @@ import {
   type ZhudongToken,
 } from "@/lib/api/zhudong";
 import {
+  deriveCodexCatalogExtraModels,
   getGroupRatioBadge,
   getZhudongConfigAppId,
   inspectGroupModelOptions,
@@ -1142,6 +1143,10 @@ export function MyAiAppsView({
         targetApp.id === "claude" || targetApp.id === "claude-desktop"
           ? deriveClaudeTierModels(model, modelOptions)
           : {};
+      const codexExtraModels =
+        targetConfigAppId === "codex"
+          ? deriveCodexCatalogExtraModels(model, modelOptions)
+          : undefined;
       const result = await injectMutation.mutateAsync({
         app: targetConfigAppId,
         tokenId: created.id > 0 ? created.id : null,
@@ -1149,6 +1154,7 @@ export function MyAiAppsView({
         tokenName: created.name,
         group,
         model,
+        ...(codexExtraModels ? { extraModels: codexExtraModels } : {}),
         ...claudeTiers,
         apiFormat: deriveApiFormat(targetConfigAppId, model),
         activate: true,
@@ -1203,6 +1209,10 @@ export function MyAiAppsView({
       targetApp.id === "claude" || targetApp.id === "claude-desktop"
         ? deriveClaudeTierModels(trimmedModel, modelOptions)
         : {};
+    const codexExtraModels =
+      targetConfigAppId === "codex"
+        ? deriveCodexCatalogExtraModels(trimmedModel, modelOptions)
+        : undefined;
     injectingKeysRef.current.add(keyId);
     setInjectingKeys((prev) => {
       const next = new Set(prev);
@@ -1217,6 +1227,7 @@ export function MyAiAppsView({
         tokenName: token.name,
         group: token.group || "default",
         model: trimmedModel,
+        ...(codexExtraModels ? { extraModels: codexExtraModels } : {}),
         ...claudeTiers,
         apiFormat: deriveApiFormat(targetConfigAppId, trimmedModel),
         activate: true,
@@ -1501,6 +1512,10 @@ export function MyAiAppsView({
         appSpec.id === "claude" || appSpec.id === "claude-desktop"
           ? deriveClaudeTierModels(batchModel, modelOptions)
           : {};
+      const codexExtraModels =
+        configAppId === "codex"
+          ? deriveCodexCatalogExtraModels(batchModel, modelOptions)
+          : undefined;
       requests.push({
         app: configAppId,
         tokenId: tok.id > 0 ? tok.id : null,
@@ -1508,6 +1523,7 @@ export function MyAiAppsView({
         tokenName: tok.name,
         group,
         model: batchModel,
+        ...(codexExtraModels ? { extraModels: codexExtraModels } : {}),
         ...claudeTiers,
         apiFormat,
         activate: true,

@@ -880,11 +880,16 @@ base_url = {endpoint_toml}\n\
 wire_api = {wire_toml}\n\
 requires_openai_auth = true\n"
             );
+            let catalog_models: Vec<Value> =
+                all_models.iter().map(|m| json!({ "model": m })).collect();
             json!({
                 "auth": {
                     "OPENAI_API_KEY": api_key,
                 },
                 "config": config_toml,
+                "modelCatalog": {
+                    "models": catalog_models,
+                },
             })
         }
 
@@ -4742,5 +4747,63 @@ mod tests {
             );
             assert!(!provider_uses_legacy_domain(&AppType::Dsh, &migrated));
         }
+    }
+
+    #[test]
+    fn codex_bridged_provider_includes_model_catalog_with_primary_first_and_group_models() {
+        let mut req = sample_request("codex", "GPT Ultra Fast");
+        req.model = Some("gpt-6.3-astra".to_string());
+        req.extra_models = Some(vec![
+            "gpt-6.2-astra".to_string(),
+            "gpt-6.3-astra".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "gpt-6.1-sol".to_string(),
+        ]);
+        let (provider, needs_proxy, _) =
+            build_bridged_provider(&AppType::Codex, DEFAULT_BASE_URL, &req)
+                .expect("build codex provider");
+        assert!(!needs_proxy);
+
+        let cfg = provider.settings_config["config"]
+            .as_str()
+            .expect("codex config.toml");
+        assert!(cfg.contains("model = \"gpt-6.3-astra\""));
+        assert!(cfg.contains("base_url = \"https://zdai.xyz/v1\""));
+
+        let catalog_models = provider.settings_config["modelCatalog"]["models"]
+            .as_array()
+            .expect("codex modelCatalog.models array");
+        let slugs: Vec<&str> = catalog_models
+            .iter()
+            .filter_map(|item| item["model"].as_str())
+            .collect();
+        assert_eq!(
+            slugs,
+            vec![
+                "gpt-6.3-astra",
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-sol"
+            ]
+        );
+
+        let plan = crate::codex_config::plan_codex_model_catalog(
+            &provider.settings_config,
+            cfg,
+            crate::codex_config::CodexCatalogToolProfile::NativeResponses,
+        )
+        .expect("plan codex model catalog");
+        let generated = plan
+            .catalog
+            .expect("codex catalog must be generated when modelCatalog is present");
+        let generated_models = generated["models"].as_array().expect("generated models");
+        assert_eq!(generated_models.len(), 4);
+        assert_eq!(generated_models[0]["slug"], "gpt-6.3-astra");
+        assert_eq!(generated_models[0]["visibility"], "list");
+        assert_eq!(generated_models[0]["apply_patch_tool_type"], "freeform");
+        assert_eq!(generated_models[0]["use_responses_lite"], false);
+        assert_eq!(generated_models[1]["slug"], "gpt-6.2-astra");
+        assert_eq!(generated_models[2]["slug"], "gpt-6.2-sol");
+        assert_eq!(generated_models[3]["slug"], "gpt-6.1-sol");
     }
 }

@@ -4221,3 +4221,59 @@ fn read_limited_string_rejects_oversized_file() {
         "file larger than MAX_CODEX_CATALOG_BYTES must be rejected"
     );
 }
+
+#[test]
+fn newer_gpt_model_mirrors_closest_bundled_gpt_sibling_and_round_trips() {
+    let older_bundled = normalize_codex_native_rows(vec![
+        official_gpt_row("gpt-6.2-sol", "GPT-6.2 Sol prompt"),
+        official_gpt_row("gpt-6.2-astra", "GPT-6.2 Astra prompt"),
+        official_gpt_row("gpt-6-astra", "GPT-6 Astra prompt"),
+        official_gpt_row("gpt-5.5", "GPT-5.5 prompt"),
+    ])
+    .unwrap();
+
+    let (catalog, simplified) = with_official_models(older_bundled, || {
+        let models = catalog_for(
+            json!([
+                { "model": "gpt-6.3-astra" },
+                { "model": "gpt-image-2.6-sunburst" },
+                { "model": "glm-5.3" }
+            ]),
+            "",
+            CodexCatalogToolProfile::NativeResponses,
+        );
+        let catalog = json!({ "models": models });
+        let simplified = build_simplified_catalog_from_texts("", &catalog.to_string());
+        (catalog, simplified)
+    });
+
+    let g63 = &catalog["models"][0];
+    assert_eq!(g63["slug"], "gpt-6.3-astra");
+    assert_eq!(g63["display_name"], "gpt-6.3-astra");
+    assert_eq!(g63["visibility"], "list");
+    assert_eq!(
+        g63["model_messages"]["instructions_template"], "GPT-6.2 Astra prompt",
+        "gpt-6.3-astra should clone closest same-major same-variant official sibling gpt-6.2-astra"
+    );
+    assert_eq!(g63["apply_patch_tool_type"], "freeform");
+    assert_eq!(g63["tool_mode"], "code_mode_only");
+    assert_eq!(g63["context_window"], 272_000);
+    assert_eq!(g63["use_responses_lite"], false);
+
+    // Non-chat GPT image models and non-GPT models must NOT match GPT sibling fallback.
+    let img = &catalog["models"][1];
+    assert_eq!(img["slug"], "gpt-image-2.6-sunburst");
+    assert!(img.get("apply_patch_tool_type").is_none());
+    assert_eq!(img["shell_type"], "shell_command");
+
+    let glm = &catalog["models"][2];
+    assert_eq!(glm["slug"], "glm-5.3");
+    assert!(glm.get("apply_patch_tool_type").is_none());
+
+    // Reverse parsing preserves bare `{ "model": "gpt-6.3-astra" }` without spurious overrides.
+    let restored = simplified.expect("simplified catalog")["models"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(restored[0], json!({ "model": "gpt-6.3-astra" }));
+}

@@ -2756,7 +2756,7 @@ fn codex_fast_tiers_for(model: &str, official: &[Value]) -> (Value, Value) {
             .filter(|tiers| tiers.as_array().is_some_and(|tiers| !tiers.is_empty()))
             .cloned()
     };
-    if let Some(found) = find_codex_official_model(model, official) {
+    if let Some(found) = find_codex_official_model_for_mirror(model, official) {
         if let Some(service_tiers) = non_empty(found.get("service_tiers")) {
             let speed_tiers =
                 non_empty(found.get("additional_speed_tiers")).unwrap_or_else(|| json!(["fast"]));
@@ -2806,7 +2806,7 @@ fn apply_codex_official_speed_tiers(
             continue;
         };
         // 生成时按同一规则找官方条目：找得到的行就是镜像出来的那些。
-        let Some(found) = find_codex_official_model(slug, &official) else {
+        let Some(found) = find_codex_official_model_for_mirror(slug, &official) else {
             continue;
         };
         let tiers =
@@ -2898,6 +2898,84 @@ fn codex_openai_official_models() -> Vec<Value> {
         .unwrap_or_else(codex_static_official_models)
 }
 
+fn strip_simple_codex_namespace(model: &str) -> Option<&str> {
+    let (namespace, suffix) = model.split_once('/')?;
+    let simple_namespace = !namespace.is_empty()
+        && namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if suffix.contains('/') || !simple_namespace {
+        return None;
+    }
+    Some(suffix)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OfficialGptVersion<'a> {
+    major: u32,
+    minor: Option<u32>,
+    variant: Option<&'a str>,
+}
+
+/// 解析官方 GPT 5+/6+/7+ 模型版本号（如 `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-5.5`、`gpt-6`）。
+/// 排除 `gpt-image-*`、`gpt-audio-*`、`gpt-realtime-*`、`gpt-oss-*`、`gpt-4*` 与非小写别名。
+fn parse_official_gpt_version(slug: &str) -> Option<OfficialGptVersion<'_>> {
+    let rest = slug.strip_prefix("gpt-")?;
+    let major_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if major_end == 0 {
+        return None;
+    }
+    let major: u32 = rest[..major_end].parse().ok()?;
+    if major < 5 {
+        return None;
+    }
+    let after_major = &rest[major_end..];
+    if after_major.is_empty() {
+        return Some(OfficialGptVersion {
+            major,
+            minor: None,
+            variant: None,
+        });
+    }
+    if let Some(after_dot) = after_major.strip_prefix('.') {
+        let minor_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        if minor_end == 0 {
+            return None;
+        }
+        let minor: u32 = after_dot[..minor_end].parse().ok()?;
+        let tail = &after_dot[minor_end..];
+        if tail.is_empty() {
+            return Some(OfficialGptVersion {
+                major,
+                minor: Some(minor),
+                variant: None,
+            });
+        }
+        let variant = tail.strip_prefix('-')?;
+        if variant.is_empty() {
+            return None;
+        }
+        return Some(OfficialGptVersion {
+            major,
+            minor: Some(minor),
+            variant: Some(variant),
+        });
+    }
+    let variant = after_major.strip_prefix('-')?;
+    if variant.is_empty() {
+        return None;
+    }
+    Some(OfficialGptVersion {
+        major,
+        minor: None,
+        variant: Some(variant),
+    })
+}
+
 /// 按 Codex 自己查模型信息的规则找官方条目（codex-rs `models-manager/src/manager.rs` 的
 /// `construct_model_info_from_candidates`）：先按最长前缀，没有再去掉一层命名空间
 /// （`openai/gpt-5.5`）重试；区分大小写。结果就是没有 CC Switch 的目录时 Codex 会用的那条。
@@ -2913,17 +2991,56 @@ fn find_codex_official_model<'a>(model: &str, candidates: &'a [Value]) -> Option
             .map(|(_, candidate)| candidate)
     }
 
-    longest_prefix(model, candidates).or_else(|| {
-        let (namespace, suffix) = model.split_once('/')?;
-        let simple_namespace = !namespace.is_empty()
-            && namespace
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if suffix.contains('/') || !simple_namespace {
-            return None;
-        }
-        longest_prefix(suffix, candidates)
-    })
+    longest_prefix(model, candidates)
+        .or_else(|| longest_prefix(strip_simple_codex_namespace(model)?, candidates))
+}
+
+/// 当本机安装的 Codex 版本较旧、内置列表尚未收录较新的官方 GPT 版本（例如本机内置最新仅到
+/// `gpt-6.2-astra`，但用户在目录中配置了 `gpt-6.3-astra`）时，从本机内置官方 GPT 列表中挑选
+/// 最相近的同家族条目作为镜像模板（优先同主版本 > 同后缀系列 > 更高主/次版本），保留原生
+/// freeform `apply_patch`、上下文窗口与思考档位，同时确保目录字段 100% 兼容本机 Codex 解析器。
+fn find_codex_official_gpt_sibling<'a>(model: &str, candidates: &'a [Value]) -> Option<&'a Value> {
+    let bare = if model.contains('/') {
+        strip_simple_codex_namespace(model)?
+    } else {
+        model
+    };
+    let target = parse_official_gpt_version(bare)?;
+    if target.major == 5 && target.minor.is_none() {
+        return None;
+    }
+    let target_variant_head = target.variant.map(|v| v.split('-').next().unwrap_or(v));
+
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            let slug = candidate.get("slug").and_then(Value::as_str)?;
+            let cand = parse_official_gpt_version(slug)?;
+            let same_major = cand.major == target.major;
+            let cand_variant_head = cand.variant.map(|v| v.split('-').next().unwrap_or(v));
+            let same_variant =
+                target_variant_head.is_some() && cand_variant_head == target_variant_head;
+            Some((
+                (
+                    same_major,
+                    same_variant,
+                    cand.major,
+                    cand.minor.unwrap_or(0),
+                    cand.variant.is_some(),
+                ),
+                candidate,
+            ))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, candidate)| candidate)
+}
+
+fn find_codex_official_model_for_mirror<'a>(
+    model: &str,
+    candidates: &'a [Value],
+) -> Option<&'a Value> {
+    find_codex_official_model(model, candidates)
+        .or_else(|| find_codex_official_gpt_sibling(model, candidates))
 }
 
 /// 第三方供应商上命中官方的 GPT 行：保留官方的提示词和工具，窗口与档位接受显式覆盖，
@@ -3068,7 +3185,7 @@ fn codex_catalog_from_specs_for_row(
         .iter()
         .enumerate()
         .map(|(index, spec)| {
-            let mut entry = match find_codex_official_model(&spec.model, &official) {
+            let mut entry = match find_codex_official_model_for_mirror(&spec.model, &official) {
                 Some(found) => {
                     let mut entry = codex_official_model_entry(
                         found,
@@ -3670,7 +3787,7 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
             || entry.get("base_instructions").is_some_and(Value::is_string)
         {
             let official = official.get_or_insert_with(codex_openai_official_models);
-            if let Some(found) = find_codex_official_model(model, official)
+            if let Some(found) = find_codex_official_model_for_mirror(model, official)
                 .filter(|found| is_codex_official_mirror(entry, model, found))
             {
                 let mut restored = json!({ "model": model });

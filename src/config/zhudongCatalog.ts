@@ -275,7 +275,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     protocol: "OpenAI Responses",
     endpoint: ZHUDONG_OPENAI_BASE,
     endpointNote:
-      "包含 /v1，自动配置 wire_api = responses 与 disable_response_storage",
+      "包含 /v1，自动配置 wire_api = responses 与模型目录（cc-switch-model-catalog.json），切换模型后点「重启并打开」立即在 Codex 模型列表生效",
     recommendedGroups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro"],
     defaultModel: "gpt-6.2-astra",
     suggestedModels: [
@@ -1521,4 +1521,67 @@ export function getGroupRatioBadge(
   if (!groupName) return "默认分组";
   const found = ZHUDONG_FALLBACK_GROUPS.find((g) => g.name === groupName);
   return found?.ratioText ?? "标准倍率";
+}
+
+const NON_CHAT_CODEX_MODEL_PATTERN =
+  /^(?:gpt-(?:image|audio|realtime|tts|transcribe)|dall-e|imagen|whisper|text-embedding)/i;
+
+function isOpenAiResponsesModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  if (!lower || NON_CHAT_CODEX_MODEL_PATTERN.test(lower)) return false;
+  return (
+    lower.startsWith("gpt") ||
+    lower.startsWith("o1") ||
+    lower.startsWith("o3") ||
+    lower.startsWith("o4") ||
+    lower.startsWith("codex")
+  );
+}
+
+/**
+ * 为 Codex 生成 `modelCatalog` 附加模型清单（主选模型居首，按同协议保留同分组可用模型），
+ * 确保写入 `~/.codex/cc-switch-model-catalog.json` 后，主选模型（如 `gpt-6.3-astra`）及同分组其他模型
+ * 均可直接在 Codex 模型选择器中切换。
+ */
+export function deriveCodexCatalogExtraModels(
+  primaryModel: string,
+  modelOptions: readonly string[],
+): string[] {
+  const trimmedPrimary = primaryModel.trim();
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (id: string) => {
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    result.push(trimmed);
+  };
+
+  if (trimmedPrimary) {
+    pushUnique(trimmedPrimary);
+  }
+
+  const lowerPrimary = trimmedPrimary.toLowerCase();
+  const primaryIsClaude = lowerPrimary.startsWith("claude");
+  const primaryIsResponses = isOpenAiResponsesModel(trimmedPrimary);
+
+  for (const raw of modelOptions) {
+    const candidate = raw.trim();
+    if (!candidate || seen.has(candidate)) continue;
+    if (NON_CHAT_CODEX_MODEL_PATTERN.test(candidate)) continue;
+    const lowerCandidate = candidate.toLowerCase();
+    if (primaryIsClaude) {
+      if (!lowerCandidate.startsWith("claude")) continue;
+    } else if (primaryIsResponses) {
+      if (!isOpenAiResponsesModel(candidate)) continue;
+    } else if (
+      lowerPrimary &&
+      (lowerCandidate.startsWith("claude") || isOpenAiResponsesModel(candidate))
+    ) {
+      continue;
+    }
+    pushUnique(candidate);
+  }
+
+  return result;
 }

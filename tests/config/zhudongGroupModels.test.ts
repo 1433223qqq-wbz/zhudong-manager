@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   computeEffectiveModelPrice,
+  deriveCodexCatalogExtraModels,
   inspectGroupModelOptions,
   resolveGroupModelOptions,
   ZHUDONG_APP_MAP,
@@ -592,5 +593,57 @@ describe("computeEffectiveModelPrice", () => {
       ratio: 1,
       appliedGroupName: "GPT生图",
     });
+  });
+});
+
+describe("deriveCodexCatalogExtraModels", () => {
+  it("puts selected gpt-6.3-astra first and includes all compatible group GPT models", () => {
+    const groupOptions = resolveGroupModelOptions({
+      app: codex,
+      group: "GPT Ultra Fast",
+      hasLivePricing: false,
+      liveModels: null,
+    });
+    const catalogModels = deriveCodexCatalogExtraModels(
+      "gpt-6.3-astra",
+      groupOptions,
+    );
+    expect(catalogModels[0]).toBe("gpt-6.3-astra");
+    expect(catalogModels).toContain("gpt-6.2-astra");
+    expect(catalogModels).toContain("gpt-6.2-sol");
+    expect(catalogModels).toContain("gpt-6.1-sol");
+    expect(catalogModels).toContain("gpt-5.6-sol");
+    expect(new Set(catalogModels).size).toBe(catalogModels.length);
+  });
+
+  it("filters out image-only and cross-protocol models when building Codex catalog for default group", () => {
+    const defaultOptions = [
+      "gpt-6.3-astra",
+      "gpt-6.2-sol",
+      "gpt-image-2.6-sunburst",
+      "claude-sonnet-5-5",
+      "deepseek-v4.1-flash",
+      "gpt-5.6-sol",
+    ];
+    expect(
+      deriveCodexCatalogExtraModels("gpt-6.3-astra", defaultOptions),
+    ).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"]);
+
+    expect(
+      deriveCodexCatalogExtraModels("claude-sonnet-5-5", [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "gpt-6.3-astra",
+      ]),
+    ).toEqual(["claude-sonnet-5-5", "claude-opus-5-5"]);
+
+    expect(
+      deriveCodexCatalogExtraModels("deepseek-v4.1-flash", [
+        "deepseek-v4.1-flash",
+        "deepseek-v4-pro",
+        "gpt-6.3-astra",
+        "claude-sonnet-5-5",
+      ]),
+    ).toEqual(["deepseek-v4.1-flash", "deepseek-v4-pro"]);
   });
 });
