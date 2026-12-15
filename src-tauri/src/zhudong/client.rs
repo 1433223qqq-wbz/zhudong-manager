@@ -3274,8 +3274,10 @@ fn resolve_group_ratio_and_label(
     fb: Option<&ZhudongGroupInfo>,
 ) -> (f64, String) {
     match live_ratio.filter(|r| r.is_finite() && *r >= 0.0) {
-        Some(r) if r == 0.0 => (0.0, "套餐计费".to_string()),
         Some(r) => {
+            if r == 0.0 {
+                return (0.0, "套餐计费".to_string());
+            }
             let label = if name == "deepseek官key" {
                 if (r - 0.35).abs() < 1e-6 {
                     "0.35x 低谷 / 0.7x 高峰".to_string()

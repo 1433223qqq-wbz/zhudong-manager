@@ -7,7 +7,6 @@ export const ZHUDONG_SITE_ORIGIN = "https://zdai.xyz";
 export const ZHUDONG_OPENAI_BASE = `${ZHUDONG_SITE_ORIGIN}/v1`;
 export const ZHUDONG_DOCS_URL = `${ZHUDONG_SITE_ORIGIN}/docs`;
 export const ZHUDONG_CONSOLE_URL = `${ZHUDONG_SITE_ORIGIN}/console`;
-export const ZHUDONG_TOPUP_URL = `${ZHUDONG_SITE_ORIGIN}/console/topup`;
 export const ZHUDONG_TOKEN_URL = `${ZHUDONG_SITE_ORIGIN}/console/token`;
 export const ZHUDONG_TUTORIAL_VIDEO_URL = `${ZHUDONG_SITE_ORIGIN}/client/tutorial.mp4`;
 export const ZHUDONG_TUTORIAL_PAGE_URL = `${ZHUDONG_SITE_ORIGIN}/client/#tutorial`;
