@@ -1269,6 +1269,17 @@ pub async fn refresh_profile(
             if !probe.valid {
                 return Err(format!("API Key 状态异常：{}", probe.message));
             }
+            let (resolved_group, _, _) = resolve_quick_key_group_and_models(
+                current.quick_key_group.as_deref(),
+                &probe.models,
+            );
+            let updated_quick_group = if !resolved_group.is_empty()
+                && current.quick_key_group.as_deref() != Some(resolved_group.as_str())
+            {
+                Some(resolved_group)
+            } else {
+                None
+            };
             let store_touch = state.store.clone();
             let session_gen_arc = state.session_generation.clone();
             let maybe_updated = tauri::async_runtime::spawn_blocking(move || {
@@ -1276,6 +1287,7 @@ pub async fn refresh_profile(
                     &session_gen_arc,
                     session_gen,
                     Some(quota_per_unit),
+                    updated_quick_group,
                 )
             })
             .await

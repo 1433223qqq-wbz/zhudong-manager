@@ -41,6 +41,7 @@ import {
 import { useUpdate } from "@/contexts/UpdateContext";
 import { getCurrentVersion } from "@/lib/updater";
 import {
+  useZhudongAutoSync,
   useZhudongDesktopClients,
   useZhudongDesktopInstaller,
   useZhudongEvents,
@@ -443,17 +444,24 @@ export function ZhudongShell({
   const refreshProfileMutation = useZhudongRefreshProfile();
 
   const session = sessionQuery.data;
+  useZhudongAutoSync(session);
   const isApiKeyMode =
     Boolean(session?.authenticated) && session?.authMode === "api_key";
   const quickKeyBillingQuery = useZhudongQuickKeyBilling(isApiKeyMode);
   const quickKeyBilling = isApiKeyMode ? quickKeyBillingQuery.data : undefined;
+  const quickKeyInvalid =
+    isApiKeyMode &&
+    !quickKeyBillingQuery.isLoading &&
+    Boolean(quickKeyBilling) &&
+    quickKeyBilling?.valid === false &&
+    !quickKeyBilling.networkError;
   const quickKeyBillingOffline =
     isApiKeyMode &&
     !quickKeyBillingQuery.isLoading &&
+    !quickKeyInvalid &&
     (quickKeyBillingQuery.isError ||
       !quickKeyBilling ||
-      Boolean(quickKeyBilling.networkError) ||
-      (!quickKeyBilling.billingAvailable && !quickKeyBilling.valid));
+      Boolean(quickKeyBilling.networkError));
   const balanceCny = getSessionBalanceCny(session);
   const sidebarBalanceText =
     balanceCny !== null
@@ -461,20 +469,24 @@ export function ZhudongShell({
       : isApiKeyMode
         ? quickKeyBillingQuery.isLoading
           ? "检测中..."
-          : quickKeyBillingOffline
-            ? "离线/待探测"
-            : quickKeyBilling?.billingAvailable === false
-              ? "待联网检测"
-              : quickKeyBilling &&
-                  (quickKeyBilling.hardLimitUsd >= 100_000_000 ||
-                    quickKeyBilling.hardLimitUsd <= 0)
-                ? "无限额度"
-                : quickKeyBilling
-                  ? formatCny(quickKeyBilling.remainingUsd, 2)
-                  : "离线/待探测"
+          : quickKeyInvalid
+            ? "密钥已失效"
+            : quickKeyBillingOffline
+              ? "离线/待探测"
+              : quickKeyBilling?.billingAvailable === false
+                ? "待联网检测"
+                : quickKeyBilling &&
+                    quickKeyBilling.billingAvailable &&
+                    quickKeyBilling.hardLimitUsd >= 100_000_000
+                  ? "无限额度"
+                  : quickKeyBilling
+                    ? formatCny(quickKeyBilling.remainingUsd, 2)
+                    : "离线/待探测"
         : "—";
   const sidebarBalanceTitle =
-    quickKeyBillingOffline || quickKeyBilling?.billingAvailable === false
+    quickKeyInvalid ||
+    quickKeyBillingOffline ||
+    quickKeyBilling?.billingAvailable === false
       ? quickKeyBilling?.message || "暂未获取到密钥实时额度，点击右上角刷新重试"
       : undefined;
 
@@ -707,7 +719,10 @@ export function ZhudongShell({
                     {isApiKeyMode ? "密钥额度" : "可用余额"}
                   </div>
                   <div
-                    className="font-mono text-[15px] font-bold tabular-nums text-fg-1"
+                    className={cn(
+                      "font-mono text-[15px] font-bold tabular-nums",
+                      quickKeyInvalid ? "text-danger-text" : "text-fg-1",
+                    )}
                     title={sidebarBalanceTitle}
                   >
                     {sidebarBalanceText}

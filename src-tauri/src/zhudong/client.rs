@@ -24,7 +24,7 @@ use super::types::{
     normalize_api_key, quota_to_cny, ZhudongCreateTokenInput, ZhudongGroupInfo, ZhudongKeyBilling,
     ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary, ZhudongModelInfo,
     ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse,
-    ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QUOTA_PER_UNIT,
+    ZhudongTopupResult, ZhudongUserProfile, DEFAULT_QQ_GROUP, DEFAULT_QUOTA_PER_UNIT,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -889,22 +889,154 @@ fn parse_token_item(item: &Value, quota_per_unit: i64) -> ZhudongToken {
     }
 }
 
+fn parse_log_other(raw: Option<&Value>) -> Option<Value> {
+    let val = raw?;
+    if val.is_object() {
+        return Some(val.clone());
+    }
+    let s = val.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(s)
+        .ok()
+        .filter(|parsed| parsed.is_object())
+}
+
+/// 从 `new-api` 单条日志（含 `other` 扩展 JSON）计算单次调用的缓存明细与命中率（0.0–1.0）。
+///
+/// 口径与 `QuantumNous/new-api` `service/tiered_settle.go` 完全对齐：
+/// - 优先使用 `other.billing_tokens.len`（阶梯计费下后端已精确归一化的总输入长度）；
+/// - 否则：Claude 原生语义（`other.claude == true`、`cr > p`、`cr + cc > p` 或 `/messages` 且有缓存写入）
+///   下 `prompt_tokens` 仅含未命中输入，`total_input = p + cr + cc`；
+/// - OpenAI / DeepSeek / Gemini / Codex 等语义下 `prompt_tokens` 已包含缓存读写，`total_input = p`。
+fn compute_log_cache_metrics(
+    log_type: i32,
+    prompt_tokens: i64,
+    other: Option<&Value>,
+) -> (i64, i64, i64, Option<f64>) {
+    // 仅消费（2）与错误（5）属于 API 调用日志；充值/管理/系统/退款/登录不计算缓存率
+    if !matches!(log_type, 2 | 5) {
+        return (0, 0, 0, None);
+    }
+
+    let p = prompt_tokens.max(0);
+    let cr_raw = other
+        .map(|o| i64_field(o, &["cache_tokens", "cacheTokens"]).max(0))
+        .unwrap_or(0);
+    let cc_5m = other
+        .map(|o| i64_field(o, &["cache_creation_tokens_5m", "cacheCreationTokens5m"]).max(0))
+        .unwrap_or(0);
+    let cc_1h = other
+        .map(|o| i64_field(o, &["cache_creation_tokens_1h", "cacheCreationTokens1h"]).max(0))
+        .unwrap_or(0);
+    let cc_raw = other
+        .map(|o| i64_field(o, &["cache_creation_tokens", "cacheCreationTokens"]).max(0))
+        .unwrap_or(0);
+    let cc = if cc_5m > 0 || cc_1h > 0 {
+        cc_5m.saturating_add(cc_1h).max(cc_raw)
+    } else {
+        cc_raw
+    };
+
+    let is_image_only = other
+        .map(|o| {
+            (bool_field(o, &["image"]) || i64_field(o, &["image_count", "imageCount"]) > 0)
+                && cr_raw == 0
+                && cc == 0
+        })
+        .unwrap_or(false);
+    if is_image_only {
+        return (0, 0, 0, None);
+    }
+
+    // 1) 优先使用 new-api tiered_expr 写入的精确总输入长度 billing_tokens.len
+    if let Some(bt) = other
+        .and_then(|o| o.get("billing_tokens"))
+        .filter(|v| v.is_object())
+    {
+        let bt_len_f = f64_field(bt, &["len"]);
+        if bt_len_f > 0.0 && bt_len_f.is_finite() {
+            let bt_len = bt_len_f.round().max(0.0) as i64;
+            let bt_cr = (f64_field(bt, &["cr"]).max(0.0) + f64_field(bt, &["img_cr"]).max(0.0))
+                .round()
+                .max(0.0) as i64;
+            let bt_cc = (f64_field(bt, &["cc"]).max(0.0)
+                + f64_field(bt, &["cc1h"]).max(0.0)
+                + f64_field(bt, &["cc12h"]).max(0.0))
+            .round()
+            .max(0.0) as i64;
+            let effective_cr = if cr_raw > 0 { cr_raw } else { bt_cr };
+            let effective_cc = if cc > 0 { cc } else { bt_cc };
+            let total_input = bt_len.max(effective_cr);
+            if total_input > 0 {
+                let cached_input = effective_cr.min(total_input);
+                let rate = (cached_input as f64 / total_input as f64).clamp(0.0, 1.0);
+                return (cached_input, effective_cc, total_input, Some(rate));
+            }
+        }
+    }
+
+    // 2) 标准计费模式：按 Anthropic (exclusive) vs OpenAI (inclusive) 语义区分
+    let is_claude = other.map(|o| bool_field(o, &["claude"])).unwrap_or(false);
+    let req_path = other
+        .map(|o| str_field(o, &["request_path", "requestPath"]))
+        .unwrap_or_default();
+
+    let (total_input, cached_input) = if is_claude
+        || cr_raw > p
+        || cr_raw.saturating_add(cc) > p
+        || (cc > 0 && req_path.contains("/messages"))
+    {
+        (p.saturating_add(cr_raw).saturating_add(cc), cr_raw)
+    } else {
+        (p, cr_raw.min(p))
+    };
+
+    if total_input <= 0 {
+        return (0, cc, 0, None);
+    }
+
+    let rate = (cached_input as f64 / total_input as f64).clamp(0.0, 1.0);
+    (cached_input, cc, total_input, Some(rate))
+}
+
 fn parse_log_item(item: &Value, quota_per_unit: i64) -> ZhudongLogItem {
     let quota = i64_field(item, &["quota"]);
+    let log_type = i32::try_from(i64_field(item, &["type", "log_type", "logType"])).unwrap_or(0);
+    let prompt_tokens = i64_field(item, &["prompt_tokens", "promptTokens"]);
+    let other = parse_log_other(item.get("other"));
+    let (cache_read_tokens, cache_creation_tokens, total_input_tokens, cache_hit_rate) =
+        compute_log_cache_metrics(log_type, prompt_tokens, other.as_ref());
+    let group = {
+        let g = str_field(item, &["group"]);
+        if g.is_empty() {
+            other
+                .as_ref()
+                .map(|o| str_field(o, &["group"]))
+                .unwrap_or_default()
+        } else {
+            g
+        }
+    };
     ZhudongLogItem {
         id: i64_field(item, &["id"]),
         created_at: i64_field(item, &["created_at", "createdAt"]),
-        log_type: i32::try_from(i64_field(item, &["type", "log_type", "logType"])).unwrap_or(0),
+        log_type,
         model_name: str_field(item, &["model_name", "modelName"]),
         token_name: str_field(item, &["token_name", "tokenName"]),
-        group: str_field(item, &["group"]),
-        prompt_tokens: i64_field(item, &["prompt_tokens", "promptTokens"]),
+        group,
+        prompt_tokens,
         completion_tokens: i64_field(item, &["completion_tokens", "completionTokens"]),
         quota,
         cost_cny: quota_to_cny(quota, quota_per_unit),
         use_time: i64_field(item, &["use_time", "useTime"]),
         is_stream: bool_field(item, &["is_stream", "isStream"]),
         content: str_field(item, &["content"]),
+        cache_read_tokens,
+        cache_creation_tokens,
+        total_input_tokens,
+        cache_hit_rate,
     }
 }
 
@@ -1208,6 +1340,17 @@ impl ZhudongClient {
         };
         let top_up_link =
             sanitize_site_url(&str_field(data, &["top_up_link", "topUpLink"]), base_url);
+        let docs_link = {
+            let sanitized =
+                sanitize_site_url(&str_field(data, &["docs_link", "docsLink"]), base_url);
+            if sanitized.is_empty() {
+                format!("{server_address}/docs?page=quick-start")
+            } else {
+                sanitized
+            }
+        };
+        let qq_group = extract_qq_group_from_status(data);
+        let enable_online_topup = resolve_enable_online_topup(data);
         Ok(ZhudongSiteStatus {
             system_name: {
                 let s = str_field(data, &["system_name", "systemName"]);
@@ -1228,9 +1371,11 @@ impl ZhudongClient {
             } else {
                 true
             },
-            enable_online_topup: bool_field(data, &["enable_online_topup", "enableOnlineTopup"]),
+            enable_online_topup,
             top_up_link,
             server_address,
+            docs_link,
+            qq_group,
         })
     }
 
@@ -1462,44 +1607,81 @@ impl ZhudongClient {
         check_new_api_envelope(status, &json, "/api/token/", &active_secrets)?;
 
         let data = json.get("data").unwrap_or(&Value::Null);
-        let (raw_items, total, resp_page, resp_size) = if let Some(arr) = data.as_array() {
-            (arr.clone(), arr.len(), safe_page, safe_size)
-        } else if let Some(obj) = data.as_object() {
-            let items = obj
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let total = obj
-                .get("total")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(items.len());
-            let p = obj
-                .get("page")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(safe_page);
-            let s = obj
-                .get("page_size")
-                .or_else(|| obj.get("pageSize"))
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(safe_size);
-            (items, total, p, s)
-        } else {
-            (Vec::new(), 0, safe_page, safe_size)
-        };
+        let (raw_items, mut total, resp_page, resp_size) =
+            parse_tokens_page_data(data, safe_page, safe_size);
 
         let mut items: Vec<ZhudongToken> = raw_items
             .iter()
             .map(|item| parse_token_item(item, quota_per_unit))
             .collect();
 
+        // 当首屏全量拉取（page == 1 && size >= 100）且服务端总令牌数超过单页上限时，
+        // 自动续拉第 2..=5 页（上限 500 条），避免 >100 条令牌截断丢失。
+        if safe_page == 1 && safe_size >= 100 && total > items.len() && !raw_items.is_empty() {
+            let mut seen_ids: std::collections::HashSet<i64> =
+                items.iter().filter(|t| t.id > 0).map(|t| t.id).collect();
+            for next_page in 2u32..=5u32 {
+                if items.len() >= total {
+                    break;
+                }
+                let next_url = format!(
+                    "{}/api/token/?p={next_page}&size={safe_size}",
+                    base_url.trim_end_matches('/')
+                );
+                let step_auth = with_applied_cookie_deltas(auth, &cookie_deltas);
+                let step_secrets = step_auth.active_secrets();
+                let Ok((next_resp, _)) = send_zhudong_request(
+                    &next_url,
+                    "拉取令牌列表分页失败",
+                    RetryPolicy::Idempotent,
+                    &step_secrets,
+                    |client| {
+                        step_auth.apply_headers(client.get(&next_url).timeout(REQUEST_TIMEOUT))
+                    },
+                )
+                .await
+                else {
+                    break;
+                };
+                let Ok((next_status, next_headers, next_body)) =
+                    read_response_text(next_resp).await
+                else {
+                    break;
+                };
+                let Ok(next_json) =
+                    parse_json_body(next_status, &next_body, "/api/token/", &step_secrets)
+                else {
+                    break;
+                };
+                if check_new_api_envelope(next_status, &next_json, "/api/token/", &step_secrets)
+                    .is_err()
+                {
+                    break;
+                }
+                cookie_deltas.extend(extract_deltas_for_auth(&step_auth, &next_headers));
+                let next_data = next_json.get("data").unwrap_or(&Value::Null);
+                let (next_raw_items, next_total, _, _) =
+                    parse_tokens_page_data(next_data, next_page, safe_size);
+                if next_raw_items.is_empty() {
+                    break;
+                }
+                total = total.max(next_total);
+                let mut added_any = false;
+                for raw_item in &next_raw_items {
+                    let parsed = parse_token_item(raw_item, quota_per_unit);
+                    if parsed.id <= 0 || seen_ids.insert(parsed.id) {
+                        items.push(parsed);
+                        added_any = true;
+                    }
+                }
+                if !added_any {
+                    break;
+                }
+            }
+        }
+
         // 新版 new-api 的 GET /api/token/ 默认返回打码密钥（如 abcd**********gjTb）；
-        // 检测到脱敏占位串时，单次批量调用 POST /api/token/batch/keys 还原真实明文密钥。
+        // 检测到脱敏占位串时，批量调用 POST /api/token/batch/keys 还原真实明文密钥（内部自动按 100 分块）。
         let masked_ids: Vec<i64> = items
             .iter()
             .filter(|t| t.id > 0 && is_masked_api_key(&t.key))
@@ -2019,19 +2201,23 @@ impl ZhudongClient {
                 fetch_probe_subscription(&working_client, &sub_url, &bearer),
                 fetch_probe_usage(&working_client, &usage_url, &bearer)
             );
-            (sub_limit.unwrap_or(0.0), usage, sub_limit.is_some())
+            resolve_probe_billing(sub_limit, usage)
         } else if let Some(limit) =
             fetch_probe_subscription(&working_client, &sub_url, &bearer).await
         {
             valid = true;
             status_msg = "密钥已通过额度接口验证".to_string();
             let usage = fetch_probe_usage(&working_client, &usage_url, &bearer).await;
-            (limit, usage, true)
+            resolve_probe_billing(Some(limit), usage)
         } else {
             (0.0, 0.0, false)
         };
 
-        let remaining_usd = ((hard_limit_usd - used_usd).max(0.0) * 10_000.0).round() / 10_000.0;
+        let remaining_usd = if billing_available {
+            ((hard_limit_usd - used_usd).max(0.0) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
         let hard_limit_usd = (hard_limit_usd * 10_000.0).round() / 10_000.0;
 
         Ok(ZhudongKeyBilling {
@@ -2048,7 +2234,7 @@ impl ZhudongClient {
     }
 
     /// 获取定价与商业分组目录：并发拉取在线 `/api/pricing` + `/api/user/self/groups` + `/api/user/models`
-    /// 并与内置 18 分组 / 38 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
+    /// 并与内置 19 分组 / 40 模型权威兜底平滑合并；若在线接口 401 或网络异常则无缝降级为 `fallback`。
     pub async fn fetch_pricing(
         base_url: &str,
         auth: Option<&ZhudongAuth>,
@@ -2071,8 +2257,9 @@ impl ZhudongClient {
         )
     }
 
-    /// 鉴权版定价拉取：若任一鉴权接口返回 HTTP 401，返回错误供 `with_account_auth` 自动刷新 Bearer JWT 并重试一次，
-    /// 同时透传响应中的 `Set-Cookie` 增量以便轮换持久化。
+    /// 鉴权版定价拉取：若核心接口（`/api/pricing` 或 `/api/user/self/groups`）返回鉴权失效，
+    /// 返回错误供 `with_account_auth` 自动刷新 Bearer JWT 并重试一次；
+    /// 单独 `/api/user/models` 返回 401/403 时不丢弃已成功拉取的定价与分组数据。
     pub async fn fetch_pricing_authenticated(
         base_url: &str,
         auth: &ZhudongAuth,
@@ -2088,7 +2275,7 @@ impl ZhudongClient {
             fetch_user_models(&models_url, Some(auth)),
         );
 
-        if live_pricing.unauthorized || usable_groups.unauthorized || user_models.unauthorized {
+        if live_pricing.unauthorized || usable_groups.unauthorized {
             return Err("获取定价与分组信息鉴权失败 (HTTP 401)".to_string());
         }
 
@@ -2102,6 +2289,114 @@ impl ZhudongClient {
         );
         Ok((snapshot, cookie_deltas))
     }
+}
+
+fn parse_tokens_page_data(
+    data: &Value,
+    default_page: u32,
+    default_size: u32,
+) -> (Vec<Value>, usize, u32, u32) {
+    if let Some(arr) = data.as_array() {
+        (arr.clone(), arr.len(), default_page, default_size)
+    } else if let Some(obj) = data.as_object() {
+        let items = obj
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total = obj
+            .get("total")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(items.len());
+        let p = obj
+            .get("page")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default_page);
+        let s = obj
+            .get("page_size")
+            .or_else(|| obj.get("pageSize"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default_size);
+        (items, total, p, s)
+    } else {
+        (Vec::new(), 0, default_page, default_size)
+    }
+}
+
+/// 从 `/api/status` 返回的 `announcements` 数组按序（最新优先）提取官方 QQ 交流群号；
+/// 未匹配到时回退 `DEFAULT_QQ_GROUP` (`685293105`)。
+pub(crate) fn extract_qq_group_from_status(data: &Value) -> String {
+    static RE_QQ_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)QQ\s*(?:交流)?群\s*[：:]?\s*(\d{6,12})").expect("valid qq group regex")
+    });
+
+    if let Some(announcements) = data.get("announcements").and_then(Value::as_array) {
+        for ann in announcements {
+            if let Some(text) = ann.as_str() {
+                if let Some(caps) = RE_QQ_GROUP.captures(text) {
+                    if let Some(m) = caps.get(1) {
+                        return m.as_str().to_string();
+                    }
+                }
+                continue;
+            }
+            for key in ["content", "extra"] {
+                if let Some(text) = ann.get(key).and_then(Value::as_str) {
+                    if let Some(caps) = RE_QQ_GROUP.captures(text) {
+                        if let Some(m) = caps.get(1) {
+                            return m.as_str().to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_QQ_GROUP.to_string()
+}
+
+/// 解析 `/api/status` 是否开放站内在线充值：
+/// 优先使用顶层 `enable_online_topup` / `enableOnlineTopup`；缺失时解析 `SidebarModulesAdmin` 的 `/personal/topup`。
+pub(crate) fn resolve_enable_online_topup(data: &Value) -> bool {
+    if data.get("enable_online_topup").is_some() || data.get("enableOnlineTopup").is_some() {
+        return bool_field(data, &["enable_online_topup", "enableOnlineTopup"]);
+    }
+    let sidebar_raw = data
+        .get("SidebarModulesAdmin")
+        .or_else(|| data.get("sidebar_modules_admin"))
+        .or_else(|| data.get("sidebarModulesAdmin"));
+    let sidebar_val = match sidebar_raw {
+        Some(v) if v.is_object() => Some(v.clone()),
+        Some(Value::String(s)) if !s.trim().is_empty() => serde_json::from_str::<Value>(s).ok(),
+        _ => None,
+    };
+    if let Some(sidebar) = sidebar_val {
+        let personal_enabled = sidebar
+            .pointer("/personal/enabled")
+            .and_then(Value::as_bool);
+        if personal_enabled == Some(false) {
+            return false;
+        }
+        if let Some(topup) = sidebar.pointer("/personal/topup") {
+            if let Some(b) = topup.as_bool() {
+                return b;
+            }
+            if let Some(n) = topup.as_i64() {
+                return n != 0;
+            }
+            if let Some(enabled) = topup.get("enabled").and_then(Value::as_bool) {
+                return enabled;
+            }
+        }
+        if personal_enabled == Some(true) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 基于 `GET /api/token/{id}` 返回的完整对象构造「解除模型限制」`PUT /api/token/` 请求体：
@@ -2406,7 +2701,10 @@ fn build_logs_summary(
     let mut total_prompt = 0i64;
     let mut total_completion = 0i64;
     for item in items {
-        total_quota = total_quota.saturating_add(item.quota);
+        // 仅累加消费日志（log_type == 2 或历史缺省 0），严禁将充值（1）/ 管理（3）/ 系统（4）计入消耗金额
+        if matches!(item.log_type, 0 | 2) {
+            total_quota = total_quota.saturating_add(item.quota);
+        }
         total_prompt = total_prompt.saturating_add(item.prompt_tokens);
         total_completion = total_completion.saturating_add(item.completion_tokens);
     }
@@ -2452,8 +2750,39 @@ async fn fetch_probe_subscription(
     parse_probe_subscription_response(status, &body)
 }
 
-async fn fetch_probe_usage(client: &reqwest::Client, usage_url: &str, bearer: &HeaderValue) -> f64 {
-    let Ok(resp) = client
+fn resolve_probe_billing(sub_limit: Option<f64>, usage: Option<f64>) -> (f64, f64, bool) {
+    match sub_limit {
+        Some(limit) if limit >= 100_000_000.0 => (limit, usage.unwrap_or(0.0), true),
+        Some(limit) => match usage {
+            Some(u) => (limit, u, true),
+            None => (limit, 0.0, false),
+        },
+        None => (0.0, 0.0, false),
+    }
+}
+
+pub(crate) fn parse_probe_usage_response(status: u16, body: &str) -> Option<f64> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let json = serde_json::from_str::<Value>(body).ok()?;
+    if json.get("success") == Some(&Value::Bool(false)) || json.get("error").is_some() {
+        return None;
+    }
+    // OpenAI / new-api billing usage 单位为美分（cents）
+    let total_cents = json.get("total_usage").and_then(coerce_f64)?;
+    if !total_cents.is_finite() || total_cents < 0.0 {
+        return None;
+    }
+    Some((total_cents / 100.0 * 10_000.0).round() / 10_000.0)
+}
+
+async fn fetch_probe_usage(
+    client: &reqwest::Client,
+    usage_url: &str,
+    bearer: &HeaderValue,
+) -> Option<f64> {
+    let resp = client
         .get(usage_url)
         .header(ACCEPT, "application/json")
         .header(ACCEPT_ENCODING, "identity")
@@ -2461,24 +2790,9 @@ async fn fetch_probe_usage(client: &reqwest::Client, usage_url: &str, bearer: &H
         .timeout(Duration::from_secs(12))
         .send()
         .await
-    else {
-        return 0.0;
-    };
-    let Ok((status, _headers, body)) = read_response_text(resp).await else {
-        return 0.0;
-    };
-    if !(200..300).contains(&status) {
-        return 0.0;
-    }
-    let Ok(json) = serde_json::from_str::<Value>(&body) else {
-        return 0.0;
-    };
-    if json.get("success") == Some(&Value::Bool(false)) || json.get("error").is_some() {
-        return 0.0;
-    }
-    // OpenAI / new-api billing usage 单位为美分（cents）
-    let total_cents = f64_field(&json, &["total_usage"]);
-    (total_cents / 100.0 * 10_000.0).round() / 10_000.0
+        .ok()?;
+    let (status, _headers, body) = read_response_text(resp).await.ok()?;
+    parse_probe_usage_response(status, &body)
 }
 
 /// 校验 `/v1/models` 响应体：必须为 2xx 合法 JSON、`success != false`、无 `error` 且包含 `data` 数组。
@@ -2578,6 +2892,27 @@ struct SubFetchOutcome<T> {
     cookie_deltas: CookieDeltas,
 }
 
+/// 判断 200 OK JSON 业务响应体（`success == false`）是否表示鉴权失效（如未登录 / Token 过期）。
+pub(crate) fn is_json_auth_error(json: &Value) -> bool {
+    if json.get("success") != Some(&Value::Bool(false)) {
+        return false;
+    }
+    let msg = json
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let code = json.get("code").and_then(Value::as_str).unwrap_or_default();
+    let combined_lower = format!("{msg} {code}").to_ascii_lowercase();
+    msg.contains("未登录")
+        || msg.contains("无权")
+        || msg.contains("过期")
+        || msg.contains("重新登录")
+        || combined_lower.contains("unauthorized")
+        || combined_lower.contains("token")
+        || combined_lower.contains("invalid access")
+        || combined_lower.contains("expired")
+}
+
 async fn fetch_pricing_payload(
     url: &str,
     auth: Option<&ZhudongAuth>,
@@ -2625,11 +2960,25 @@ async fn fetch_pricing_payload(
             cookie_deltas: Vec::new(),
         };
     }
+    let Ok(json) = serde_json::from_str::<Value>(&body) else {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: false,
+            cookie_deltas: Vec::new(),
+        };
+    };
+    if json.get("success") == Some(&Value::Bool(false)) {
+        return SubFetchOutcome {
+            data: None,
+            unauthorized: is_json_auth_error(&json),
+            cookie_deltas: Vec::new(),
+        };
+    }
     let cookie_deltas = auth
         .map(|a| extract_deltas_for_auth(a, &headers))
         .unwrap_or_default();
     SubFetchOutcome {
-        data: serde_json::from_str::<Value>(&body).ok(),
+        data: Some(json),
         unauthorized: false,
         cookie_deltas,
     }
@@ -2638,7 +2987,7 @@ async fn fetch_pricing_payload(
 async fn fetch_usable_groups(
     url: &str,
     auth: Option<&ZhudongAuth>,
-) -> SubFetchOutcome<Option<HashMap<String, (f64, String)>>> {
+) -> SubFetchOutcome<Option<HashMap<String, (Option<f64>, String)>>> {
     let Some(a) = auth else {
         return SubFetchOutcome {
             data: None,
@@ -2688,7 +3037,7 @@ async fn fetch_usable_groups(
     if json.get("success") == Some(&Value::Bool(false)) {
         return SubFetchOutcome {
             data: None,
-            unauthorized: false,
+            unauthorized: is_json_auth_error(&json),
             cookie_deltas: Vec::new(),
         };
     }
@@ -2753,7 +3102,7 @@ async fn fetch_user_models(url: &str, auth: Option<&ZhudongAuth>) -> SubFetchOut
     if json.get("success") == Some(&Value::Bool(false)) {
         return SubFetchOutcome {
             data: Vec::new(),
-            unauthorized: false,
+            unauthorized: is_json_auth_error(&json),
             cookie_deltas: Vec::new(),
         };
     }
@@ -2774,26 +3123,141 @@ async fn fetch_user_models(url: &str, auth: Option<&ZhudongAuth>) -> SubFetchOut
     }
 }
 
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn extract_first_tier_body(expr: &str) -> Option<&str> {
+    static RE_TIER_OPEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?-u:\b)tier\s*\(").expect("valid tier open regex"));
+
+    let mat = RE_TIER_OPEN.find(expr)?;
+    let rest = &expr[mat.end()..];
+    let mut depth: usize = 1;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut args_end: Option<usize> = None;
+
+    for (idx, ch) in rest.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    args_end = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let inner = &rest[..args_end?];
+    let trimmed = inner.trim_start();
+    let mut chars = trimmed.char_indices();
+    if let Some((_, first_ch)) = chars.next() {
+        if first_ch == '"' || first_ch == '\'' {
+            let mut esc = false;
+            let mut after_quote_idx: Option<usize> = None;
+            for (idx, ch) in chars {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == first_ch {
+                    after_quote_idx = Some(idx + ch.len_utf8());
+                    break;
+                }
+            }
+            if let Some(after) = after_quote_idx {
+                let tail = trimmed[after..].trim_start();
+                return Some(tail.strip_prefix(',').unwrap_or(tail).trim());
+            }
+        }
+    }
+    if let Some((_, rhs)) = trimmed.split_once(',') {
+        Some(rhs.trim())
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// 从 new-api `tiered_expr` 阶梯计费表达式提取首个 `tier("...", <body>)` 标准档的
+/// 1.0x 基准输入价、输出价及可选缓存读取价（单位：¥ / 1M tokens）。
+pub(crate) fn parse_tiered_expr_prices(expr: &str) -> Option<(f64, f64, Option<f64>)> {
+    static RE_P: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u:\b)p\s*\*\s*(\d+(?:\.\d+)?|\.\d+)").expect("valid p coeff regex")
+    });
+    static RE_P_REV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(\d+(?:\.\d+)?|\.\d+)\s*\*\s*p(?-u:\b)").expect("valid rev p coeff regex")
+    });
+    static RE_C: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u:\b)c\s*\*\s*(\d+(?:\.\d+)?|\.\d+)").expect("valid c coeff regex")
+    });
+    static RE_C_REV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(\d+(?:\.\d+)?|\.\d+)\s*\*\s*c(?-u:\b)").expect("valid rev c coeff regex")
+    });
+    static RE_CR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u:\b)cr\s*\*\s*(\d+(?:\.\d+)?|\.\d+)").expect("valid cr coeff regex")
+    });
+    static RE_CR_REV: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(\d+(?:\.\d+)?|\.\d+)\s*\*\s*cr(?-u:\b)").expect("valid rev cr coeff regex")
+    });
+
+    let body = extract_first_tier_body(expr)?;
+    let extract = |primary: &Regex, fallback: &Regex| -> Option<f64> {
+        primary
+            .captures(body)
+            .or_else(|| fallback.captures(body))
+            .and_then(|caps| caps.get(1))
+            .and_then(|m| m.as_str().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+
+    let inp = extract(&RE_P, &RE_P_REV)?;
+    let out = extract(&RE_C, &RE_C_REV).unwrap_or(inp);
+    let cr = extract(&RE_CR, &RE_CR_REV);
+    Some((inp, out, cr))
+}
+
 fn parse_usable_groups_map(
     obj: &serde_json::Map<String, Value>,
-) -> Option<HashMap<String, (f64, String)>> {
+) -> Option<HashMap<String, (Option<f64>, String)>> {
     let mut map = HashMap::new();
     for (name, val) in obj {
         if name.trim().is_empty() {
             continue;
         }
         let entry = if let Some(desc) = val.as_str() {
-            (0.0, desc.trim().to_string())
+            (None, desc.trim().to_string())
         } else if val.is_object() {
-            let ratio = f64_field(val, &["ratio"]);
+            let ratio = val
+                .get("ratio")
+                .and_then(coerce_f64)
+                .filter(|r| r.is_finite() && *r >= 0.0);
             let desc = str_field(val, &["desc", "description"]).trim().to_string();
             (ratio, desc)
-        } else if let Some(ratio) = coerce_f64(val) {
-            (ratio, String::new())
+        } else if let Some(ratio) = coerce_f64(val).filter(|r| r.is_finite() && *r >= 0.0) {
+            (Some(ratio), String::new())
         } else if val.as_bool() == Some(false) {
             continue;
         } else {
-            (0.0, String::new())
+            (None, String::new())
         };
         map.insert(name.clone(), entry);
     }
@@ -2804,26 +3268,140 @@ fn parse_usable_groups_map(
     }
 }
 
-fn resolve_live_ratio_label(
-    raw_ratio: f64,
-    effective_ratio: f64,
+fn resolve_group_ratio_and_label(
+    name: &str,
+    live_ratio: Option<f64>,
     fb: Option<&ZhudongGroupInfo>,
-) -> String {
-    if raw_ratio.is_finite() && raw_ratio > 0.0 {
-        fb.filter(|g| {
-            g.ratio > 0.0 && (g.ratio - raw_ratio).abs() < 1e-6 && !g.ratio_label.is_empty()
-        })
-        .map(|g| g.ratio_label.clone())
-        .unwrap_or_else(|| format!("{raw_ratio:.2}x"))
-    } else {
-        fb.map(|g| g.ratio_label.clone())
+) -> (f64, String) {
+    match live_ratio.filter(|r| r.is_finite() && *r >= 0.0) {
+        Some(r) if r == 0.0 => (0.0, "套餐计费".to_string()),
+        Some(r) => {
+            let label = if name == "deepseek官key" {
+                if (r - 0.35).abs() < 1e-6 {
+                    "0.35x 低谷 / 0.7x 高峰".to_string()
+                } else if (r - 0.70).abs() < 1e-6 {
+                    "0.70x 高峰 / 0.35x 低谷".to_string()
+                } else {
+                    format!("{r:.2}x")
+                }
+            } else {
+                fb.filter(|g| {
+                    g.ratio > 0.0 && (g.ratio - r).abs() < 1e-6 && !g.ratio_label.is_empty()
+                })
+                .map(|g| g.ratio_label.clone())
+                .unwrap_or_else(|| format!("{r:.2}x"))
+            };
+            (r, label)
+        }
+        None => {
+            let effective_ratio = fb.map(|g| g.ratio).unwrap_or(1.0);
+            let label = fb
+                .map(|g| g.ratio_label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if effective_ratio == 0.0 {
+                        "套餐计费".to_string()
+                    } else {
+                        format!("{effective_ratio:.2}x")
+                    }
+                });
+            (effective_ratio, label)
+        }
+    }
+}
+
+fn normalize_live_vendor_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "moonshot" | "moonshot ai" | "moonshot kimi" => "Moonshot Kimi".to_string(),
+        "zhipu" | "zhipuai" | "zhipu ai" | "glm" => "智谱 GLM".to_string(),
+        "anthropic" => "Anthropic".to_string(),
+        "openai" => "OpenAI".to_string(),
+        "deepseek" => "DeepSeek".to_string(),
+        "minimax" => "MiniMax".to_string(),
+        "google" => "Google".to_string(),
+        "xai" => "xAI".to_string(),
+        _ if trimmed == "智谱" || trimmed == "智谱AI" || trimmed == "智谱 GLM" => {
+            "智谱 GLM".to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn parse_vendors_map(pricing_json: &Value) -> HashMap<i64, String> {
+    let mut map = HashMap::new();
+    let Some(arr) = pricing_json
+        .get("vendors")
+        .or_else(|| pricing_json.pointer("/data/vendors"))
+        .and_then(Value::as_array)
+    else {
+        return map;
+    };
+    for v in arr {
+        let id = i64_field(v, &["id"]);
+        let name = str_field(v, &["name"]);
+        if id != 0 && !name.trim().is_empty() {
+            map.insert(id, normalize_live_vendor_name(&name));
+        }
+    }
+    map
+}
+
+fn infer_protocol_from_endpoints(item: &Value, model_id: &str) -> String {
+    if let Some(arr) = item
+        .get("supported_endpoint_types")
+        .or_else(|| item.get("supportedEndpointTypes"))
+        .and_then(Value::as_array)
+    {
+        let types: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{effective_ratio:.2}x"))
+            .collect();
+        if !types.is_empty() {
+            let has = |needle: &str| types.iter().any(|t| t == needle);
+            if has("image-generation")
+                || has("openai-image")
+                || has("dalle")
+                || types.iter().any(|t| t.contains("image"))
+            {
+                return "OpenAI Images".to_string();
+            }
+            let has_anthropic = has("anthropic");
+            let has_openai_chat = has("openai");
+            let has_openai_resp = has("openai-response") || has("openai-responses");
+            let has_gemini = has("gemini");
+            if has_anthropic && (has_openai_chat || has_openai_resp) {
+                return "Anthropic / OpenAI".to_string();
+            }
+            if has_anthropic {
+                return "Anthropic".to_string();
+            }
+            if has_openai_resp {
+                return "OpenAI Chat / Responses".to_string();
+            }
+            if has_gemini && !has_openai_chat {
+                return "Gemini Native".to_string();
+            }
+            if has_openai_chat {
+                return "OpenAI Chat".to_string();
+            }
+        }
+    }
+
+    let lower = model_id.to_ascii_lowercase();
+    if lower.starts_with("claude") {
+        "Anthropic / OpenAI".to_string()
+    } else if lower.starts_with("gpt-image") {
+        "OpenAI Images".to_string()
+    } else {
+        "OpenAI Chat".to_string()
     }
 }
 
 fn fallback_with_usable_groups(
-    usable_groups: Option<&HashMap<String, (f64, String)>>,
+    usable_groups: Option<&HashMap<String, (Option<f64>, String)>>,
 ) -> ZhudongPricingSnapshot {
     let mut snap = fallback_pricing_snapshot();
     if let Some(ug) = usable_groups {
@@ -2831,12 +3409,11 @@ fn fallback_with_usable_groups(
         for g in &mut snap.groups {
             seen.insert(g.name.clone());
             if let Some((ratio, desc)) = ug.get(&g.name) {
-                let raw_ratio = if ratio.is_finite() { *ratio } else { 0.0 };
-                let effective_ratio = if raw_ratio > 0.0 { raw_ratio } else { g.ratio };
-                let ratio_label = resolve_live_ratio_label(raw_ratio, effective_ratio, Some(g));
+                let (effective_ratio, ratio_label) =
+                    resolve_group_ratio_and_label(&g.name, *ratio, Some(g));
                 g.ratio = effective_ratio;
                 g.ratio_label = ratio_label;
-                if !desc.is_empty() && g.description.is_empty() {
+                if !desc.is_empty() {
                     g.description = desc.clone();
                 }
                 g.usable = true;
@@ -2851,12 +3428,11 @@ fn fallback_with_usable_groups(
         extra_names.sort();
         for name in extra_names {
             let (ratio, desc) = &ug[name];
-            let raw_ratio = if ratio.is_finite() { *ratio } else { 0.0 };
-            let effective_ratio = if raw_ratio > 0.0 { raw_ratio } else { 1.0 };
+            let (effective_ratio, ratio_label) = resolve_group_ratio_and_label(name, *ratio, None);
             snap.groups.push(ZhudongGroupInfo {
                 name: name.clone(),
                 ratio: effective_ratio,
-                ratio_label: resolve_live_ratio_label(raw_ratio, effective_ratio, None),
+                ratio_label,
                 description: desc.clone(),
                 highlight: false,
                 usable: true,
@@ -2866,10 +3442,10 @@ fn fallback_with_usable_groups(
     snap
 }
 
-/// 将在线 `/api/pricing` 数据与 18 分组 / 38 模型兜底合并（纯函数，便于单测）
+/// 将在线 `/api/pricing` 数据与 19 分组 / 40 模型兜底合并（纯函数，便于单测）
 pub fn merge_pricing_snapshot(
     live_pricing: Option<&Value>,
-    usable_groups: Option<&HashMap<String, (f64, String)>>,
+    usable_groups: Option<&HashMap<String, (Option<f64>, String)>>,
     user_models: &[String],
 ) -> ZhudongPricingSnapshot {
     let fallback_group_list = fallback_groups();
@@ -2894,6 +3470,7 @@ pub fn merge_pricing_snapshot(
         .cloned()
         .map(|m| (m.id.clone(), m))
         .collect();
+    let vendor_map = parse_vendors_map(pricing_json);
 
     // 提取 /api/pricing 返回的 usable_group（当 /api/user/self/groups 存在时以用户专属分组优先）
     let pricing_usable_groups = pricing_json
@@ -2916,28 +3493,20 @@ pub fn merge_pricing_snapshot(
             if name.trim().is_empty() {
                 continue;
             }
-            let raw_group_ratio = coerce_f64(val).unwrap_or(0.0);
+            let raw_group_ratio = coerce_f64(val).filter(|r| r.is_finite() && *r >= 0.0);
             let fb = fallback_group_map.get(name);
             let ug_entry = effective_usable.and_then(|ug| ug.get(name));
-            let live_ratio = if raw_group_ratio > 0.0 {
-                raw_group_ratio
-            } else {
-                ug_entry
-                    .map(|(r, _)| *r)
-                    .filter(|r| r.is_finite() && *r > 0.0)
-                    .unwrap_or(0.0)
-            };
-            let effective_ratio = if live_ratio > 0.0 {
-                live_ratio
-            } else {
-                fb.map(|g| g.ratio).unwrap_or(1.0)
-            };
+            let ug_ratio = ug_entry
+                .and_then(|(r, _)| *r)
+                .filter(|r| r.is_finite() && *r >= 0.0);
+            let live_ratio = ug_ratio.or(raw_group_ratio);
+            let (effective_ratio, ratio_label) =
+                resolve_group_ratio_and_label(name, live_ratio, fb);
             let description = ug_entry
                 .map(|(_, d)| d.clone())
                 .filter(|d| !d.is_empty())
                 .or_else(|| fb.map(|g| g.description.clone()))
                 .unwrap_or_default();
-            let ratio_label = resolve_live_ratio_label(live_ratio, effective_ratio, fb);
             groups.push(ZhudongGroupInfo {
                 name: name.clone(),
                 ratio: effective_ratio,
@@ -2963,16 +3532,12 @@ pub fn merge_pricing_snapshot(
             let (ratio, desc) = &ug[name];
             if seen_groups.insert(name.clone()) {
                 let fb = fallback_group_map.get(name);
-                let raw_ratio = if ratio.is_finite() { *ratio } else { 0.0 };
-                let effective_ratio = if raw_ratio > 0.0 {
-                    raw_ratio
-                } else {
-                    fb.map(|g| g.ratio).unwrap_or(1.0)
-                };
+                let (effective_ratio, ratio_label) =
+                    resolve_group_ratio_and_label(name, *ratio, fb);
                 groups.push(ZhudongGroupInfo {
                     name: name.clone(),
                     ratio: effective_ratio,
-                    ratio_label: resolve_live_ratio_label(raw_ratio, effective_ratio, fb),
+                    ratio_label,
                     description: if !desc.is_empty() {
                         desc.clone()
                     } else {
@@ -2985,16 +3550,18 @@ pub fn merge_pricing_snapshot(
         }
     }
 
-    // 若在线未返回任何分组，则回填权威 18 分组
+    // 若在线未返回任何分组，则回填权威 19 分组
     if groups.is_empty() {
         groups = fallback_group_list;
     }
 
-    // 解析 data 模型数组（new-api `/api/pricing` 返回 `{ data: [ { model_name, quota_type, model_ratio, model_price, completion_ratio, enable_groups, ... } ], group_ratio: {...} }`）
+    // 解析 data 模型数组（new-api `/api/pricing` 返回 `{ data: [ { model_name, quota_type, model_ratio, model_price, completion_ratio, billing_expr, enable_groups, ... } ], group_ratio: {...}, vendors: [...] }`）
     let mut models: Vec<ZhudongModelInfo> = Vec::new();
     let mut seen_models = std::collections::HashSet::new();
+    let live_data_arr = pricing_json.get("data").and_then(Value::as_array);
+    let has_live_data = live_data_arr.is_some_and(|arr| !arr.is_empty());
 
-    if let Some(arr) = pricing_json.get("data").and_then(Value::as_array) {
+    if let Some(arr) = live_data_arr {
         for item in arr {
             let id = str_field(item, &["model_name", "modelName", "id"]);
             if id.is_empty() || !seen_models.insert(id.clone()) {
@@ -3021,15 +3588,32 @@ pub fn merge_pricing_snapshot(
                     }
                     live_groups
                 }
-                None => fb
-                    .map(|m| m.groups.clone())
-                    .unwrap_or_else(|| vec!["default".to_string()]),
+                None => {
+                    let mut fallback_g = fb
+                        .map(|m| m.groups.clone())
+                        .unwrap_or_else(|| vec!["default".to_string()]);
+                    if let Some(ug) = effective_usable {
+                        fallback_g.retain(|g| ug.contains_key(g));
+                        if fallback_g.is_empty() {
+                            continue;
+                        }
+                    }
+                    fallback_g
+                }
             };
 
             let quota_type = i64_field(item, &["quota_type", "quotaType"]);
-            let model_ratio = f64_field(item, &["model_ratio", "modelRatio"]);
-            let model_price = f64_field(item, &["model_price", "modelPrice"]);
-            let completion_ratio = {
+            let raw_model_ratio = item
+                .get("model_ratio")
+                .or_else(|| item.get("modelRatio"))
+                .and_then(coerce_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let raw_model_price = item
+                .get("model_price")
+                .or_else(|| item.get("modelPrice"))
+                .and_then(coerce_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let base_completion_ratio = {
                 let r = f64_field(item, &["completion_ratio", "completionRatio"]);
                 if r > 0.0 {
                     r
@@ -3037,50 +3621,96 @@ pub fn merge_pricing_snapshot(
                     fb.map(|m| m.completion_ratio).unwrap_or(1.0)
                 }
             };
+            let billing_expr = str_field(item, &["billing_expr", "billingExpr"]);
+            let parsed_expr = if !billing_expr.trim().is_empty() {
+                parse_tiered_expr_prices(&billing_expr)
+            } else {
+                None
+            };
 
-            let (billing_type, input_price_cny, output_price_cny) = if quota_type == 1 {
+            let (
+                billing_type,
+                input_price_cny,
+                output_price_cny,
+                cache_read_price_cny,
+                model_ratio,
+                completion_ratio,
+            ) = if quota_type == 1
+                || (parsed_expr.is_none()
+                    && raw_model_ratio.unwrap_or(0.0) <= 0.0
+                    && raw_model_price.unwrap_or(0.0) > 0.0)
+            {
+                let price =
+                    raw_model_price.unwrap_or_else(|| fb.map(|m| m.input_price_cny).unwrap_or(0.0));
                 (
                     "per_call".to_string(),
-                    if model_price > 0.0 {
-                        model_price
-                    } else {
-                        fb.map(|m| m.input_price_cny).unwrap_or(0.0)
-                    },
+                    price,
                     0.0,
+                    None,
+                    raw_model_ratio.unwrap_or(0.0),
+                    base_completion_ratio,
                 )
-            } else {
-                // new-api 标准公式：基准 $2 / 1M tokens * model_ratio
-                let inp = if model_ratio > 0.0 {
-                    (model_ratio * 2.0 * 10_000.0).round() / 10_000.0
-                } else {
-                    fb.map(|m| m.input_price_cny).unwrap_or(0.0)
-                };
-                let out = if model_ratio > 0.0 {
-                    (inp * completion_ratio * 10_000.0).round() / 10_000.0
-                } else {
-                    fb.map(|m| m.output_price_cny).unwrap_or(0.0)
-                };
+            } else if let Some((p, c, cr)) = parsed_expr {
+                let inp = round4(p);
+                let out = round4(c);
+                let norm_mr = round4(inp / 2.0);
+                let norm_cr = if inp > 0.0 { round2(out / inp) } else { 1.0 };
                 (
-                    fb.map(|m| m.billing_type.clone())
-                        .unwrap_or_else(|| "token".to_string()),
+                    "token".to_string(),
                     inp,
                     out,
+                    cr.map(round4),
+                    norm_mr,
+                    norm_cr,
+                )
+            } else {
+                // new-api 标准公式：基准 ¥2 / 1M tokens * model_ratio（保留显式 0.0 免费模型）
+                let (inp, out, mr) = if let Some(mr) = raw_model_ratio {
+                    let inp = round4(mr * 2.0);
+                    let out = round4(inp * base_completion_ratio);
+                    (inp, out, mr)
+                } else {
+                    let inp = fb.map(|m| m.input_price_cny).unwrap_or(0.0);
+                    let out = fb.map(|m| m.output_price_cny).unwrap_or(0.0);
+                    (inp, out, fb.map(|m| m.model_ratio).unwrap_or(0.0))
+                };
+                let cache_ratio = f64_field(item, &["cache_ratio", "cacheRatio"]);
+                let cache_read = if cache_ratio > 0.0 {
+                    Some(round4(inp * cache_ratio))
+                } else {
+                    None
+                };
+                (
+                    "token".to_string(),
+                    inp,
+                    out,
+                    cache_read,
+                    mr,
+                    base_completion_ratio,
                 )
             };
 
-            let vendor = fb
-                .map(|m| m.vendor.clone())
+            let live_vendor = item
+                .get("vendor_id")
+                .or_else(|| item.get("vendorId"))
+                .and_then(coerce_i64)
+                .and_then(|vid| vendor_map.get(&vid))
+                .cloned();
+            let vendor = live_vendor
+                .or_else(|| fb.map(|m| m.vendor.clone()))
                 .unwrap_or_else(|| infer_vendor(&id));
-            let protocol = fb.map(|m| m.protocol.clone()).unwrap_or_else(|| {
-                if id.to_ascii_lowercase().starts_with("claude") {
-                    "Anthropic / OpenAI".to_string()
-                } else if id.to_ascii_lowercase().starts_with("gpt-image") {
-                    "OpenAI Images".to_string()
-                } else {
-                    "OpenAI Chat".to_string()
-                }
-            });
+            let protocol = fb
+                .map(|m| m.protocol.clone())
+                .unwrap_or_else(|| infer_protocol_from_endpoints(item, &id));
             let tag = fb.map(|m| m.tag.clone()).unwrap_or_default();
+            let description = {
+                let live_desc = str_field(item, &["description"]).trim().to_string();
+                if !live_desc.is_empty() {
+                    live_desc
+                } else {
+                    fb.map(|m| m.description.clone()).unwrap_or_default()
+                }
+            };
 
             models.push(ZhudongModelInfo {
                 id,
@@ -3093,6 +3723,8 @@ pub fn merge_pricing_snapshot(
                 model_ratio,
                 completion_ratio,
                 tag,
+                description,
+                cache_read_price_cny,
             });
         }
     }
@@ -3101,19 +3733,41 @@ pub fn merge_pricing_snapshot(
     for model_id in user_models {
         if !model_id.is_empty() && seen_models.insert(model_id.clone()) {
             if let Some(fb) = fallback_model_map.get(model_id) {
-                models.push(fb.clone());
+                let mut model = fb.clone();
+                if let Some(ug) = effective_usable {
+                    model.groups.retain(|g| ug.contains_key(g));
+                    if model.groups.is_empty() {
+                        if ug.contains_key("default") {
+                            model.groups.push("default".to_string());
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+                models.push(model);
             } else {
+                let default_groups = if let Some(ug) = effective_usable {
+                    if ug.contains_key("default") {
+                        vec!["default".to_string()]
+                    } else {
+                        continue;
+                    }
+                } else {
+                    vec!["default".to_string()]
+                };
                 models.push(ZhudongModelInfo {
                     id: model_id.clone(),
                     vendor: infer_vendor(model_id),
                     protocol: "OpenAI Chat".to_string(),
-                    groups: vec!["default".to_string()],
+                    groups: default_groups,
                     billing_type: "token".to_string(),
                     input_price_cny: 0.0,
                     output_price_cny: 0.0,
                     model_ratio: 0.0,
                     completion_ratio: 1.0,
                     tag: String::new(),
+                    description: String::new(),
+                    cache_read_price_cny: None,
                 });
             }
         }
@@ -3121,6 +3775,36 @@ pub fn merge_pricing_snapshot(
 
     if models.is_empty() {
         return fallback_with_usable_groups(effective_usable);
+    }
+
+    // 在线 data 非空时，隐藏无描述、无模型且不在权威兜底目录中的空占位分组（如 "测试": ""）
+    if has_live_data {
+        groups.retain(|g| {
+            let has_any_model = models
+                .iter()
+                .any(|m| m.groups.iter().any(|mg| mg == &g.name));
+            !(g.description.trim().is_empty()
+                && !has_any_model
+                && !fallback_group_map.contains_key(&g.name))
+        });
+    }
+
+    // 对 ratio == 1.0 且标签仍为默认 "1.00x"、且旗下全部在线模型均为按次计费的新分组动态补齐按次标签
+    for g in &mut groups {
+        if (g.ratio - 1.0).abs() < 1e-6 && g.ratio_label == "1.00x" {
+            let group_models: Vec<&ZhudongModelInfo> = models
+                .iter()
+                .filter(|m| m.groups.iter().any(|mg| mg == &g.name))
+                .collect();
+            if !group_models.is_empty() && group_models.iter().all(|m| m.billing_type == "per_call")
+            {
+                if group_models.len() == 1 && group_models[0].input_price_cny > 0.0 {
+                    g.ratio_label = format!("按次 ¥{}", group_models[0].input_price_cny);
+                } else {
+                    g.ratio_label = "按次计费".to_string();
+                }
+            }
+        }
     }
 
     ZhudongPricingSnapshot {
@@ -3172,13 +3856,13 @@ mod tests {
     fn merge_pricing_snapshot_falls_back_when_live_absent_or_unauth() {
         let snap = merge_pricing_snapshot(None, None, &[]);
         assert_eq!(snap.source, "fallback");
-        assert_eq!(snap.groups.len(), 18);
-        assert_eq!(snap.models.len(), 38);
+        assert_eq!(snap.groups.len(), 19);
+        assert_eq!(snap.models.len(), 40);
 
         let unauth = json!({ "success": false, "message": "无权进行此操作，未登录" });
         let snap2 = merge_pricing_snapshot(Some(&unauth), None, &[]);
         assert_eq!(snap2.source, "fallback");
-        assert_eq!(snap2.groups.len(), 18);
+        assert_eq!(snap2.groups.len(), 19);
     }
 
     #[test]
@@ -3370,10 +4054,13 @@ mod tests {
     #[test]
     fn merge_pricing_snapshot_normalizes_ratio_label_and_syncs_fallback_groups() {
         let mut usable = HashMap::new();
-        usable.insert("deepseek".to_string(), (0.12, "live desc".to_string()));
-        usable.insert("vip-new-group".to_string(), (0.0, "新分组".to_string()));
+        usable.insert(
+            "deepseek".to_string(),
+            (Some(0.12), "live desc".to_string()),
+        );
+        usable.insert("vip-new-group".to_string(), (None, "新分组".to_string()));
 
-        // Fallback branch: syncs usable=false for missing groups and appends unknown live group
+        // Fallback branch: syncs usable=false for missing groups, overrides description, and appends unknown live group
         let fb_snap = merge_pricing_snapshot(None, Some(&usable), &[]);
         assert_eq!(fb_snap.source, "fallback");
         let ds = fb_snap
@@ -3382,6 +4069,7 @@ mod tests {
             .find(|g| g.name == "deepseek")
             .unwrap();
         assert!(ds.usable);
+        assert_eq!(ds.description, "live desc");
         let glm = fb_snap.groups.iter().find(|g| g.name == "GLM").unwrap();
         assert!(!glm.usable);
         let vip = fb_snap
@@ -3393,7 +4081,7 @@ mod tests {
         assert!((vip.ratio - 1.0).abs() < 1e-6);
         assert_eq!(vip.ratio_label, "1.00x");
 
-        // Live branch: usable_groups entry with ratio=0.0 normalizes both ratio and ratio_label to 1.00x
+        // Live branch: usable_groups entry with missing ratio (None) normalizes both ratio and ratio_label to 1.00x
         let live = json!({
             "success": true,
             "group_ratio": { "deepseek": 0.12 },
@@ -3463,8 +4151,8 @@ mod tests {
 
         // Fallback branch via /api/user/self/groups also refreshes ratio_label on ratio change
         let mut usable = HashMap::new();
-        usable.insert("deepseek".to_string(), (0.25, String::new()));
-        usable.insert("deepseek官key".to_string(), (0.35, String::new()));
+        usable.insert("deepseek".to_string(), (Some(0.25), String::new()));
+        usable.insert("deepseek官key".to_string(), (Some(0.35), String::new()));
         let fb_snap = merge_pricing_snapshot(None, Some(&usable), &[]);
         assert_eq!(fb_snap.source, "fallback");
 
@@ -3572,7 +4260,7 @@ mod tests {
 
         // 2. Per-user /api/user/self/groups takes priority over pricing_json.usable_group
         let mut user_usable = HashMap::new();
-        user_usable.insert("GLM".to_string(), (0.15, "用户独享智谱".to_string()));
+        user_usable.insert("GLM".to_string(), (Some(0.15), "用户独享智谱".to_string()));
         let user_snap = merge_pricing_snapshot(Some(&live), Some(&user_usable), &[]);
         assert_eq!(user_snap.source, "live");
 
@@ -4164,6 +4852,10 @@ mod tests {
             use_time: 2,
             is_stream: true,
             content: String::new(),
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_input_tokens: prompt,
+            cache_hit_rate: if prompt > 0 { Some(0.0) } else { None },
         };
         let items = vec![mk_item(250_000, 1_000, 500), mk_item(500_000, 2_000, 1_500)];
 
@@ -4204,6 +4896,128 @@ mod tests {
         assert_eq!(multi_none.period_tokens, None);
         assert!(!multi_none.is_period_aggregate);
         assert!((multi_none.total_cny - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_log_item_computes_per_call_cache_hit_rate_across_provider_formats() {
+        // 1) OpenAI / DeepSeek inclusive prompt_tokens
+        let openai = parse_log_item(
+            &serde_json::json!({
+                "id": 101,
+                "created_at": 1_733_300_100,
+                "type": 2,
+                "model_name": "gpt-5.4",
+                "token_name": "codex",
+                "group": "ChatGPTpro",
+                "prompt_tokens": 20_000,
+                "completion_tokens": 500,
+                "quota": 50_000,
+                "use_time": 4,
+                "is_stream": true,
+                "other": r#"{"cache_tokens":18500,"request_path":"/v1/responses"}"#
+            }),
+            500_000,
+        );
+        assert_eq!(openai.cache_read_tokens, 18_500);
+        assert_eq!(openai.cache_creation_tokens, 0);
+        assert_eq!(openai.total_input_tokens, 20_000);
+        assert!((openai.cache_hit_rate.unwrap() - 0.925).abs() < 1e-6);
+
+        // 2) OpenAI 12h cache write where prompt_tokens already includes cr + cc
+        let openai_write = parse_log_item(
+            &serde_json::json!({
+                "id": 102,
+                "type": 2,
+                "prompt_tokens": 20_000,
+                "completion_tokens": 300,
+                "other": r#"{"cache_tokens":15000,"cache_creation_tokens":2000,"request_path":"/v1/responses"}"#
+            }),
+            500_000,
+        );
+        assert_eq!(openai_write.cache_read_tokens, 15_000);
+        assert_eq!(openai_write.cache_creation_tokens, 2_000);
+        assert_eq!(openai_write.total_input_tokens, 20_000);
+        assert!((openai_write.cache_hit_rate.unwrap() - 0.75).abs() < 1e-6);
+
+        // 3) Claude Anthropic exclusive prompt_tokens with 5m/1h split
+        let claude = parse_log_item(
+            &serde_json::json!({
+                "id": 103,
+                "type": 2,
+                "model_name": "claude-sonnet-4-6",
+                "prompt_tokens": 100,
+                "completion_tokens": 800,
+                "other": r#"{"claude":true,"cache_tokens":9000,"cache_creation_tokens":0,"cache_creation_tokens_5m":400,"cache_creation_tokens_1h":500,"request_path":"/v1/messages"}"#
+            }),
+            500_000,
+        );
+        assert_eq!(claude.cache_read_tokens, 9_000);
+        assert_eq!(claude.cache_creation_tokens, 900);
+        assert_eq!(claude.total_input_tokens, 10_000);
+        assert!((claude.cache_hit_rate.unwrap() - 0.9).abs() < 1e-6);
+
+        // 4) Tiered billing uses exact billing_tokens.len
+        let tiered = parse_log_item(
+            &serde_json::json!({
+                "id": 104,
+                "type": 2,
+                "prompt_tokens": 250,
+                "completion_tokens": 600,
+                "other": {
+                    "claude": true,
+                    "billing_mode": "tiered_expr",
+                    "cache_tokens": 12_000,
+                    "cache_creation_tokens": 750,
+                    "billing_tokens": { "p": 250.0, "cr": 12_000.0, "cc": 750.0, "len": 13_000.0 }
+                }
+            }),
+            500_000,
+        );
+        assert_eq!(tiered.cache_read_tokens, 12_000);
+        assert_eq!(tiered.cache_creation_tokens, 750);
+        assert_eq!(tiered.total_input_tokens, 13_000);
+        assert!((tiered.cache_hit_rate.unwrap() - (12_000.0 / 13_000.0)).abs() < 1e-6);
+
+        // 5) Cold start (no cache hit yet) -> 0.0%
+        let cold = parse_log_item(
+            &serde_json::json!({
+                "id": 105,
+                "type": 2,
+                "prompt_tokens": 5_000,
+                "completion_tokens": 200,
+                "other": "{invalid json"
+            }),
+            500_000,
+        );
+        assert_eq!(cold.cache_read_tokens, 0);
+        assert_eq!(cold.total_input_tokens, 5_000);
+        assert_eq!(cold.cache_hit_rate, Some(0.0));
+
+        // 6) Non-call log (type = 1 topup) -> None
+        let topup = parse_log_item(
+            &serde_json::json!({
+                "id": 106,
+                "type": 1,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "quota": 500_000,
+                "other": ""
+            }),
+            500_000,
+        );
+        assert_eq!(topup.cache_hit_rate, None);
+
+        // 7) Image-only call without prompt caching -> None
+        let img = parse_log_item(
+            &serde_json::json!({
+                "id": 107,
+                "type": 2,
+                "prompt_tokens": 50,
+                "other": r#"{"image":true,"image_count":1}"#
+            }),
+            500_000,
+        );
+        assert_eq!(img.cache_hit_rate, None);
     }
 
     #[test]
@@ -4408,5 +5222,310 @@ mod tests {
             !sanitized.contains("secret_cf_clearance_888"),
             "{sanitized}"
         );
+    }
+
+    #[test]
+    fn parse_tiered_expr_prices_handles_all_live_patterns() {
+        // 1. Standard tier("standard", p * ... + c * ... + cr * ... + cc * ...)
+        assert_eq!(
+            parse_tiered_expr_prices(r#"tier("standard", p * 2 + c * 10 + cr * 0.10 + cc * 2.5)"#),
+            Some((2.0, 10.0, Some(0.10)))
+        );
+
+        // 2. Ternary length threshold: extracts standard (first) tier only
+        assert_eq!(
+            parse_tiered_expr_prices(
+                r#"len <= 272000 ? tier("standard", p * 2.0 + c * 10.0 + cr * 0.10) : tier("long_context", p * 4.0 + c * 20.0 + cr * 0.20)"#
+            ),
+            Some((2.0, 10.0, Some(0.10)))
+        );
+
+        // 3. Leading parens + speed multiplier suffix
+        assert_eq!(
+            parse_tiered_expr_prices(
+                r#"(tier("standard", p * 4 + c * 20 + cr * 0.20 + cc * 5 + cc1h * 8)) * (param("speed") == "fast" ? 4 : 1)"#
+            ),
+            Some((4.0, 20.0, Some(0.20)))
+        );
+
+        // 4. `c *` appearing AFTER `cr *`, `cc *`, `cc1h *` (must not confuse cr/cc with c)
+        assert_eq!(
+            parse_tiered_expr_prices(
+                r#"tier("standard", p * 2.0 + cr * 0.04 + cc * 2.5 + cc1h * 4 + c * 8.0)"#
+            ),
+            Some((2.0, 8.0, Some(0.04)))
+        );
+
+        // 5. Only `p *` present -> output defaults to input, cache_read is None
+        assert_eq!(
+            parse_tiered_expr_prices(r#"tier("standard", p * 5.0)"#),
+            Some((5.0, 5.0, None))
+        );
+
+        // 6. Standard tier without cr must NOT leak cr from second tier
+        assert_eq!(
+            parse_tiered_expr_prices(
+                r#"len <= 128000 ? tier("standard", p * 5 + c * 20) : tier("long", p * 10 + c * 40 + cr * 0.5)"#
+            ),
+            Some((5.0, 20.0, None))
+        );
+
+        // 7. Invalid / empty expressions return None
+        assert_eq!(parse_tiered_expr_prices(""), None);
+        assert_eq!(parse_tiered_expr_prices("invalid expr"), None);
+        assert_eq!(parse_tiered_expr_prices(r#"tier("unclosed", p * 2"#), None);
+    }
+
+    #[test]
+    fn merge_pricing_snapshot_parses_live_tiered_expr_zero_ratio_cards_and_filters_empty_placeholder(
+    ) {
+        let live = json!({
+            "success": true,
+            "vendors": [
+                { "id": 1, "name": "Anthropic" },
+                { "id": 2, "name": "DeepSeek" },
+                { "id": 3, "name": "Moonshot" }
+            ],
+            "group_ratio": {
+                "Claude Code官方纯血max-可外接": 1.38,
+                "deepseek": 0.12,
+                "deepseek官key": 0.70,
+                "deepseek不限量卡专属": 0,
+                "测试": 1.0,
+                "新按次分组": 1.0
+            },
+            "usable_group": {
+                "Claude Code官方纯血max-可外接": "最新官网纯血描述",
+                "deepseek": "最新DeepSeek描述",
+                "deepseek官key": "官方原生key高峰描述",
+                "deepseek不限量卡专属": { "ratio": 0, "desc": "不限量订阅卡专属" },
+                "测试": "",
+                "新按次分组": "按次新分组"
+            },
+            "data": [
+                {
+                    "model_name": "claude-sonnet-5-5",
+                    "vendor_id": 1,
+                    "description": "Claude Sonnet 5.5 官网实况描述",
+                    "quota_type": 0,
+                    "model_ratio": 0,
+                    "completion_ratio": 1,
+                    "billing_expr": r#"len <= 272000 ? tier("standard", p * 2 + c * 10 + cr * 0.10 + cc * 2.5) : tier("long", p * 4 + c * 15)"#,
+                    "supported_endpoint_types": ["anthropic", "openai"],
+                    "enable_groups": ["Claude Code官方纯血max-可外接"]
+                },
+                {
+                    "model_name": "deepseek-v4.1-flash",
+                    "vendor_id": 2,
+                    "description": "DeepSeek V4.1 Flash",
+                    "quota_type": 0,
+                    "model_ratio": 0,
+                    "billing_expr": r#"tier("standard", p * 2.0 + cr * 0.04 + c * 8.0)"#,
+                    "supported_endpoint_types": ["openai"],
+                    "enable_groups": ["deepseek", "deepseek不限量卡专属"]
+                },
+                {
+                    "model_name": "kimi-live-only",
+                    "vendor_id": 3,
+                    "quota_type": 1,
+                    "model_price": 0.02,
+                    "supported_endpoint_types": ["openai"],
+                    "enable_groups": ["新按次分组"]
+                }
+            ]
+        });
+
+        let snap = merge_pricing_snapshot(Some(&live), None, &[]);
+        assert_eq!(snap.source, "live");
+
+        // Empty placeholder group "测试" with empty description and 0 models is filtered out
+        assert!(
+            !snap.groups.iter().any(|g| g.name == "测试"),
+            "empty placeholder group without models/description must be filtered"
+        );
+
+        // Live description overrides fallback description
+        let claude_grp = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "Claude Code官方纯血max-可外接")
+            .unwrap();
+        assert_eq!(claude_grp.description, "最新官网纯血描述");
+
+        // deepseek官key at 0.70 gets peak/off-peak label
+        let ds_official = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek官key")
+            .unwrap();
+        assert!((ds_official.ratio - 0.70).abs() < 1e-6);
+        assert_eq!(ds_official.ratio_label, "0.70x 高峰 / 0.35x 低谷");
+
+        // Explicit ratio=0 subscription card group preserves 0.0 and "套餐计费"
+        let card_grp = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek不限量卡专属")
+            .unwrap();
+        assert!((card_grp.ratio - 0.0).abs() < 1e-6);
+        assert_eq!(card_grp.ratio_label, "套餐计费");
+        assert_eq!(card_grp.description, "不限量订阅卡专属");
+
+        // Dynamic per_call group label
+        let per_call_grp = snap.groups.iter().find(|g| g.name == "新按次分组").unwrap();
+        assert_eq!(per_call_grp.ratio_label, "按次 ¥0.02");
+
+        // claude-sonnet-5-5 parsed from tiered_expr = 2/10, cache_read = 0.10, live description
+        let sonnet = snap
+            .models
+            .iter()
+            .find(|m| m.id == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(sonnet.billing_type, "token");
+        assert!((sonnet.input_price_cny - 2.0).abs() < 1e-6);
+        assert!((sonnet.output_price_cny - 10.0).abs() < 1e-6);
+        assert_eq!(sonnet.cache_read_price_cny, Some(0.10));
+        assert_eq!(sonnet.description, "Claude Sonnet 5.5 官网实况描述");
+
+        // deepseek-v4.1-flash parsed from tiered_expr = "token" & 2/8 (NOT "group")
+        let ds_flash = snap
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4.1-flash")
+            .unwrap();
+        assert_eq!(ds_flash.billing_type, "token");
+        assert!((ds_flash.input_price_cny - 2.0).abs() < 1e-6);
+        assert!((ds_flash.output_price_cny - 8.0).abs() < 1e-6);
+        assert_eq!(ds_flash.cache_read_price_cny, Some(0.04));
+
+        // Live vendor_id=3 ("Moonshot") normalized to "Moonshot Kimi"
+        let kimi = snap
+            .models
+            .iter()
+            .find(|m| m.id == "kimi-live-only")
+            .unwrap();
+        assert_eq!(kimi.vendor, "Moonshot Kimi");
+        assert_eq!(kimi.billing_type, "per_call");
+        assert!((kimi.input_price_cny - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_qq_group_and_online_topup_from_site_status() {
+        let status_data = json!({
+            "announcements": [
+                {
+                    "content": "最新通知：请加入官方QQ交流群：685293105 获取最新活动",
+                    "extra": ""
+                },
+                {
+                    "content": "历史公告：旧QQ群：255320340 已满",
+                    "extra": ""
+                }
+            ],
+            "SidebarModulesAdmin": r#"{"personal":{"enabled":true,"topup":true}}"#
+        });
+        assert_eq!(extract_qq_group_from_status(&status_data), "685293105");
+        assert!(resolve_enable_online_topup(&status_data));
+
+        // Empty announcements fall back to DEFAULT_QQ_GROUP
+        assert_eq!(extract_qq_group_from_status(&json!({})), DEFAULT_QQ_GROUP);
+
+        // Explicit top-level flag takes precedence over SidebarModulesAdmin
+        let top_level_false = json!({
+            "enable_online_topup": false,
+            "SidebarModulesAdmin": r#"{"personal":{"enabled":true,"topup":true}}"#
+        });
+        assert!(!resolve_enable_online_topup(&top_level_false));
+
+        // SidebarModulesAdmin topup explicitly false
+        let sidebar_false = json!({
+            "SidebarModulesAdmin": { "personal": { "enabled": true, "topup": false } }
+        });
+        assert!(!resolve_enable_online_topup(&sidebar_false));
+
+        // SidebarModulesAdmin personal enabled with topup omitted defaults true
+        let sidebar_implicit = json!({
+            "SidebarModulesAdmin": r#"{"personal":{"enabled":true}}"#
+        });
+        assert!(resolve_enable_online_topup(&sidebar_implicit));
+    }
+
+    #[test]
+    fn build_logs_summary_ignores_non_consumption_log_types() {
+        let mk = |log_type: i32, quota: i64| ZhudongLogItem {
+            id: 1,
+            created_at: 1_733_300_000,
+            log_type,
+            model_name: if log_type == 2 {
+                "claude-sonnet-5-5".into()
+            } else {
+                String::new()
+            },
+            token_name: "main".into(),
+            group: "default".into(),
+            prompt_tokens: if log_type == 2 { 1_000 } else { 0 },
+            completion_tokens: if log_type == 2 { 500 } else { 0 },
+            quota,
+            cost_cny: quota_to_cny(quota, 500_000),
+            use_time: 1,
+            is_stream: false,
+            content: String::new(),
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_input_tokens: if log_type == 2 { 1_000 } else { 0 },
+            cache_hit_rate: None,
+        };
+
+        let items = vec![
+            mk(1, 50_000_000), // top-up ¥100 — MUST NOT inflate spend
+            mk(3, 10_000_000), // manage — MUST NOT inflate spend
+            mk(4, 5_000_000),  // system — MUST NOT inflate spend
+            mk(2, 500_000),    // consumption ¥1.0
+            mk(0, 250_000),    // legacy consumption ¥0.5
+        ];
+        let summary = build_logs_summary(&items, 5, 1, 500_000, None, None);
+        assert!((summary.total_cny - 1.5).abs() < 1e-6);
+        assert_eq!(summary.period_cny, Some(1.5));
+    }
+
+    #[test]
+    fn probe_usage_and_billing_resolution_avoid_fabricating_remaining_balance() {
+        assert_eq!(
+            parse_probe_usage_response(200, r#"{"total_usage":1234.5}"#),
+            Some(12.345)
+        );
+        assert_eq!(parse_probe_usage_response(200, r#"{}"#), None);
+        assert_eq!(
+            parse_probe_usage_response(200, r#"{"success":false,"message":"denied"}"#),
+            None
+        );
+        assert_eq!(parse_probe_usage_response(500, "err"), None);
+
+        // Limited key where usage fetch failed -> billing_available = false, used = 0.0
+        assert_eq!(resolve_probe_billing(Some(50.0), None), (50.0, 0.0, false));
+        // Limited key where usage fetch succeeded -> billing_available = true
+        assert_eq!(
+            resolve_probe_billing(Some(50.0), Some(12.5)),
+            (50.0, 12.5, true)
+        );
+        // Unlimited key where usage fetch failed -> billing_available = true, used = 0.0
+        assert_eq!(
+            resolve_probe_billing(Some(100_000_000.0), None),
+            (100_000_000.0, 0.0, true)
+        );
+
+        // JSON auth error detection
+        assert!(is_json_auth_error(
+            &json!({ "success": false, "message": "无权进行此操作，未登录" })
+        ));
+        assert!(is_json_auth_error(
+            &json!({ "success": false, "message": "Invalid access token" })
+        ));
+        assert!(!is_json_auth_error(
+            &json!({ "success": false, "message": "参数错误" })
+        ));
+        assert!(!is_json_auth_error(
+            &json!({ "success": true, "message": "未登录" })
+        ));
     }
 }

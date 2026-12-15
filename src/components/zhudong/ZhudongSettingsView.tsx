@@ -289,6 +289,19 @@ export function ZhudongSettingsView({
   };
 
   const siteStatus = siteStatusQuery.data;
+  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
+    /\/+$/,
+    "",
+  );
+  const activeHost = (() => {
+    try {
+      return new URL(activeBaseUrl).host || ZHUDONG_SITE_HOST;
+    } catch {
+      return ZHUDONG_SITE_HOST;
+    }
+  })();
+  const docsUrl = siteStatus?.status?.docsLink?.trim() || ZHUDONG_DOCS_URL;
+  const qqGroup = siteStatus?.status?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
 
   const gatewayStatusBadge = siteStatusQuery.isLoading ? (
     <span className="text-fg-3">检测网关中...</span>
@@ -433,12 +446,12 @@ export function ZhudongSettingsView({
                   <span className="inline-flex flex-wrap items-center gap-1.5">
                     <span>
                       {session?.authenticated
-                        ? `${session.baseUrl || ZHUDONG_SITE_ORIGIN} · ${
+                        ? `${activeBaseUrl} · ${
                             session.user?.username
                               ? `已登录：${session.user.username}`
                               : `单 Key 模式 (${session.quickApiKeyMasked || "sk-..."})`
                           }`
-                        : `${ZHUDONG_SITE_ORIGIN} · 当前未登录`}
+                        : `${activeBaseUrl} · 当前未登录`}
                     </span>
                     {gatewayStatusBadge && (
                       <>
@@ -808,11 +821,11 @@ export function ZhudongSettingsView({
                   variant="neutral"
                   size="compact"
                   onClick={() =>
-                    void handleOpenExternal(ZHUDONG_SITE_ORIGIN, "诛冬官网")
+                    void handleOpenExternal(activeBaseUrl, "诛冬官网")
                   }
                 >
                   <Globe className="h-3.5 w-3.5 text-action-text" />
-                  诛冬官网 ({ZHUDONG_SITE_HOST})
+                  诛冬官网 ({activeHost})
                   <ExternalLink className="h-3 w-3 opacity-70" />
                 </Button>
                 <Button
@@ -820,7 +833,7 @@ export function ZhudongSettingsView({
                   variant="neutral"
                   size="compact"
                   onClick={() =>
-                    void handleOpenExternal(ZHUDONG_DOCS_URL, "官方接入文档")
+                    void handleOpenExternal(docsUrl, "官方接入文档")
                   }
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
@@ -831,19 +844,15 @@ export function ZhudongSettingsView({
                   variant="neutral"
                   size="compact"
                   onClick={() => {
-                    void copyText(ZHUDONG_QQ_GROUP)
+                    void copyText(qqGroup)
                       .then(() =>
-                        toast.success(
-                          `已复制官方 QQ 群号：${ZHUDONG_QQ_GROUP}`,
-                        ),
+                        toast.success(`已复制官方 QQ 群号：${qqGroup}`),
                       )
-                      .catch(() =>
-                        toast.info(`官方 QQ 交流群：${ZHUDONG_QQ_GROUP}`),
-                      );
+                      .catch(() => toast.info(`官方 QQ 交流群：${qqGroup}`));
                   }}
                 >
                   <MessageCircle className="h-3.5 w-3.5 text-action-text" />
-                  官方 QQ 群 {ZHUDONG_QQ_GROUP}
+                  官方 QQ 群 {qqGroup}
                   <Copy className="h-3 w-3 opacity-70" />
                 </Button>
               </div>

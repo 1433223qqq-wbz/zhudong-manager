@@ -68,6 +68,7 @@ import {
   useZhudongPricing,
   useZhudongRestartAndOpenApp,
   useZhudongSession,
+  useZhudongSiteStatus,
   useZhudongSwitchOfficial,
   useZhudongTokens,
 } from "@/hooks/useZhudong";
@@ -255,6 +256,22 @@ function deriveApiFormat(appId: AppId, model: string): string {
   return "openai_chat";
 }
 
+function isTokenExpired(token: ZhudongToken, nowMs = Date.now()): boolean {
+  return token.expiredTime > 0 && token.expiredTime * 1000 <= nowMs;
+}
+
+function isTokenDepleted(token: ZhudongToken): boolean {
+  return token.id > 0 && !token.unlimitedQuota && token.remainQuota <= 0;
+}
+
+function isTokenUsable(token: ZhudongToken, nowMs = Date.now()): boolean {
+  return (
+    token.status === 1 &&
+    !isTokenExpired(token, nowMs) &&
+    !isTokenDepleted(token)
+  );
+}
+
 function deriveClaudeTierModels(
   model: string,
   modelOptions: readonly string[],
@@ -358,6 +375,15 @@ export function MyAiAppsView({
   });
   const syncStatusQuery = useZhudongAppsSyncStatus(FLAGSHIP_CONFIG_APP_IDS);
   const pricingQuery = useZhudongPricing(true);
+  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
+    /\/+$/,
+    "",
+  );
+  const siteStatusQuery = useZhudongSiteStatus(activeBaseUrl, true);
+  const docsUrl =
+    siteStatusQuery.data?.status?.docsLink?.trim() || ZHUDONG_DOCS_URL;
+  const qqGroup =
+    siteStatusQuery.data?.status?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
 
   const createTokenMutation = useZhudongCreateToken();
   const deleteTokenMutation = useZhudongDeleteToken();
@@ -788,6 +814,7 @@ export function MyAiAppsView({
 
   const sortedTokens = useMemo(() => {
     const raw = tokensQuery.data?.items ?? [];
+    const nowMs = Date.now();
     return [...raw].sort((a, b) => {
       const aRec = isRecommendedGroup(a.group, effectiveRecommendedGroups)
         ? 1
@@ -796,17 +823,17 @@ export function MyAiAppsView({
         ? 1
         : 0;
       if (aRec !== bRec) return bRec - aRec;
-      const aEnabled = a.status === 1 ? 1 : 0;
-      const bEnabled = b.status === 1 ? 1 : 0;
-      if (aEnabled !== bEnabled) return bEnabled - aEnabled;
+      const aUsable = isTokenUsable(a, nowMs) ? 1 : 0;
+      const bUsable = isTokenUsable(b, nowMs) ? 1 : 0;
+      if (aUsable !== bUsable) return bUsable - aUsable;
       return b.id - a.id;
     });
   }, [tokensQuery.data?.items, effectiveRecommendedGroups]);
 
-  const enabledTokens = useMemo(
-    () => sortedTokens.filter((tok) => tok.status === 1),
-    [sortedTokens],
-  );
+  const enabledTokens = useMemo(() => {
+    const nowMs = Date.now();
+    return sortedTokens.filter((tok) => isTokenUsable(tok, nowMs));
+  }, [sortedTokens]);
 
   const hasDisplayedActiveToken =
     isAuthenticated &&
@@ -988,10 +1015,10 @@ export function MyAiAppsView({
 
   const handleCopyQq = async () => {
     try {
-      await copyText(ZHUDONG_QQ_GROUP);
-      toast.success(`已复制官方 QQ 群号：${ZHUDONG_QQ_GROUP}`);
+      await copyText(qqGroup);
+      toast.success(`已复制官方 QQ 群号：${qqGroup}`);
     } catch {
-      toast.info(`官方 QQ 交流群：${ZHUDONG_QQ_GROUP}`);
+      toast.info(`官方 QQ 交流群：${qqGroup}`);
     }
   };
 
@@ -1112,7 +1139,7 @@ export function MyAiAppsView({
         return;
       }
       const claudeTiers =
-        targetApp.id === "claude"
+        targetApp.id === "claude" || targetApp.id === "claude-desktop"
           ? deriveClaudeTierModels(model, modelOptions)
           : {};
       const result = await injectMutation.mutateAsync({
@@ -1173,7 +1200,7 @@ export function MyAiAppsView({
       (targetConfigAppId === selectedConfigAppId ? backendProxyEnabled : false);
     const modelOptions = getModelOptionsFor(targetApp, token.group, token);
     const claudeTiers =
-      targetApp.id === "claude"
+      targetApp.id === "claude" || targetApp.id === "claude-desktop"
         ? deriveClaudeTierModels(trimmedModel, modelOptions)
         : {};
     injectingKeysRef.current.add(keyId);
@@ -1471,7 +1498,7 @@ export function MyAiAppsView({
       const apiFormat = deriveApiFormat(configAppId, batchModel);
       const needsProxy = batchNeedsProxyRoute(appSpec, batchModel, apiFormat);
       const claudeTiers =
-        appSpec.id === "claude"
+        appSpec.id === "claude" || appSpec.id === "claude-desktop"
           ? deriveClaudeTierModels(batchModel, modelOptions)
           : {};
       requests.push({
@@ -1573,17 +1600,17 @@ export function MyAiAppsView({
     });
     const started = performance.now();
     try {
-      const status = await zhudongApi.getSiteStatus(ZHUDONG_SITE_ORIGIN);
+      const status = await zhudongApi.getSiteStatus(activeBaseUrl);
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
       toast.success(`诛冬网关连通正常（${latencyMs}ms）`, {
         description: status.systemName
-          ? `${status.systemName} · ${ZHUDONG_SITE_ORIGIN}`
-          : ZHUDONG_SITE_ORIGIN,
+          ? `${status.systemName} · ${activeBaseUrl}`
+          : activeBaseUrl,
         closeButton: true,
       });
     } catch (error) {
       toast.error("诛冬网关不可达", {
-        description: extractErrorMessage(error) || ZHUDONG_SITE_ORIGIN,
+        description: extractErrorMessage(error) || activeBaseUrl,
         closeButton: true,
       });
     } finally {
@@ -1695,13 +1722,11 @@ export function MyAiAppsView({
               variant="neutral"
               size="compact"
               onClick={() => {
-                void settingsApi
-                  .openExternal(ZHUDONG_SITE_ORIGIN)
-                  .catch((error) => {
-                    toast.error("打开官网失败", {
-                      description: extractErrorMessage(error) || undefined,
-                    });
+                void settingsApi.openExternal(activeBaseUrl).catch((error) => {
+                  toast.error("打开官网失败", {
+                    description: extractErrorMessage(error) || undefined,
                   });
+                });
               }}
             >
               <Globe className="h-3.5 w-3.5 text-action-text" />
@@ -1712,13 +1737,11 @@ export function MyAiAppsView({
               variant="quiet"
               size="compact"
               onClick={() => {
-                void settingsApi
-                  .openExternal(ZHUDONG_DOCS_URL)
-                  .catch((error) => {
-                    toast.error("打开官网文档失败", {
-                      description: extractErrorMessage(error) || undefined,
-                    });
+                void settingsApi.openExternal(docsUrl).catch((error) => {
+                  toast.error("打开官网文档失败", {
+                    description: extractErrorMessage(error) || undefined,
                   });
+                });
               }}
               className="hidden lg:inline-flex"
             >
@@ -1742,7 +1765,7 @@ export function MyAiAppsView({
               className="hidden xl:inline-flex"
             >
               <MessageCircle className="h-3.5 w-3.5" />
-              QQ群 {ZHUDONG_QQ_GROUP}
+              QQ群 {qqGroup}
             </Button>
           </div>
         }
@@ -2542,15 +2565,26 @@ export function MyAiAppsView({
                             configuredModel,
                           ),
                       );
-                      const isDisabledToken = token.status !== 1;
+                      const isDisabledStatus = token.status !== 1;
+                      const isExpiredToken = isTokenExpired(token);
+                      const isDepletedToken = isTokenDepleted(token);
+                      const isUnavailableToken =
+                        isDisabledStatus || isExpiredToken || isDepletedToken;
                       const isNoAvailableModels = modelOptions.length === 0;
                       const cannotInjectToken =
                         anyActionPendingCurrentApp ||
-                        isDisabledToken ||
+                        isUnavailableToken ||
                         isNoAvailableModels ||
                         isGroupUnavailable;
-                      const injectDisabledTitle = isDisabledToken
-                        ? "该密钥已禁用或额度耗尽，无法写入配置"
+                      const unavailableReason = isDisabledStatus
+                        ? "该密钥已禁用，无法写入配置"
+                        : isExpiredToken
+                          ? "该密钥已过期，无法写入配置"
+                          : isDepletedToken
+                            ? "该密钥额度已用尽，无法写入配置"
+                            : undefined;
+                      const injectDisabledTitle = unavailableReason
+                        ? unavailableReason
                         : isGroupUnavailable
                           ? "该分组已在站点下架或当前账号不可用，无法写入配置"
                           : hasModelLimitsConflict
@@ -2574,7 +2608,7 @@ export function MyAiAppsView({
                             "zd-card flex flex-col gap-2.5 rounded-panel px-4 py-3.5 transition-all",
                             isActive &&
                               "border-[var(--zd-brand-border)] ring-1 ring-[var(--zd-brand-border)]",
-                            isDisabledToken && "opacity-65",
+                            isUnavailableToken && "opacity-65",
                           )}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -2618,9 +2652,19 @@ export function MyAiAppsView({
                                       已写入模型待更新
                                     </span>
                                   )}
-                                {isDisabledToken && (
+                                {isDisabledStatus && (
                                   <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
-                                    已禁用/耗尽
+                                    已禁用
+                                  </span>
+                                )}
+                                {isExpiredToken && (
+                                  <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
+                                    已过期
+                                  </span>
+                                )}
+                                {isDepletedToken && (
+                                  <span className="rounded-full bg-danger-soft px-2 py-0.5 text-[10.5px] font-medium text-danger-text">
+                                    额度已用尽
                                   </span>
                                 )}
                               </div>

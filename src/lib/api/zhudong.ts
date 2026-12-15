@@ -42,6 +42,8 @@ export interface ZhudongSiteStatus {
   enableOnlineTopup: boolean;
   topUpLink: string;
   serverAddress: string;
+  docsLink?: string;
+  qqGroup?: string;
 }
 
 export interface ZhudongSiteProbeResult {
@@ -138,6 +140,10 @@ export interface ZhudongLogItem {
   useTime: number;
   isStream: boolean;
   content: string;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
 }
 
 export interface ZhudongLogsPage {
@@ -168,6 +174,8 @@ export interface ZhudongModelInfo {
   modelRatio: number;
   completionRatio: number;
   tag: string;
+  description?: string;
+  cacheReadPriceCny?: number | null;
 }
 
 export interface ZhudongPricingSnapshot {

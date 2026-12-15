@@ -1,6 +1,6 @@
 //! 诛冬AI管家 25 个 Tauri IPC 命令入口。
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::store::AppState;
 
@@ -20,7 +20,8 @@ use super::types::{
     ZhudongDesktopClientsStatus, ZhudongInjectRequest, ZhudongInjectResult, ZhudongInstallerResult,
     ZhudongKeyBilling, ZhudongLegacyMigrationReport, ZhudongLoginWindowResult, ZhudongLogsPage,
     ZhudongLogsQuery, ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus,
-    ZhudongToken, ZhudongTokenListResponse, ZhudongTopupResult, AUTH_MODE_API_KEY,
+    ZhudongToken, ZhudongTokenListResponse, ZhudongTopupResult, AUTH_CHANGED_EVENT,
+    AUTH_MODE_API_KEY,
 };
 use super::ZhudongState;
 
@@ -38,6 +39,7 @@ pub async fn zhudong_get_session(
 /// 2. 获取站点状态（`/api/status`）
 #[tauri::command]
 pub async fn zhudong_get_site_status(
+    app: AppHandle,
     zhudong: State<'_, ZhudongState>,
     base_url: Option<String>,
 ) -> Result<ZhudongSiteStatus, String> {
@@ -52,9 +54,12 @@ pub async fn zhudong_get_site_status(
     if target == current_normalized {
         let store_write = zhudong.store.clone();
         let unit = status.quota_per_unit.clamp(1, 1_000_000_000);
-        let _ =
+        if let Ok(Ok(Some(updated_snap))) =
             tauri::async_runtime::spawn_blocking(move || store_write.update_site_meta(None, unit))
-                .await;
+                .await
+        {
+            let _ = app.emit(AUTH_CHANGED_EVENT, &updated_snap);
+        }
     }
     Ok(status)
 }
@@ -220,7 +225,7 @@ pub async fn zhudong_fetch_logs(
     .await
 }
 
-/// 12. 获取在线定价与分组目录（自动刷新过期 Bearer JWT 并与 13 商业分组 / 35 模型兜底合并，永不因 401 报错）
+/// 12. 获取在线定价与分组目录（自动刷新过期 Bearer JWT 并与 19 分组 / 40 模型兜底合并，永不因 401 报错）
 #[tauri::command]
 pub async fn zhudong_fetch_pricing(
     zhudong: State<'_, ZhudongState>,
@@ -513,12 +518,22 @@ pub async fn zhudong_reveal_token_key(
 /// 24. 一键将历史旧域名（`zzz.wbzai.cn`）诛冬供应商迁移至现役域名（`zdai.xyz`）
 #[tauri::command]
 pub async fn zhudong_migrate_legacy_providers(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ZhudongLegacyMigrationReport, String> {
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || migrate_legacy_domain_providers(&app_state))
-        .await
-        .map_err(|e| format!("迁移旧域名供应商任务失败: {e}"))
+    let report =
+        tauri::async_runtime::spawn_blocking(move || migrate_legacy_domain_providers(&app_state))
+            .await
+            .map_err(|e| format!("迁移旧域名供应商任务失败: {e}"))?;
+    if report.migrated_count > 0 {
+        crate::tray::refresh_tray_menu(&app);
+        let _ = app.emit(
+            "zhudong-synced",
+            serde_json::json!({ "apps": &report.migrated_apps, "migrated": true }),
+        );
+    }
+    Ok(report)
 }
 
 /// 25. 一键解除指定站内令牌的模型白名单限制（解决模型限制与所属分组不匹配问题）

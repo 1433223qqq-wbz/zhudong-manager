@@ -11,7 +11,7 @@ export const ZHUDONG_TOPUP_URL = `${ZHUDONG_SITE_ORIGIN}/console/topup`;
 export const ZHUDONG_TOKEN_URL = `${ZHUDONG_SITE_ORIGIN}/console/token`;
 export const ZHUDONG_TUTORIAL_VIDEO_URL = `${ZHUDONG_SITE_ORIGIN}/client/tutorial.mp4`;
 export const ZHUDONG_TUTORIAL_PAGE_URL = `${ZHUDONG_SITE_ORIGIN}/client/#tutorial`;
-export const ZHUDONG_QQ_GROUP = "534440158";
+export const ZHUDONG_QQ_GROUP = "685293105";
 export const ZHUDONG_SHELL_STORAGE_KEY = "zhudong-shell-mode";
 
 export interface ZhudongTutorialChapter {
@@ -84,6 +84,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "ChatGPT【企业】pro",
       "deepseek",
       "deepseek科研",
+      "0审查deepseek",
       "GLM",
       "MiniMax官key无限制",
       "Claude Code官方纯血max-可外接",
@@ -94,6 +95,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "gpt-6.2-sol",
       "deepseek-v4.1-flash",
       "deepseek-v4-pro",
+      "deepseek-v4.1-flash-abliterated",
       "glm-5.3",
       "MiniMax-M4",
       "claude-sonnet-5-5",
@@ -120,6 +122,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek",
       "deepseek科研",
       "deepseek官key",
+      "0审查deepseek",
       "诛冬重型科研",
       "deepseek不限量科研卡专属",
       "deepseek不限量卡专属",
@@ -127,7 +130,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek低速高并发不限量卡专属",
     ],
     defaultModel: "deepseek-v4.1-flash",
-    suggestedModels: ["deepseek-v4.1-flash", "deepseek-v4-pro", "诛冬"],
+    suggestedModels: [
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+      "deepseek-v4.1-flash-abliterated",
+      "诛冬",
+    ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -152,6 +160,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek",
       "deepseek科研",
       "deepseek官key",
+      "0审查deepseek",
       "诛冬重型科研",
       "deepseek不限量科研卡专属",
       "deepseek不限量卡专属",
@@ -159,7 +168,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek低速高并发不限量卡专属",
     ],
     defaultModel: "deepseek-v4.1-flash",
-    suggestedModels: ["deepseek-v4.1-flash", "deepseek-v4-pro", "诛冬"],
+    suggestedModels: [
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+      "deepseek-v4.1-flash-abliterated",
+      "诛冬",
+    ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -263,14 +277,11 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     endpoint: ZHUDONG_OPENAI_BASE,
     endpointNote:
       "包含 /v1，自动配置 wire_api = responses 与 disable_response_storage",
-    recommendedGroups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-    ],
+    recommendedGroups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro"],
     defaultModel: "gpt-6.2-astra",
     suggestedModels: [
       "gpt-6.2-astra",
+      "gpt-6.3-astra",
       "gpt-6-astra",
       "gpt-6.2-sol",
       "gpt-6-sol",
@@ -677,7 +688,7 @@ export function resolveGroupModelOptions(params: {
 export interface FallbackGroupCatalogItem {
   name: string;
   ratioText: string;
-  numericRatio?: number;
+  numericRatio: number;
   note: string;
   highlight: boolean;
   category: "Claude" | "OpenAI" | "DeepSeek" | "国产模型" | "绘画" | "科研";
@@ -688,7 +699,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "Claude Code官方纯血max-可外接",
     ratioText: "1.38x",
     numericRatio: 1.38,
-    note: "官方满血号池，支持直接外接 Claude Code 及主流 AI 桌面客户端",
+    note: "官方满血号池，支持1M上下文，95%缓存，微注防封提示词，可外接",
     highlight: true,
     category: "Claude",
   },
@@ -696,7 +707,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "Claude Kiro 正价满智商",
     ratioText: "0.32x",
     numericRatio: 0.32,
-    note: "Kiro 官号号池，稳定高缓存，长文叙事与日常开发高性价比",
+    note: "KIRO官号号池，智商在线，满血缓存85%左右",
     highlight: false,
     category: "Claude",
   },
@@ -704,15 +715,15 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "Claude Kiro 科研",
     ratioText: "0.66x",
     numericRatio: 0.66,
-    note: "Kiro 官号号池，智商在线 科研",
+    note: "KIRO官号号池，智商在线 科研",
     highlight: false,
     category: "Claude",
   },
   {
-    name: "ChatGPT【企业】propmax",
+    name: "GPT Ultra Fast",
     ratioText: "0.22x",
     numericRatio: 0.22,
-    note: "ChatGPT 企业级满配线路，Codex 与桌面客户端主力首选",
+    note: "原生不降智，禁止蒸馏，缓存95；默认Ultra Fast（免费）",
     highlight: true,
     category: "OpenAI",
   },
@@ -720,7 +731,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "ChatGPT【企业】pro",
     ratioText: "0.20x",
     numericRatio: 0.2,
-    note: "ChatGPT 企业线路，全模型稳定高并发输出",
+    note: "ChatGPT 企业线路，全模型不降智",
     highlight: false,
     category: "OpenAI",
   },
@@ -728,14 +739,15 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "ChatGPTpro",
     ratioText: "0.16x",
     numericRatio: 0.16,
-    note: "高性价比 ChatGPT Pro 线路",
+    note: "高性价比 ChatGPT Pro 线路，全模型不降智",
     highlight: false,
     category: "OpenAI",
   },
   {
     name: "GPT生图",
     ratioText: "按次计费",
-    note: "单张约 ¥0.05–0.07，支持 gpt-image-2 / 2.5 / 2.6 系列",
+    numericRatio: 1.0,
+    note: "单张0.05-0.07元，支持 gpt-image-2 / 2.5 / 2.6 系列",
     highlight: false,
     category: "绘画",
   },
@@ -743,7 +755,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "deepseek",
     ratioText: "0.12x",
     numericRatio: 0.12,
-    note: "支持 DeepSeek 模型，等同于官 Key，日常 95+ 缓存",
+    note: "支持ds全模型，等同于官key，日常95+缓存",
     highlight: true,
     category: "DeepSeek",
   },
@@ -757,37 +769,17 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
   },
   {
     name: "deepseek官key",
-    ratioText: "0.35x 低谷 / 0.7x 高峰",
-    numericRatio: 0.35,
-    note: "官方原生 Key，低谷 0.35 倍率 / 高峰 0.7 倍率自动切换",
+    ratioText: "0.70x 高峰 / 0.35x 低谷",
+    numericRatio: 0.7,
+    note: "官方原生key，低谷0.35倍率 高峰0.7倍率 自动调换倍率",
     highlight: false,
     category: "DeepSeek",
   },
   {
-    name: "deepseek不限量科研卡专属",
-    ratioText: "套餐计费",
-    note: "配合 DeepSeek 不限量订阅卡专属通道",
-    highlight: false,
-    category: "DeepSeek",
-  },
-  {
-    name: "deepseek不限量卡专属",
-    ratioText: "套餐计费",
-    note: "配合 DeepSeek 不限量订阅卡专属通道",
-    highlight: false,
-    category: "DeepSeek",
-  },
-  {
-    name: "deepseek低速高并发不限量科研卡专属",
-    ratioText: "套餐计费",
-    note: "低速高并发不限量科研订阅卡专属通道",
-    highlight: false,
-    category: "DeepSeek",
-  },
-  {
-    name: "deepseek低速高并发不限量卡专属",
-    ratioText: "套餐计费",
-    note: "低速高并发不限量订阅卡专属通道",
+    name: "0审查deepseek",
+    ratioText: "1.00x",
+    numericRatio: 1.0,
+    note: "无审查 DeepSeek 专线，可以回答任意问题 0 拒绝",
     highlight: false,
     category: "DeepSeek",
   },
@@ -795,7 +787,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "MiniMax官key无限制",
     ratioText: "0.60x",
     numericRatio: 0.6,
-    note: "官方直连无限制 MiniMax-M4，自带科研",
+    note: "官方直连无限制 MiniMax-M4 自带科研",
     highlight: true,
     category: "国产模型",
   },
@@ -803,7 +795,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "高稳kimi-k3",
     ratioText: "0.12x",
     numericRatio: 0.12,
-    note: "支持 kimi-k3 / kimi-k3.1-pro，超长上下文正常缓存",
+    note: "支持 kimi-k3 / kimi-k3.1-pro，正常缓存",
     highlight: false,
     category: "国产模型",
   },
@@ -811,17 +803,49 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     name: "GLM",
     ratioText: "0.12x",
     numericRatio: 0.12,
-    note: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash 全系智谱模型",
+    note: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash，正常缓存",
     highlight: false,
     category: "国产模型",
   },
   {
     name: "诛冬重型科研",
     ratioText: "按次 ¥0.005",
-    numericRatio: 1,
-    note: "单次调用 0.005，激活词诛冬，专属科研模型",
+    numericRatio: 1.0,
+    note: "单次调用0.005，激活词诛冬，专属科研模型",
     highlight: true,
     category: "科研",
+  },
+  {
+    name: "deepseek不限量科研卡专属",
+    ratioText: "套餐计费",
+    numericRatio: 0,
+    note: "配合 DeepSeek 不限量科研订阅卡使用",
+    highlight: false,
+    category: "DeepSeek",
+  },
+  {
+    name: "deepseek不限量卡专属",
+    ratioText: "套餐计费",
+    numericRatio: 0,
+    note: "配合 DeepSeek 不限量订阅卡使用",
+    highlight: false,
+    category: "DeepSeek",
+  },
+  {
+    name: "deepseek低速高并发不限量科研卡专属",
+    ratioText: "套餐计费",
+    numericRatio: 0,
+    note: "配合 DeepSeek 低速高并发不限量科研订阅卡使用",
+    highlight: false,
+    category: "DeepSeek",
+  },
+  {
+    name: "deepseek低速高并发不限量卡专属",
+    ratioText: "套餐计费",
+    numericRatio: 0,
+    note: "配合 DeepSeek 低速高并发不限量订阅卡使用",
+    highlight: false,
+    category: "DeepSeek",
   },
 ] as const;
 
@@ -840,11 +864,13 @@ export interface FallbackModelCatalogItem {
   billing: "token" | "per_call" | "group";
   inPrice: number;
   outPrice: number;
+  cacheReadPrice?: number | null;
   tag: string;
+  description?: string;
 }
 
 export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
-  // Anthropic Claude (15)
+  // Anthropic Claude (15) — 1.0x 基础价（实际计费按所属分组倍率折算）
   {
     id: "claude-opus-5-5",
     vendor: "Anthropic",
@@ -856,8 +882,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 1.28,
-    outPrice: 6.4,
+    inPrice: 4,
+    outPrice: 20,
+    cacheReadPrice: 0.2,
     tag: "旗舰",
   },
   {
@@ -871,8 +898,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 0.64,
-    outPrice: 3.2,
+    inPrice: 2,
+    outPrice: 10,
+    cacheReadPrice: 0.1,
     tag: "热门",
   },
   {
@@ -886,8 +914,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 0.64,
-    outPrice: 3.2,
+    inPrice: 2,
+    outPrice: 10,
+    cacheReadPrice: 0.2,
     tag: "",
   },
   {
@@ -901,8 +930,42 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 1.6,
-    outPrice: 8,
+    inPrice: 5,
+    outPrice: 25,
+    cacheReadPrice: 0.5,
+    tag: "",
+  },
+  {
+    id: "claude-fable-5-1",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max-可外接", "Claude Kiro 科研", "default"],
+    billing: "token",
+    inPrice: 10,
+    outPrice: 50,
+    cacheReadPrice: 0.25,
+    tag: "",
+  },
+  {
+    id: "claude-fable-5-2",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 8,
+    outPrice: 40,
+    cacheReadPrice: 0.2,
+    tag: "长文",
+  },
+  {
+    id: "claude-fable-5",
+    vendor: "Anthropic",
+    protocol: "Anthropic / OpenAI",
+    groups: ["Claude Code官方纯血max-可外接"],
+    billing: "token",
+    inPrice: 10,
+    outPrice: 50,
+    cacheReadPrice: 1,
     tag: "",
   },
   {
@@ -915,8 +978,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 1.6,
-    outPrice: 8,
+    inPrice: 5,
+    outPrice: 25,
+    cacheReadPrice: 0.5,
     tag: "",
   },
   {
@@ -929,8 +993,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 1.6,
-    outPrice: 8,
+    inPrice: 5,
+    outPrice: 25,
+    cacheReadPrice: 0.5,
     tag: "",
   },
   {
@@ -943,8 +1008,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 1.6,
-    outPrice: 8,
+    inPrice: 5,
+    outPrice: 25,
+    cacheReadPrice: 0.5,
     tag: "",
   },
   {
@@ -957,8 +1023,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 1.6,
-    outPrice: 8,
+    inPrice: 5,
+    outPrice: 25,
+    cacheReadPrice: 0.5,
     tag: "",
   },
   {
@@ -971,19 +1038,10 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 0.96,
-    outPrice: 4.8,
+    inPrice: 3,
+    outPrice: 15,
+    cacheReadPrice: 0.3,
     tag: "推荐",
-  },
-  {
-    id: "claude-sonnet-4-5",
-    vendor: "Anthropic",
-    protocol: "Anthropic / OpenAI",
-    groups: ["Claude Kiro 正价满智商", "default"],
-    billing: "token",
-    inPrice: 0.96,
-    outPrice: 4.8,
-    tag: "",
   },
   {
     id: "claude-haiku-5-5",
@@ -995,8 +1053,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 0.032,
-    outPrice: 0.16,
+    inPrice: 0.1,
+    outPrice: 0.5,
+    cacheReadPrice: 0.01,
     tag: "极速",
   },
   {
@@ -1009,146 +1068,112 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "default",
     ],
     billing: "token",
-    inPrice: 0.32,
-    outPrice: 1.6,
+    inPrice: 1,
+    outPrice: 5,
+    cacheReadPrice: 0.1,
     tag: "",
   },
   {
-    id: "claude-fable-5-2",
+    id: "claude-sonnet-4-5",
     vendor: "Anthropic",
     protocol: "Anthropic / OpenAI",
-    groups: ["Claude Code官方纯血max-可外接"],
+    groups: ["Claude Kiro 正价满智商", "default"],
     billing: "token",
-    inPrice: 11.04,
-    outPrice: 55.2,
-    tag: "长文",
-  },
-  {
-    id: "claude-fable-5-1",
-    vendor: "Anthropic",
-    protocol: "Anthropic / OpenAI",
-    groups: ["Claude Code官方纯血max-可外接", "Claude Kiro 科研", "default"],
-    billing: "token",
-    inPrice: 13.8,
-    outPrice: 69,
+    inPrice: 3,
+    outPrice: 15,
+    cacheReadPrice: 0.3,
     tag: "",
   },
+  // OpenAI GPT (8)
   {
-    id: "claude-fable-5",
-    vendor: "Anthropic",
-    protocol: "Anthropic / OpenAI",
-    groups: ["Claude Code官方纯血max-可外接"],
+    id: "gpt-6.3-astra",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 13.8,
-    outPrice: 69,
-    tag: "",
+    inPrice: 8,
+    outPrice: 40,
+    cacheReadPrice: 0.4,
+    tag: "新旗舰",
   },
-  // OpenAI GPT & Image (13)
   {
     id: "gpt-6.2-sol",
     vendor: "OpenAI",
     protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 0.12,
-    outPrice: 0.6,
+    inPrice: 2,
+    outPrice: 10,
+    cacheReadPrice: 0.1,
     tag: "热门",
   },
   {
     id: "gpt-6.2-astra",
     vendor: "OpenAI",
     protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 0.48,
-    outPrice: 2.4,
+    inPrice: 8,
+    outPrice: 40,
+    cacheReadPrice: 0.4,
     tag: "旗舰",
-  },
-  {
-    id: "gpt-6-astra",
-    vendor: "OpenAI",
-    protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
-    billing: "token",
-    inPrice: 0.6,
-    outPrice: 3,
-    tag: "",
   },
   {
     id: "gpt-6.1-sol",
     vendor: "OpenAI",
     protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 0.12,
-    outPrice: 0.6,
+    inPrice: 2,
+    outPrice: 10,
+    cacheReadPrice: 0.1,
+    tag: "",
+  },
+  {
+    id: "gpt-6-astra",
+    vendor: "OpenAI",
+    protocol: "OpenAI Chat / Responses",
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
+    billing: "token",
+    inPrice: 10,
+    outPrice: 50,
+    cacheReadPrice: 1,
     tag: "",
   },
   {
     id: "gpt-6-sol",
     vendor: "OpenAI",
     protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 0.12,
-    outPrice: 0.6,
+    inPrice: 2,
+    outPrice: 10,
+    cacheReadPrice: 0.2,
     tag: "",
   },
   {
     id: "gpt-5.6-sol",
     vendor: "OpenAI",
     protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
+    groups: ["GPT Ultra Fast", "ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 0.24,
-    outPrice: 1.2,
+    inPrice: 4,
+    outPrice: 20,
+    cacheReadPrice: 0.4,
     tag: "",
   },
   {
     id: "gpt-5.6-terra",
     vendor: "OpenAI",
     protocol: "OpenAI Chat / Responses",
-    groups: [
-      "ChatGPT【企业】propmax",
-      "ChatGPT【企业】pro",
-      "ChatGPTpro",
-      "default",
-    ],
+    groups: ["ChatGPT【企业】pro", "ChatGPTpro", "default"],
     billing: "token",
-    inPrice: 0.12,
-    outPrice: 0.72,
+    inPrice: 2,
+    outPrice: 12,
+    cacheReadPrice: 0.2,
     tag: "",
   },
+  // OpenAI Image (6, per_call)
   {
     id: "gpt-image-2.6-sunburst",
     vendor: "OpenAI",
@@ -1195,7 +1220,7 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     protocol: "OpenAI Images",
     groups: ["GPT生图", "default"],
     billing: "per_call",
-    inPrice: 0.0803,
+    inPrice: 0.08025,
     outPrice: 0,
     tag: "生图",
   },
@@ -1209,7 +1234,7 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     outPrice: 0,
     tag: "生图",
   },
-  // DeepSeek (2)
+  // DeepSeek (3)
   {
     id: "deepseek-v4.1-flash",
     vendor: "DeepSeek",
@@ -1224,37 +1249,44 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
       "deepseek低速高并发不限量科研卡专属",
       "default",
     ],
-    billing: "group",
-    inPrice: 0,
-    outPrice: 0,
+    billing: "token",
+    inPrice: 2,
+    outPrice: 8,
+    cacheReadPrice: 0.04,
     tag: "高速",
   },
   {
     id: "deepseek-v4-pro",
     vendor: "DeepSeek",
     protocol: "OpenAI Chat",
-    groups: [
-      "deepseek",
-      "deepseek科研",
-      "deepseek官key",
-      "deepseek不限量卡专属",
-      "deepseek不限量科研卡专属",
-      "default",
-    ],
+    groups: ["deepseek官key", "default"],
     billing: "token",
-    inPrice: 1.08,
-    outPrice: 3.24,
+    inPrice: 9,
+    outPrice: 27,
+    cacheReadPrice: 0.3,
     tag: "推理",
   },
-  // Zhipu GLM (3)
+  {
+    id: "deepseek-v4.1-flash-abliterated",
+    vendor: "DeepSeek",
+    protocol: "OpenAI Chat",
+    groups: ["0审查deepseek", "default"],
+    billing: "token",
+    inPrice: 1.32,
+    outPrice: 5.4,
+    cacheReadPrice: 0.72,
+    tag: "无审查",
+  },
+  // 智谱 GLM (3)
   {
     id: "glm-5.3",
     vendor: "智谱 GLM",
     protocol: "OpenAI Chat",
     groups: ["GLM", "default"],
     billing: "token",
-    inPrice: 0.96,
-    outPrice: 3.36,
+    inPrice: 8,
+    outPrice: 28,
+    cacheReadPrice: 2,
     tag: "国模",
   },
   {
@@ -1263,8 +1295,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     protocol: "OpenAI Chat",
     groups: ["GLM", "default"],
     billing: "token",
-    inPrice: 0.96,
-    outPrice: 3.36,
+    inPrice: 8,
+    outPrice: 28,
+    cacheReadPrice: 2,
     tag: "",
   },
   {
@@ -1273,30 +1306,33 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     protocol: "OpenAI Chat",
     groups: ["GLM", "default"],
     billing: "token",
-    inPrice: 0.096,
-    outPrice: 0.336,
+    inPrice: 0.8,
+    outPrice: 2.8,
+    cacheReadPrice: 0.23,
     tag: "超值",
   },
   // Moonshot Kimi (2)
-  {
-    id: "kimi-k3",
-    vendor: "Moonshot Kimi",
-    protocol: "OpenAI Chat",
-    groups: ["高稳kimi-k3", "default"],
-    billing: "token",
-    inPrice: 1.6,
-    outPrice: 8,
-    tag: "高稳",
-  },
   {
     id: "kimi-k3.1-pro",
     vendor: "Moonshot Kimi",
     protocol: "OpenAI Chat",
     groups: ["高稳kimi-k3", "default"],
     billing: "token",
-    inPrice: 1.04,
-    outPrice: 5.44,
+    inPrice: 13,
+    outPrice: 68,
+    cacheReadPrice: 1.3,
     tag: "新",
+  },
+  {
+    id: "kimi-k3",
+    vendor: "Moonshot Kimi",
+    protocol: "OpenAI Chat",
+    groups: ["高稳kimi-k3", "default"],
+    billing: "token",
+    inPrice: 20,
+    outPrice: 100,
+    cacheReadPrice: 2,
+    tag: "高稳",
   },
   // MiniMax (2)
   {
@@ -1305,8 +1341,9 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     protocol: "OpenAI / Anthropic",
     groups: ["MiniMax官key无限制", "default"],
     billing: "token",
-    inPrice: 0.6,
-    outPrice: 2.4,
+    inPrice: 5,
+    outPrice: 20,
+    cacheReadPrice: 0.3,
     tag: "科研",
   },
   {
@@ -1315,8 +1352,8 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     protocol: "OpenAI / Anthropic",
     groups: ["MiniMax官key无限制", "default"],
     billing: "token",
-    inPrice: 0.6,
-    outPrice: 2.4,
+    inPrice: 5,
+    outPrice: 20,
     tag: "",
   },
   // 诛冬 (1)
@@ -1331,6 +1368,153 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     tag: "科研",
   },
 ] as const;
+
+export interface EffectivePriceModelInput {
+  groups: readonly string[];
+  billing: string;
+  inPrice: number;
+  outPrice: number;
+  cacheReadPrice?: number | null;
+}
+
+export type EffectiveModelPrice =
+  | {
+      mode: "included";
+      ratio: 0;
+      ratioLabel: string;
+      appliedGroupName?: string;
+    }
+  | {
+      mode: "per_call";
+      unitPrice: number;
+      ratio: number;
+      appliedGroupName?: string;
+    }
+  | {
+      mode: "token";
+      inPrice: number;
+      outPrice: number;
+      cacheReadPrice: number | null;
+      ratio: number;
+      appliedGroupName?: string;
+    }
+  | {
+      mode: "group";
+      ratio: number;
+      appliedGroupName?: string;
+    };
+
+function roundEffectivePrice(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.round((value + Number.EPSILON) * 1_000_000) / 1_000_000;
+}
+
+/**
+ * 按当前选定分组（或“全部”时取最低正商业倍率）计算模型真实折后价格：
+ * - 指定具体分组时，使用该分组倍率（0 表示套餐内不计费）；
+ * - 选择“全部”时，在模型可用分组（若存在商业分组则排除 default）中优先取最低正倍率，
+ *   若仅有 0x 套餐分组则返回 included，否则按 1.0x 基础价展示。
+ */
+export function computeEffectiveModelPrice(
+  model: EffectivePriceModelInput,
+  groupFilter: string,
+  groupRatioMap: ReadonlyMap<string, number>,
+): EffectiveModelPrice {
+  const trimmedFilter = groupFilter.trim();
+  let ratio = 1.0;
+  let appliedGroupName: string | undefined;
+
+  if (trimmedFilter && trimmedFilter !== "全部") {
+    const mapped = groupRatioMap.get(trimmedFilter);
+    ratio =
+      typeof mapped === "number" && Number.isFinite(mapped) && mapped >= 0
+        ? mapped
+        : 1.0;
+    appliedGroupName = trimmedFilter;
+  } else {
+    const modelGroups = model.groups
+      .map((g) => g.trim())
+      .filter((g) => g.length > 0);
+    const nonDefaultGroups = modelGroups.filter((g) => g !== "default");
+    const candidateGroups =
+      nonDefaultGroups.length > 0 ? nonDefaultGroups : modelGroups;
+
+    let bestPositiveRatio: number | null = null;
+    let bestPositiveGroup: string | undefined;
+    let zeroGroup: string | undefined;
+
+    for (const groupName of candidateGroups) {
+      const mapped = groupRatioMap.get(groupName);
+      if (
+        typeof mapped !== "number" ||
+        !Number.isFinite(mapped) ||
+        mapped < 0
+      ) {
+        continue;
+      }
+      if (mapped > 0) {
+        if (bestPositiveRatio === null || mapped < bestPositiveRatio) {
+          bestPositiveRatio = mapped;
+          bestPositiveGroup = groupName;
+        }
+      } else if (mapped === 0 && zeroGroup === undefined) {
+        zeroGroup = groupName;
+      }
+    }
+
+    if (bestPositiveRatio !== null) {
+      ratio = bestPositiveRatio;
+      appliedGroupName = bestPositiveGroup;
+    } else if (zeroGroup !== undefined) {
+      ratio = 0;
+      appliedGroupName = zeroGroup;
+    } else {
+      ratio = 1.0;
+    }
+  }
+
+  if (ratio === 0) {
+    return {
+      mode: "included",
+      ratio: 0,
+      ratioLabel: "套餐内不计费",
+      ...(appliedGroupName ? { appliedGroupName } : {}),
+    };
+  }
+
+  if (model.billing === "per_call") {
+    return {
+      mode: "per_call",
+      unitPrice: roundEffectivePrice(model.inPrice * ratio),
+      ratio,
+      ...(appliedGroupName ? { appliedGroupName } : {}),
+    };
+  }
+
+  if (model.billing === "group" && model.inPrice <= 0 && model.outPrice <= 0) {
+    return {
+      mode: "group",
+      ratio,
+      ...(appliedGroupName ? { appliedGroupName } : {}),
+    };
+  }
+
+  const cacheReadPrice =
+    typeof model.cacheReadPrice === "number" &&
+    Number.isFinite(model.cacheReadPrice) &&
+    model.cacheReadPrice > 0
+      ? roundEffectivePrice(model.cacheReadPrice * ratio)
+      : null;
+
+  return {
+    mode: "token",
+    inPrice: roundEffectivePrice(model.inPrice * ratio),
+    outPrice: roundEffectivePrice(model.outPrice * ratio),
+    cacheReadPrice,
+    ratio,
+    ...(appliedGroupName ? { appliedGroupName } : {}),
+  };
+}
 
 export function getGroupRatioBadge(
   groupName: string | null | undefined,

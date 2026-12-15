@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   keepPreviousData,
   useMutation,
@@ -24,6 +24,7 @@ import type { AppId } from "@/lib/api/types";
 import { providersApi } from "@/lib/api/providers";
 import { proxyKeys } from "@/lib/query/proxy";
 import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
+import { subscribeWindowFocus } from "@/lib/windowActivity";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
 export const zhudongKeys = {
@@ -304,6 +305,144 @@ export function useZhudongEvents() {
   }, [queryClient]);
 }
 
+const FOCUS_INVALIDATE_THROTTLE_MS = 15_000;
+const STARTUP_PROFILE_STALE_MS = 45_000;
+const FOCUS_PROFILE_THROTTLE_MS = 60_000;
+const AUTO_SYNC_INTERVAL_MS = 180_000;
+
+function isWindowActive(): boolean {
+  if (typeof document === "undefined") return true;
+  return (
+    document.visibilityState !== "hidden" &&
+    document.documentElement.dataset.windowActive !== "false"
+  );
+}
+
+/**
+ * 窗口回焦自动刷新关键缓存，并在已登录且开启自动同步时以节流方式静默刷新账户余额与会话：
+ * - 窗口回焦（>=15s 节流）：刷新令牌、实时定价、应用同步状态、桌面客户端检测、单 Key 额度、站内日志；
+ * - 启动首次（lastSyncedAt 缺失或 >45s）、回焦（>=60s 节流）及活跃期每 3 分钟静默调用 refreshProfile，
+ *   通过 in-flight 互斥锁避免堆积，且静默吞掉网络异常以免打扰用户。
+ */
+export function useZhudongAutoSync(
+  session: ZhudongSessionSnapshot | null | undefined,
+) {
+  const queryClient = useQueryClient();
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const lastFocusInvalidateAtRef = useRef(0);
+  const lastProfileSyncAtRef = useRef(0);
+  const startupSyncedAccountRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runSilentProfileRefresh = useCallback(
+    async (minIntervalMs: number) => {
+      const current = sessionRef.current;
+      if (
+        !current?.authenticated ||
+        current.autoSyncEnabled === false ||
+        inFlightRef.current
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (
+        minIntervalMs > 0 &&
+        now - lastProfileSyncAtRef.current < minIntervalMs
+      ) {
+        return;
+      }
+      inFlightRef.current = true;
+      lastProfileSyncAtRef.current = now;
+      try {
+        const snapshot = await zhudongApi.refreshProfile();
+        if (!mountedRef.current) return;
+        await applyZhudongSessionSnapshot(queryClient, snapshot);
+      } catch (error) {
+        console.debug(
+          "[useZhudongAutoSync] Silent profile refresh failed",
+          error,
+        );
+      } finally {
+        inFlightRef.current = false;
+      }
+    },
+    [queryClient],
+  );
+
+  const accountKey =
+    session?.authenticated && session.autoSyncEnabled !== false
+      ? getSessionAccountFingerprint(session)
+      : null;
+
+  // Startup silent profile refresh (once per authenticated account if stale > 45s)
+  useEffect(() => {
+    if (!accountKey || !session) {
+      startupSyncedAccountRef.current = null;
+      return;
+    }
+    if (startupSyncedAccountRef.current === accountKey) {
+      return;
+    }
+    startupSyncedAccountRef.current = accountKey;
+    const lastSyncedMs =
+      typeof session.lastSyncedAt === "number" && session.lastSyncedAt > 0
+        ? session.lastSyncedAt > 1e12
+          ? session.lastSyncedAt
+          : session.lastSyncedAt * 1000
+        : 0;
+    if (!lastSyncedMs || Date.now() - lastSyncedMs > STARTUP_PROFILE_STALE_MS) {
+      void runSilentProfileRefresh(0);
+    }
+  }, [accountKey, runSilentProfileRefresh, session]);
+
+  // Window focus refresh (throttled >= 15s for query invalidation, >= 60s for profile sync)
+  useEffect(() => {
+    return subscribeWindowFocus(() => {
+      const now = Date.now();
+      if (
+        now - lastFocusInvalidateAtRef.current >=
+        FOCUS_INVALIDATE_THROTTLE_MS
+      ) {
+        lastFocusInvalidateAtRef.current = now;
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.tokensRoot,
+        });
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.syncStatusRoot,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.desktopClients,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.quickKeyBilling,
+        });
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
+      }
+      void runSilentProfileRefresh(FOCUS_PROFILE_THROTTLE_MS);
+    });
+  }, [queryClient, runSilentProfileRefresh]);
+
+  // Gentle 3-minute interval while window is active
+  useEffect(() => {
+    if (!accountKey) return;
+    const timer = window.setInterval(() => {
+      if (!isWindowActive()) return;
+      void runSilentProfileRefresh(FOCUS_PROFILE_THROTTLE_MS);
+    }, AUTO_SYNC_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [accountKey, runSilentProfileRefresh]);
+}
+
 export function useZhudongSession() {
   return useQuery({
     queryKey: zhudongKeys.session,
@@ -334,7 +473,7 @@ export function useZhudongSiteStatus(baseUrl?: string, enabled = true) {
       }
     },
     enabled,
-    staleTime: 60_000,
+    staleTime: (query) => (query.state.data?.reachable ? 60_000 : 5_000),
     retry: 0,
   });
 }
@@ -456,9 +595,10 @@ export function useZhudongRefreshProfile() {
     mutationFn: () => zhudongApi.refreshProfile(),
     onSuccess: async (snapshot, _vars, mutationSeq) => {
       if (mutationSeq !== authMutationSeq) return;
-      await applyZhudongSessionSnapshot(queryClient, snapshot, {
-        forceRefresh: true,
-      });
+      // Rely on applyZhudongSessionSnapshot fingerprint dedup with the
+      // zhudong-auth-changed event listener so session updates immediately
+      // without double-invalidating tokens / billing / logs.
+      await applyZhudongSessionSnapshot(queryClient, snapshot);
     },
   });
 }
@@ -510,8 +650,10 @@ export function useZhudongRedeemCode() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (key: string) => zhudongApi.redeemCode(key),
-    onSuccess: () => {
+    onSuccess: (result) => {
+      if (!result.success) return;
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.session });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
     },
   });
 }

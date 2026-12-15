@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -14,8 +14,9 @@ import {
   RefreshCw,
   Search,
 } from "lucide-react";
-import { formatCny } from "@/lib/api/zhudong";
+import { formatCny, type ZhudongLogItem } from "@/lib/api/zhudong";
 import { useZhudongLogs, useZhudongSession } from "@/hooks/useZhudong";
+import { subscribeWindowFocus } from "@/lib/windowActivity";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Button } from "@/components/ui/button";
@@ -123,6 +124,89 @@ function formatTimestamp(ts: number): string {
   });
 }
 
+/** 格式化单次调用缓存命中率（0–1）；只有 100% 满命中才显示 100%，99.96% 不进成 100% */
+export function formatLogCacheHitRate(rate: number | null | undefined): string {
+  if (rate == null || !Number.isFinite(rate)) return "—";
+  const percent = Math.max(0, Math.min(100, rate * 100));
+  if (percent >= 100) return "100%";
+  return `${(Math.floor(percent * 10) / 10).toFixed(1)}%`;
+}
+
+function getCacheHitRateClass(rate: number | null | undefined): string {
+  if (rate == null || !Number.isFinite(rate)) return "text-fg-3";
+  if (rate >= 0.7) {
+    return "inline-flex items-center rounded-[5px] bg-success-soft px-1.5 py-0.5 font-semibold text-success-text";
+  }
+  if (rate >= 0.3) {
+    return "inline-flex items-center rounded-[5px] bg-warning-soft px-1.5 py-0.5 font-medium text-warning-text";
+  }
+  if (rate > 0) {
+    return "inline-flex items-center rounded-[5px] bg-subtle px-1.5 py-0.5 font-medium text-fg-2";
+  }
+  return "text-fg-3";
+}
+
+export function buildLogCacheTooltip(
+  log: Pick<
+    ZhudongLogItem,
+    | "cacheReadTokens"
+    | "cacheCreationTokens"
+    | "totalInputTokens"
+    | "cacheHitRate"
+  >,
+): string | undefined {
+  if (log.cacheHitRate == null || !Number.isFinite(log.cacheHitRate)) {
+    return undefined;
+  }
+  const read = Math.max(0, log.cacheReadTokens ?? 0);
+  const totalIn = Math.max(0, log.totalInputTokens ?? 0);
+  const write = Math.max(0, log.cacheCreationTokens ?? 0);
+  const parts = [
+    `缓存读取 ${read.toLocaleString()} / 总输入 ${totalIn.toLocaleString()}`,
+  ];
+  if (write > 0) {
+    parts.push(`缓存写入 ${write.toLocaleString()}`);
+  }
+  return parts.join(" · ");
+}
+
+interface LogTypeMeta {
+  label: string;
+  badgeClass: string;
+  isTopup: boolean;
+}
+
+function getLogTypeMeta(logType: number): LogTypeMeta | null {
+  switch (logType) {
+    case 1:
+      return {
+        label: "充值",
+        badgeClass: "bg-success-soft text-success-text",
+        isTopup: true,
+      };
+    case 3:
+      return {
+        label: "管理",
+        badgeClass: "bg-subtle text-fg-2",
+        isTopup: false,
+      };
+    case 4:
+      return {
+        label: "系统",
+        badgeClass: "bg-subtle text-fg-2",
+        isTopup: false,
+      };
+    case 5:
+      return {
+        label: "错误",
+        badgeClass: "bg-danger-soft text-danger-text",
+        isTopup: false,
+      };
+    default:
+      return null;
+  }
+}
+
 export function UsageCenterView({
   onOpenLogin,
   onOpenRouting,
@@ -156,6 +240,28 @@ export function UsageCenterView({
     session?.user?.id,
     session?.quickApiKeyMasked,
   ]);
+
+  const anchorDateKeyRef = useRef(formatLocalDateKey(new Date(anchorNowMs)));
+  anchorDateKeyRef.current = formatLocalDateKey(new Date(anchorNowMs));
+
+  // Automatically advance the local calendar day anchor across midnight or window focus
+  useEffect(() => {
+    const syncCalendarDayIfChanged = () => {
+      const now = Date.now();
+      const nextKey = formatLocalDateKey(new Date(now));
+      if (nextKey !== anchorDateKeyRef.current) {
+        anchorDateKeyRef.current = nextKey;
+        setAnchorNowMs(now);
+        setPage(1);
+      }
+    };
+    const unsubscribeFocus = subscribeWindowFocus(syncCalendarDayIfChanged);
+    const intervalId = window.setInterval(syncCalendarDayIfChanged, 60_000);
+    return () => {
+      unsubscribeFocus();
+      window.clearInterval(intervalId);
+    };
+  }, []);
 
   const anchorDate = new Date(anchorNowMs);
   const anchorYear = anchorDate.getFullYear();
@@ -650,6 +756,9 @@ export function UsageCenterView({
                             Token (入 / 出)
                           </th>
                           <th className="px-4 py-2.5 text-right font-semibold">
+                            缓存率
+                          </th>
+                          <th className="px-4 py-2.5 text-right font-semibold">
                             耗时
                           </th>
                           <th className="px-4 py-2.5 text-right font-semibold">
@@ -661,7 +770,7 @@ export function UsageCenterView({
                         {logsQuery.isLoading ? (
                           <tr>
                             <td
-                              colSpan={6}
+                              colSpan={7}
                               className="px-4 py-10 text-center text-fg-2"
                             >
                               <span className="inline-flex items-center gap-2">
@@ -672,7 +781,7 @@ export function UsageCenterView({
                           </tr>
                         ) : logsQuery.isError ? (
                           <tr>
-                            <td colSpan={6} className="px-4 py-10 text-center">
+                            <td colSpan={7} className="px-4 py-10 text-center">
                               <div className="mx-auto flex max-w-md flex-col items-center gap-2.5">
                                 <span className="flex h-10 w-10 items-center justify-center rounded-full bg-danger-soft text-danger-text">
                                   <AlertTriangle className="h-4 w-4" />
@@ -715,7 +824,7 @@ export function UsageCenterView({
                         ) : items.length === 0 ? (
                           <tr>
                             <td
-                              colSpan={6}
+                              colSpan={7}
                               className="px-4 py-10 text-center text-fg-3"
                             >
                               {appliedModel || appliedToken
@@ -724,39 +833,127 @@ export function UsageCenterView({
                             </td>
                           </tr>
                         ) : (
-                          items.map((log) => (
-                            <tr
-                              key={log.id}
-                              className="transition-colors hover:bg-muted/40"
-                            >
-                              <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[12px] tabular-nums text-fg-2">
-                                {formatTimestamp(log.createdAt)}
-                              </td>
-                              <td className="px-4 py-2.5 font-mono font-medium text-fg-1">
-                                {log.modelName}
-                              </td>
-                              <td className="px-4 py-2.5">
-                                <div className="text-fg-1">
-                                  {log.tokenName || "—"}
-                                </div>
-                                {log.group && (
-                                  <div className="text-[11px] text-fg-3">
-                                    {log.group}
+                          items.map((log) => {
+                            const cacheRead = Math.max(
+                              0,
+                              log.cacheReadTokens ?? 0,
+                            );
+                            const cacheWrite = Math.max(
+                              0,
+                              log.cacheCreationTokens ?? 0,
+                            );
+                            const cacheTooltip = buildLogCacheTooltip(log);
+                            const logTypeMeta = getLogTypeMeta(log.logType);
+                            const trimmedContent = log.content?.trim() ?? "";
+                            const primaryModelText = log.modelName?.trim()
+                              ? log.modelName
+                              : logTypeMeta
+                                ? trimmedContent &&
+                                  trimmedContent !== logTypeMeta.label
+                                  ? trimmedContent
+                                  : ""
+                                : "—";
+                            return (
+                              <tr
+                                key={log.id}
+                                className="transition-colors hover:bg-muted/40"
+                              >
+                                <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[12px] tabular-nums text-fg-2">
+                                  {formatTimestamp(log.createdAt)}
+                                </td>
+                                <td className="px-4 py-2.5 font-mono font-medium text-fg-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {logTypeMeta && (
+                                      <span
+                                        className={cn(
+                                          "inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 font-sans text-[10.5px] font-semibold",
+                                          logTypeMeta.badgeClass,
+                                        )}
+                                      >
+                                        {logTypeMeta.label}
+                                      </span>
+                                    )}
+                                    {primaryModelText && (
+                                      <span
+                                        className={cn(
+                                          !log.modelName?.trim() &&
+                                            "font-sans text-[12px] font-normal text-fg-2",
+                                        )}
+                                      >
+                                        {primaryModelText}
+                                      </span>
+                                    )}
                                   </div>
-                                )}
-                              </td>
-                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-2">
-                                {log.promptTokens.toLocaleString()} /{" "}
-                                {log.completionTokens.toLocaleString()}
-                              </td>
-                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-2">
-                                {log.useTime > 0 ? `${log.useTime}s` : "—"}
-                              </td>
-                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-action-text">
-                                {formatCny(log.costCny, 4)}
-                              </td>
-                            </tr>
-                          ))
+                                </td>
+                                <td className="px-4 py-2.5">
+                                  <div className="text-fg-1">
+                                    {log.tokenName || "—"}
+                                  </div>
+                                  {log.group && (
+                                    <div className="text-[11px] text-fg-3">
+                                      {log.group}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-2">
+                                  <div>
+                                    {log.promptTokens.toLocaleString()} /{" "}
+                                    {log.completionTokens.toLocaleString()}
+                                  </div>
+                                  {(cacheRead > 0 || cacheWrite > 0) && (
+                                    <div className="mt-0.5 text-[11px] text-fg-3">
+                                      {cacheRead > 0 && (
+                                        <span>
+                                          缓存↓ {cacheRead.toLocaleString()}
+                                        </span>
+                                      )}
+                                      {cacheRead > 0 && cacheWrite > 0 && (
+                                        <span className="mx-1">·</span>
+                                      )}
+                                      {cacheWrite > 0 && (
+                                        <span>
+                                          ↑ {cacheWrite.toLocaleString()}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                                <td
+                                  className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[12px] tabular-nums"
+                                  title={cacheTooltip}
+                                >
+                                  <span
+                                    className={getCacheHitRateClass(
+                                      log.cacheHitRate,
+                                    )}
+                                  >
+                                    {formatLogCacheHitRate(log.cacheHitRate)}
+                                  </span>
+                                </td>
+                                <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-2">
+                                  {log.useTime > 0 ? `${log.useTime}s` : "—"}
+                                </td>
+                                <td
+                                  className={cn(
+                                    "whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold tabular-nums",
+                                    log.logType === 1
+                                      ? "text-success-text"
+                                      : log.logType === 2
+                                        ? "text-action-text"
+                                        : "text-fg-3",
+                                  )}
+                                >
+                                  {log.logType === 1
+                                    ? `+${formatCny(Math.abs(log.costCny), 4)}`
+                                    : log.logType === 2
+                                      ? formatCny(log.costCny, 4)
+                                      : log.costCny > 0
+                                        ? formatCny(log.costCny, 4)
+                                        : "—"}
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>

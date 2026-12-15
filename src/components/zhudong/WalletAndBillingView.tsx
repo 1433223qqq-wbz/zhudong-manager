@@ -23,18 +23,14 @@ import {
   quotaToCurrency,
   type ZhudongKeyBilling,
 } from "@/lib/api/zhudong";
-import {
-  ZHUDONG_CONSOLE_URL,
-  ZHUDONG_QQ_GROUP,
-  ZHUDONG_TOKEN_URL,
-  ZHUDONG_TOPUP_URL,
-} from "@/config/zhudongCatalog";
+import { ZHUDONG_QQ_GROUP, ZHUDONG_SITE_ORIGIN } from "@/config/zhudongCatalog";
 import {
   useZhudongProbeApiKey,
   useZhudongQuickKeyBilling,
   useZhudongRedeemCode,
   useZhudongRefreshProfile,
   useZhudongSession,
+  useZhudongSiteStatus,
   useZhudongTokens,
   zhudongKeys,
 } from "@/hooks/useZhudong";
@@ -61,6 +57,19 @@ export function WalletAndBillingView({
       session?.authMode === "access_token");
   const isApiKeyMode =
     Boolean(session?.authenticated) && session?.authMode === "api_key";
+
+  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
+    /\/+$/,
+    "",
+  );
+  const siteStatusQuery = useZhudongSiteStatus(activeBaseUrl, true);
+  const liveSiteStatus = siteStatusQuery.data?.status;
+  const topUpUrl =
+    liveSiteStatus?.topUpLink?.trim() || `${activeBaseUrl}/console/topup`;
+  const tokenUrl = `${activeBaseUrl}/console/token`;
+  const consoleUrl = `${activeBaseUrl}/console`;
+  const qqGroup = liveSiteStatus?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
+  const onlineTopupEnabled = liveSiteStatus?.enableOnlineTopup !== false;
 
   const tokensQuery = useZhudongTokens({
     page: 1,
@@ -106,13 +115,19 @@ export function WalletAndBillingView({
 
   const quotaPerUnit = session?.quotaPerUnit ?? DEFAULT_QUOTA_PER_UNIT;
   const quickKeyBilling = isApiKeyMode ? quickKeyBillingQuery.data : undefined;
+  const quickKeyInvalid =
+    isApiKeyMode &&
+    !quickKeyBillingQuery.isLoading &&
+    Boolean(quickKeyBilling) &&
+    quickKeyBilling?.valid === false &&
+    !quickKeyBilling.networkError;
   const quickKeyBillingOffline =
     isApiKeyMode &&
     !quickKeyBillingQuery.isLoading &&
+    !quickKeyInvalid &&
     (quickKeyBillingQuery.isError ||
       !quickKeyBilling ||
-      Boolean(quickKeyBilling.networkError) ||
-      (!quickKeyBilling.billingAvailable && !quickKeyBilling.valid));
+      Boolean(quickKeyBilling.networkError));
   const balanceCny = getSessionBalanceCny(session);
   const usedCny = session?.user
     ? (session.user.usedQuotaCny ??
@@ -120,7 +135,8 @@ export function WalletAndBillingView({
     : isApiKeyMode &&
         quickKeyBilling &&
         !quickKeyBilling.networkError &&
-        (quickKeyBilling.billingAvailable ?? quickKeyBilling.valid)
+        quickKeyBilling.valid &&
+        quickKeyBilling.billingAvailable !== false
       ? quickKeyBilling.usedUsd
       : null;
   const heroBalanceLabel =
@@ -129,20 +145,24 @@ export function WalletAndBillingView({
       : isApiKeyMode
         ? quickKeyBillingQuery.isLoading
           ? "检测中..."
-          : quickKeyBillingOffline
-            ? "离线/待探测"
-            : quickKeyBilling?.billingAvailable === false
-              ? "待联网检测"
-              : quickKeyBilling &&
-                  (quickKeyBilling.hardLimitUsd >= 100_000_000 ||
-                    quickKeyBilling.hardLimitUsd <= 0)
-                ? "无限额度"
-                : quickKeyBilling
-                  ? formatCny(quickKeyBilling.remainingUsd, 2)
-                  : "离线/待探测"
+          : quickKeyInvalid
+            ? "密钥已失效"
+            : quickKeyBillingOffline
+              ? "离线/待探测"
+              : quickKeyBilling?.billingAvailable === false
+                ? "待联网检测"
+                : quickKeyBilling &&
+                    quickKeyBilling.billingAvailable &&
+                    quickKeyBilling.hardLimitUsd >= 100_000_000
+                  ? "无限额度"
+                  : quickKeyBilling
+                    ? formatCny(quickKeyBilling.remainingUsd, 2)
+                    : "离线/待探测"
         : "¥ —";
   const heroBalanceTitle =
-    quickKeyBillingOffline || quickKeyBilling?.billingAvailable === false
+    quickKeyInvalid ||
+    quickKeyBillingOffline ||
+    quickKeyBilling?.billingAvailable === false
       ? quickKeyBilling?.message ||
         "暂未获取到密钥实时额度，可点击右上角刷新重试"
       : undefined;
@@ -225,6 +245,9 @@ export function WalletAndBillingView({
       setProbeResult(result);
       if (!cleanedKey && isApiKeyMode) {
         queryClient.setQueryData(zhudongKeys.quickKeyBilling, result);
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.tokensRoot,
+        });
       }
       if (result.valid) {
         toast.success(
@@ -281,10 +304,16 @@ export function WalletAndBillingView({
               type="button"
               variant="solid"
               size="compact"
-              onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
+              disabled={!onlineTopupEnabled}
+              title={
+                !onlineTopupEnabled
+                  ? "站点当前暂未开启在线充值，请使用卡密兑换或联系官方群"
+                  : undefined
+              }
+              onClick={() => void handleOpenExternal(topUpUrl)}
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              前往官网在线充值
+              {onlineTopupEnabled ? "前往官网在线充值" : "在线充值暂未开放"}
             </Button>
           </div>
         }
@@ -309,7 +338,10 @@ export function WalletAndBillingView({
                 </div>
                 <div className="flex items-baseline gap-3">
                   <span
-                    className="text-[34px] font-bold leading-none tracking-tight tabular-nums text-fg-1"
+                    className={cn(
+                      "text-[34px] font-bold leading-none tracking-tight tabular-nums",
+                      quickKeyInvalid ? "text-danger-text" : "text-fg-1",
+                    )}
                     title={heroBalanceTitle}
                   >
                     {heroBalanceLabel}
@@ -337,8 +369,19 @@ export function WalletAndBillingView({
                     有效密钥：
                     <strong className="font-semibold tabular-nums text-fg-1">
                       {tokensQuery.data
-                        ? tokensQuery.data.items.filter((t) => t.status === 1)
-                            .length
+                        ? tokensQuery.data.items.filter(
+                            (t) =>
+                              t.status === 1 &&
+                              !(
+                                t.expiredTime > 0 &&
+                                t.expiredTime * 1000 <= Date.now()
+                              ) &&
+                              !(
+                                t.id > 0 &&
+                                !t.unlimitedQuota &&
+                                t.remainQuota <= 0
+                              ),
+                          ).length
                         : "—"}
                     </strong>
                   </span>
@@ -350,10 +393,16 @@ export function WalletAndBillingView({
                   type="button"
                   variant="solid"
                   size="regular"
-                  onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
+                  disabled={!onlineTopupEnabled}
+                  title={
+                    !onlineTopupEnabled
+                      ? "站点当前暂未开启在线充值，请使用卡密兑换或联系官方群"
+                      : undefined
+                  }
+                  onClick={() => void handleOpenExternal(topUpUrl)}
                 >
                   <CreditCard className="h-4 w-4" />
-                  立即在线充值
+                  {onlineTopupEnabled ? "立即在线充值" : "在线充值暂未开放"}
                   <ExternalLink className="h-3.5 w-3.5 opacity-80" />
                 </Button>
                 {!isAccountLoggedIn && (
@@ -370,7 +419,7 @@ export function WalletAndBillingView({
                   type="button"
                   variant="neutral"
                   size="regular"
-                  onClick={() => void handleOpenExternal(ZHUDONG_TOKEN_URL)}
+                  onClick={() => void handleOpenExternal(tokenUrl)}
                 >
                   <KeyRound className="h-4 w-4" />
                   官网密钥控制台
@@ -396,12 +445,21 @@ export function WalletAndBillingView({
                           <h3 className="m-0 text-section text-fg-1">
                             官网在线充值
                           </h3>
-                          <span className="rounded-full px-2 py-px text-[10.5px] font-semibold zd-amber-pill">
-                            推荐
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-px text-[10.5px] font-semibold",
+                              onlineTopupEnabled
+                                ? "zd-amber-pill"
+                                : "bg-subtle text-fg-3",
+                            )}
+                          >
+                            {onlineTopupEnabled ? "推荐" : "暂未开放"}
                           </span>
                         </div>
                         <p className="m-0 mt-0.5 text-caption text-fg-2">
-                          支持微信 / 支付宝官网直接充值，秒到账无需手动输卡密
+                          {onlineTopupEnabled
+                            ? "支持微信 / 支付宝官网直接充值，秒到账无需手动输卡密"
+                            : "站点当前暂未开启在线充值通道，请使用下方卡密兑换或联系群客服"}
                         </p>
                       </div>
                     </div>
@@ -411,10 +469,13 @@ export function WalletAndBillingView({
                     variant="solid"
                     size="lg"
                     className="w-full"
-                    onClick={() => void handleOpenExternal(ZHUDONG_TOPUP_URL)}
+                    disabled={!onlineTopupEnabled}
+                    onClick={() => void handleOpenExternal(topUpUrl)}
                   >
                     <CreditCard className="h-4 w-4" />
-                    前往官网立即在线充值
+                    {onlineTopupEnabled
+                      ? "前往官网立即在线充值"
+                      : "官网在线充值暂未开放"}
                     <ExternalLink className="h-3.5 w-3.5 opacity-85" />
                   </Button>
                 </div>
@@ -463,15 +524,13 @@ export function WalletAndBillingView({
               <div className="mt-5 flex items-center justify-between border-t border-border pt-3 text-caption text-fg-2">
                 <span className="inline-flex items-center gap-1.5">
                   <MessageCircle className="h-3.5 w-3.5 text-action-text" />
-                  充值售后与活动福利群：{ZHUDONG_QQ_GROUP}
+                  充值售后与活动福利群：{qqGroup}
                 </span>
                 <button
                   type="button"
                   onClick={() => {
-                    void copyText(ZHUDONG_QQ_GROUP)
-                      .then(() =>
-                        toast.success(`已复制 QQ 群号：${ZHUDONG_QQ_GROUP}`),
-                      )
+                    void copyText(qqGroup)
+                      .then(() => toast.success(`已复制 QQ 群号：${qqGroup}`))
                       .catch((error) => {
                         toast.error("复制失败", {
                           description: extractErrorMessage(error) || undefined,
@@ -564,8 +623,8 @@ export function WalletAndBillingView({
                           <strong className="tabular-nums text-fg-1">
                             {probeResult.billingAvailable === false
                               ? "待联网检测"
-                              : probeResult.hardLimitUsd >= 100_000_000 ||
-                                  probeResult.hardLimitUsd <= 0
+                              : probeResult.billingAvailable &&
+                                  probeResult.hardLimitUsd >= 100_000_000
                                 ? "无限"
                                 : formatCny(probeResult.hardLimitUsd)}
                           </strong>
@@ -611,7 +670,7 @@ export function WalletAndBillingView({
                   type="button"
                   variant="quiet"
                   size="compact"
-                  onClick={() => void handleOpenExternal(ZHUDONG_CONSOLE_URL)}
+                  onClick={() => void handleOpenExternal(consoleUrl)}
                 >
                   打开官网控制台总览
                   <ExternalLink className="h-3.5 w-3.5" />

@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeEffectiveModelPrice,
   inspectGroupModelOptions,
   resolveGroupModelOptions,
   ZHUDONG_APP_MAP,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
+  ZHUDONG_QQ_GROUP,
 } from "@/config/zhudongCatalog";
 
 const workbuddy = ZHUDONG_APP_MAP.workbuddy!;
@@ -141,7 +143,7 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
         hasLivePricing: false,
         liveModels: null,
       }),
-    ).toEqual(["deepseek-v4.1-flash", "deepseek-v4-pro"]);
+    ).toEqual(["deepseek-v4.1-flash"]);
 
     expect(
       resolveGroupModelOptions({
@@ -150,7 +152,25 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
         hasLivePricing: false,
         liveModels: null,
       }),
+    ).toEqual(["deepseek-v4.1-flash"]);
+
+    expect(
+      resolveGroupModelOptions({
+        app: dsh,
+        group: "deepseek官key",
+        hasLivePricing: false,
+        liveModels: null,
+      }),
     ).toEqual(["deepseek-v4.1-flash", "deepseek-v4-pro"]);
+
+    expect(
+      resolveGroupModelOptions({
+        app: dsh,
+        group: "0审查deepseek",
+        hasLivePricing: false,
+        liveModels: null,
+      }),
+    ).toEqual(["deepseek-v4.1-flash-abliterated"]);
 
     expect(
       resolveGroupModelOptions({
@@ -170,8 +190,46 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       }),
     ).toEqual(["MiniMax-M4", "sn-minimax-m4"]);
 
-    expect(ZHUDONG_FALLBACK_GROUPS).toHaveLength(18);
-    expect(ZHUDONG_FALLBACK_MODELS).toHaveLength(38);
+    const gptUltraFastModels = resolveGroupModelOptions({
+      app: codex,
+      group: "GPT Ultra Fast",
+      hasLivePricing: false,
+      liveModels: null,
+    });
+    expect(gptUltraFastModels).toContain("gpt-6.3-astra");
+    expect(gptUltraFastModels).toContain("gpt-6.2-sol");
+    expect(gptUltraFastModels).not.toContain("gpt-5.6-terra");
+
+    const chatgptProModels = resolveGroupModelOptions({
+      app: codex,
+      group: "ChatGPTpro",
+      hasLivePricing: false,
+      liveModels: null,
+    });
+    expect(chatgptProModels).toContain("gpt-5.6-terra");
+
+    expect(ZHUDONG_QQ_GROUP).toBe("685293105");
+    expect(codex.recommendedGroups).toEqual([
+      "GPT Ultra Fast",
+      "ChatGPT【企业】pro",
+      "ChatGPTpro",
+    ]);
+    expect(dsh.recommendedGroups[0]).toBe("deepseek");
+    expect(dsh.recommendedGroups).toContain("0审查deepseek");
+    expect(dshDesktop.recommendedGroups).toContain("0审查deepseek");
+    expect(workbuddy.recommendedGroups).toContain("0审查deepseek");
+
+    expect(ZHUDONG_FALLBACK_GROUPS).toHaveLength(19);
+    expect(ZHUDONG_FALLBACK_MODELS).toHaveLength(40);
+    expect(
+      ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "ChatGPT【企业】propmax"),
+    ).toBe(false);
+    expect(
+      ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "GPT Ultra Fast"),
+    ).toBe(true);
+    expect(
+      ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "0审查deepseek"),
+    ).toBe(true);
   });
 
   it("keeps strict per-group isolation and prioritizes app default/suggested only when in-group", () => {
@@ -303,5 +361,236 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       liveModels,
     });
     expect(emptyGroupResult).toEqual(liveModels.map((m) => m.id));
+  });
+});
+
+describe("computeEffectiveModelPrice", () => {
+  const groupRatioMap = new Map(
+    ZHUDONG_FALLBACK_GROUPS.map((g) => [g.name, g.numericRatio]),
+  );
+
+  const getModel = (id: string) => {
+    const found = ZHUDONG_FALLBACK_MODELS.find((m) => m.id === id);
+    if (!found) throw new Error(`Missing fallback model: ${id}`);
+    return found;
+  };
+
+  it("multiplies 1.0x base prices by commercial group ratios (0.12x, 0.22x, 0.32x, 0.70x, 1.38x)", () => {
+    // 0.12x deepseek
+    expect(
+      computeEffectiveModelPrice(
+        getModel("deepseek-v4.1-flash"),
+        "deepseek",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 0.24,
+      outPrice: 0.96,
+      cacheReadPrice: 0.0048,
+      ratio: 0.12,
+      appliedGroupName: "deepseek",
+    });
+
+    // 0.22x GPT Ultra Fast
+    expect(
+      computeEffectiveModelPrice(
+        getModel("gpt-6.3-astra"),
+        "GPT Ultra Fast",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 1.76,
+      outPrice: 8.8,
+      cacheReadPrice: 0.088,
+      ratio: 0.22,
+      appliedGroupName: "GPT Ultra Fast",
+    });
+
+    // 0.32x Claude Kiro 正价满智商
+    expect(
+      computeEffectiveModelPrice(
+        getModel("claude-sonnet-5-5"),
+        "Claude Kiro 正价满智商",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 0.64,
+      outPrice: 3.2,
+      cacheReadPrice: 0.032,
+      ratio: 0.32,
+      appliedGroupName: "Claude Kiro 正价满智商",
+    });
+
+    // 0.70x deepseek官key
+    expect(
+      computeEffectiveModelPrice(
+        getModel("deepseek-v4-pro"),
+        "deepseek官key",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 6.3,
+      outPrice: 18.9,
+      cacheReadPrice: 0.21,
+      ratio: 0.7,
+      appliedGroupName: "deepseek官key",
+    });
+
+    // 1.38x Claude Code官方纯血max-可外接
+    expect(
+      computeEffectiveModelPrice(
+        getModel("claude-fable-5-2"),
+        "Claude Code官方纯血max-可外接",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 11.04,
+      outPrice: 55.2,
+      cacheReadPrice: 0.276,
+      ratio: 1.38,
+      appliedGroupName: "Claude Code官方纯血max-可外接",
+    });
+
+    // 1.00x 0审查deepseek
+    expect(
+      computeEffectiveModelPrice(
+        getModel("deepseek-v4.1-flash-abliterated"),
+        "0审查deepseek",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 1.32,
+      outPrice: 5.4,
+      cacheReadPrice: 0.72,
+      ratio: 1,
+      appliedGroupName: "0审查deepseek",
+    });
+  });
+
+  it("picks the lowest positive commercial ratio when groupFilter is 全部", () => {
+    // deepseek-v4.1-flash has both 0x subscription groups and 0.12x / 0.18x / 0.70x commercial groups -> prefers 0.12x
+    expect(
+      computeEffectiveModelPrice(
+        getModel("deepseek-v4.1-flash"),
+        "全部",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 0.24,
+      outPrice: 0.96,
+      cacheReadPrice: 0.0048,
+      ratio: 0.12,
+      appliedGroupName: "deepseek",
+    });
+
+    // claude-opus-5-5 spans 1.38x / 0.32x / 0.66x -> prefers 0.32x
+    expect(
+      computeEffectiveModelPrice(
+        getModel("claude-opus-5-5"),
+        "全部",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 1.28,
+      outPrice: 6.4,
+      cacheReadPrice: 0.064,
+      ratio: 0.32,
+      appliedGroupName: "Claude Kiro 正价满智商",
+    });
+
+    // gpt-6.2-sol spans 0.22x / 0.20x / 0.16x -> prefers 0.16x (ChatGPTpro)
+    expect(
+      computeEffectiveModelPrice(
+        getModel("gpt-6.2-sol"),
+        "全部",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 0.32,
+      outPrice: 1.6,
+      cacheReadPrice: 0.016,
+      ratio: 0.16,
+      appliedGroupName: "ChatGPTpro",
+    });
+  });
+
+  it("returns included (套餐内不计费) for 0x subscription card groups", () => {
+    expect(
+      computeEffectiveModelPrice(
+        getModel("deepseek-v4.1-flash"),
+        "deepseek不限量卡专属",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "included",
+      ratio: 0,
+      ratioLabel: "套餐内不计费",
+      appliedGroupName: "deepseek不限量卡专属",
+    });
+
+    // A model belonging ONLY to 0x subscription groups also resolves to included under 全部
+    expect(
+      computeEffectiveModelPrice(
+        {
+          groups: ["deepseek不限量科研卡专属"],
+          billing: "token",
+          inPrice: 2,
+          outPrice: 8,
+        },
+        "全部",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "included",
+      ratio: 0,
+      ratioLabel: "套餐内不计费",
+      appliedGroupName: "deepseek不限量科研卡专属",
+    });
+  });
+
+  it("computes exact per_call prices for 诛冬 and gpt-image-2.5", () => {
+    expect(
+      computeEffectiveModelPrice(getModel("诛冬"), "全部", groupRatioMap),
+    ).toEqual({
+      mode: "per_call",
+      unitPrice: 0.005,
+      ratio: 1,
+      appliedGroupName: "诛冬重型科研",
+    });
+
+    expect(
+      computeEffectiveModelPrice(
+        getModel("gpt-image-2.5"),
+        "GPT生图",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "per_call",
+      unitPrice: 0.08025,
+      ratio: 1,
+      appliedGroupName: "GPT生图",
+    });
+
+    expect(
+      computeEffectiveModelPrice(
+        getModel("gpt-image-2.5"),
+        "全部",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "per_call",
+      unitPrice: 0.08025,
+      ratio: 1,
+      appliedGroupName: "GPT生图",
+    });
   });
 });

@@ -19,9 +19,9 @@ use super::client::{
     MAX_STORED_COOKIE_BYTES,
 };
 use super::types::{
-    canonicalize_zhudong_base_url, is_legacy_zhudong_host, mask_secret, ZhudongSessionSnapshot,
-    ZhudongUserProfile, AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY, AUTH_MODE_WEB_SESSION,
-    DEFAULT_BASE_URL, DEFAULT_QUOTA_PER_UNIT,
+    canonicalize_zhudong_base_url, is_legacy_zhudong_host, mask_secret, quota_to_cny,
+    ZhudongSessionSnapshot, ZhudongUserProfile, AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY,
+    AUTH_MODE_WEB_SESSION, DEFAULT_BASE_URL, DEFAULT_QUOTA_PER_UNIT,
 };
 
 const SESSION_FILE: &str = "zhudong.json";
@@ -261,20 +261,42 @@ impl ZhudongStore {
         true
     }
 
-    /// 更新缓存的站点 `quota_per_unit`（可选更新 `base_url`）
-    pub fn update_site_meta(&self, base_url: Option<&str>, quota_per_unit: i64) -> Result<()> {
+    /// 更新缓存的站点 `quota_per_unit`（可选更新 `base_url`）；
+    /// 若 `quota_per_unit` 变更且已缓存用户画像，同步重算 `quota_cny` / `used_quota_cny`。
+    /// 当 `base_url` 或 `quota_per_unit` 实际发生变更且当前会话处于已登录状态时，返回最新快照供广播。
+    pub fn update_site_meta(
+        &self,
+        base_url: Option<&str>,
+        quota_per_unit: i64,
+    ) -> Result<Option<ZhudongSessionSnapshot>> {
         let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
+        let mut changed = false;
         if let Some(url) = base_url {
             let canonical = canonicalize_zhudong_base_url(url);
-            if !canonical.is_empty() {
+            if !canonical.is_empty() && canonical != data.base_url {
                 data.base_url = canonical;
+                changed = true;
             }
         }
-        if quota_per_unit > 0 {
+        if quota_per_unit > 0 && quota_per_unit != data.quota_per_unit {
             data.quota_per_unit = quota_per_unit;
+            if let Some(ref mut u) = data.user {
+                u.quota_cny = quota_to_cny(u.quota, quota_per_unit);
+                u.used_quota_cny = quota_to_cny(u.used_quota, quota_per_unit);
+            }
+            changed = true;
         }
-        self.write_persisted(&data)
+        if !changed {
+            return Ok(None);
+        }
+        self.write_persisted(&data)?;
+        let snapshot = self.to_snapshot(&data);
+        if snapshot.authenticated {
+            Ok(Some(snapshot))
+        } else {
+            Ok(None)
+        }
     }
 
     /// 保存网页 Cookie 会话（自动裁剪 Cookie 至 2400B、清理跨模式遗留凭据与快速 Key 元数据）
@@ -571,13 +593,14 @@ impl ZhudongStore {
         Ok(Some(self.to_snapshot(&data)))
     }
 
-    /// 在持锁状态下校验会话代际号与当前为 `api_key` 模式后再更新同步时间戳（免登 API Key 探测后）。
+    /// 在持锁状态下校验会话代际号与当前为 `api_key` 模式后再更新同步时间戳及可选的校正分组（免登 API Key 探测后）。
     /// 若代际号已变更或当前不处于 API Key 模式，则不写盘直接返回 `Ok(None)`。
     pub fn touch_last_synced_if_current(
         &self,
         session_generation: &AtomicU64,
         expected_generation: u64,
         quota_per_unit: Option<i64>,
+        updated_quick_group: Option<String>,
     ) -> Result<Option<ZhudongSessionSnapshot>> {
         let _guard = self.lock.lock_recover();
         if session_generation.load(Ordering::SeqCst) != expected_generation {
@@ -589,6 +612,12 @@ impl ZhudongStore {
         }
         if let Some(unit) = quota_per_unit.filter(|&u| u > 0) {
             data.quota_per_unit = unit;
+        }
+        if let Some(group) = updated_quick_group
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+        {
+            data.quick_key_group = Some(group);
         }
         data.last_synced_at = Some(chrono::Utc::now().timestamp());
         self.write_persisted(&data)?;
@@ -1421,24 +1450,30 @@ mod tests {
         assert_eq!(session_gen.load(Ordering::SeqCst), 4);
         assert!(store.load_secrets().unwrap().web_cookie.is_none());
 
-        // 3. API key touch_last_synced_if_current respects generation and blocks after logout
+        // 3. API key touch_last_synced_if_current respects generation, persists group self-heal, and blocks after logout
         store
             .save_api_key_session(
                 DEFAULT_BASE_URL,
                 500_000,
                 "sk-quick-key-1234567890",
-                None,
+                Some("deepseek".into()),
                 None,
             )
             .unwrap();
         assert!(store
-            .touch_last_synced_if_current(&session_gen, 3, Some(500_000))
+            .touch_last_synced_if_current(&session_gen, 3, Some(500_000), None)
             .unwrap()
             .is_none());
-        assert!(store
-            .touch_last_synced_if_current(&session_gen, 4, Some(500_000))
+        let healed = store
+            .touch_last_synced_if_current(
+                &session_gen,
+                4,
+                Some(500_000),
+                Some("诛冬重型科研".into()),
+            )
             .unwrap()
-            .is_some());
+            .expect("matching generation updates sync timestamp and quick_key_group");
+        assert_eq!(healed.quick_key_group.as_deref(), Some("诛冬重型科研"));
 
         // 4. Logout clears session; stale refresh with old generation cannot resurrect anything
         store
@@ -1457,7 +1492,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(store
-            .touch_last_synced_if_current(&session_gen, 4, Some(500_000))
+            .touch_last_synced_if_current(&session_gen, 4, Some(500_000), None)
             .unwrap()
             .is_none());
         assert!(store
@@ -1876,5 +1911,41 @@ mod tests {
             )
             .is_err());
         assert_eq!(session_gen.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn update_site_meta_recomputes_cached_user_cny_and_returns_snapshot_only_when_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
+
+        // Unauthenticated change writes meta but returns None
+        assert!(store.update_site_meta(None, 1_000_000).unwrap().is_none());
+        assert_eq!(store.base_url_and_unit().1, 1_000_000);
+
+        // Save authenticated user at 500_000 (quota=1_500_000 -> ¥3.0, used=500_000 -> ¥1.0)
+        store
+            .save_web_session(
+                DEFAULT_BASE_URL,
+                500_000,
+                "session=test_cookie",
+                None,
+                sample_user(),
+            )
+            .unwrap();
+
+        // Same unit -> no change -> Ok(None)
+        assert!(store.update_site_meta(None, 500_000).unwrap().is_none());
+
+        // Unit changes to 1_000_000 -> recomputes quota_cny=1.5, used_quota_cny=0.5 and returns Some(snapshot)
+        let updated = store
+            .update_site_meta(None, 1_000_000)
+            .unwrap()
+            .expect("authenticated quota_per_unit change must return updated snapshot");
+        assert_eq!(updated.quota_per_unit, 1_000_000);
+        let user = updated.user.unwrap();
+        assert!((user.quota_cny - 1.5).abs() < 1e-6);
+        assert!((user.used_quota_cny - 0.5).abs() < 1e-6);
     }
 }

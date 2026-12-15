@@ -14,6 +14,7 @@ import { toast } from "@/lib/toast";
 import type { AppId } from "@/lib/api/types";
 import { zhudongApi } from "@/lib/api/zhudong";
 import {
+  computeEffectiveModelPrice,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
   ZHUDONG_SITE_ORIGIN,
@@ -87,6 +88,26 @@ function inferVendorFromModelId(id: string, liveVendor?: string): string {
   return "其他";
 }
 
+function formatModelPrice(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return "¥0.00";
+  const rounded = Math.round((price + Number.EPSILON) * 1_000_000) / 1_000_000;
+  const trimmed = rounded.toFixed(5).replace(/0+$/, "");
+  const dotIdx = trimmed.indexOf(".");
+  const decimals = dotIdx === -1 ? 0 : trimmed.length - dotIdx - 1;
+  if (decimals <= 2) {
+    return `¥${rounded.toFixed(2)}`;
+  }
+  return `¥${trimmed}`;
+}
+
+function formatRatioShort(ratio: number): string {
+  const rounded = Math.round((ratio + Number.EPSILON) * 10_000) / 10_000;
+  const trimmed = rounded.toFixed(4).replace(/0+$/, "");
+  const dotIdx = trimmed.indexOf(".");
+  const decimals = dotIdx === -1 ? 0 : trimmed.length - dotIdx - 1;
+  return decimals <= 2 ? `${rounded.toFixed(2)}x` : `${trimmed}x`;
+}
+
 function guessTargetAppForVendor(vendor: string): AppId {
   if (vendor === "Anthropic") return "claude";
   if (vendor === "OpenAI") return "codex";
@@ -145,7 +166,11 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     enabled: Boolean(session?.authenticated),
   });
   const pricingQuery = useZhudongPricing(true);
-  const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, true);
+  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
+    /\/+$/,
+    "",
+  );
+  const siteStatusQuery = useZhudongSiteStatus(activeBaseUrl, true);
   const probeMutation = useZhudongProbeApiKey();
 
   const hasLivePricing = pricingQuery.data?.source === "live";
@@ -159,6 +184,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       string,
       {
         name: string;
+        ratio: number;
         ratioText: string;
         note: string;
         highlight: boolean;
@@ -170,13 +196,20 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         if (!live.name || live.usable === false) continue;
         const fallback = fallbackGroupMeta.get(live.name);
         const liveDesc = live.description?.trim() ?? "";
+        const numericRatio =
+          typeof live.ratio === "number" && Number.isFinite(live.ratio)
+            ? live.ratio
+            : (fallback?.numericRatio ?? 1);
         const ratioText =
           live.ratioLabel?.trim() ||
-          (typeof live.ratio === "number" && live.ratio > 0
-            ? `${live.ratio.toFixed(2)}x`
-            : fallback?.ratioText || "标准倍率");
+          (numericRatio === 0
+            ? fallback?.ratioText || "套餐计费"
+            : numericRatio > 0
+              ? `${numericRatio.toFixed(2)}x`
+              : fallback?.ratioText || "标准倍率");
         map.set(live.name, {
           name: live.name,
+          ratio: numericRatio,
           ratioText,
           note: liveDesc || fallback?.note || "商业可用线路分组",
           highlight: Boolean(
@@ -190,6 +223,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     for (const g of ZHUDONG_FALLBACK_GROUPS) {
       map.set(g.name, {
         name: g.name,
+        ratio: g.numericRatio,
         ratioText: g.ratioText,
         note: g.note,
         highlight: g.highlight,
@@ -199,19 +233,31 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       if (!live.name) continue;
       const existing = map.get(live.name);
       const liveDesc = live.description?.trim() ?? "";
+      const numericRatio =
+        typeof live.ratio === "number" && Number.isFinite(live.ratio)
+          ? live.ratio
+          : (existing?.ratio ?? 1);
       map.set(live.name, {
         name: live.name,
+        ratio: numericRatio,
         ratioText:
           live.ratioLabel?.trim() ||
-          (typeof live.ratio === "number" && live.ratio > 0
-            ? `${live.ratio.toFixed(2)}x`
-            : existing?.ratioText || "标准倍率"),
+          (numericRatio === 0
+            ? existing?.ratioText || "套餐计费"
+            : numericRatio > 0
+              ? `${numericRatio.toFixed(2)}x`
+              : existing?.ratioText || "标准倍率"),
         note: liveDesc || existing?.note || "商业可用线路分组",
         highlight: Boolean(live.highlight || existing?.highlight),
       });
     }
     return Array.from(map.values());
   }, [hasLiveGroupFilter, pricingQuery.data]);
+
+  const groupRatioMap = useMemo(
+    () => new Map(groups.map((g) => [g.name, g.ratio])),
+    [groups],
+  );
 
   // Strictly use live models when synced; fall back to reference catalog offline
   const models = useMemo(() => {
@@ -225,6 +271,8 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         billing: string;
         inPrice: number;
         outPrice: number;
+        cacheReadPrice: number | null;
+        description: string;
         tag: string;
       }
     >();
@@ -245,6 +293,12 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
           billing: live.billingType || "token",
           inPrice: live.inputPriceCny ?? 0,
           outPrice: live.outputPriceCny ?? 0,
+          cacheReadPrice:
+            typeof live.cacheReadPriceCny === "number" &&
+            Number.isFinite(live.cacheReadPriceCny)
+              ? live.cacheReadPriceCny
+              : (fallback?.cacheReadPrice ?? null),
+          description: live.description?.trim() || fallback?.description || "",
           tag: live.tag?.trim() || fallback?.tag || "",
         });
       }
@@ -260,6 +314,8 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         billing: m.billing,
         inPrice: m.inPrice,
         outPrice: m.outPrice,
+        cacheReadPrice: m.cacheReadPrice ?? null,
+        description: m.description ?? "",
         tag: m.tag,
       });
     }
@@ -275,6 +331,12 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
             live.inputPriceCny > 0 ? live.inputPriceCny : existing.inPrice,
           outPrice:
             live.outputPriceCny > 0 ? live.outputPriceCny : existing.outPrice,
+          cacheReadPrice:
+            typeof live.cacheReadPriceCny === "number" &&
+            Number.isFinite(live.cacheReadPriceCny)
+              ? live.cacheReadPriceCny
+              : existing.cacheReadPrice,
+          description: live.description?.trim() || existing.description,
           tag: live.tag || existing.tag,
         });
       } else {
@@ -286,6 +348,12 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
           billing: live.billingType || "token",
           inPrice: live.inputPriceCny ?? 0,
           outPrice: live.outputPriceCny ?? 0,
+          cacheReadPrice:
+            typeof live.cacheReadPriceCny === "number" &&
+            Number.isFinite(live.cacheReadPriceCny)
+              ? live.cacheReadPriceCny
+              : null,
+          description: live.description?.trim() || "",
           tag: live.tag || "",
         });
       }
@@ -342,6 +410,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       return (
         m.id.toLowerCase().includes(q) ||
         m.vendor.toLowerCase().includes(q) ||
+        m.description.toLowerCase().includes(q) ||
         m.groups.some((g) => g.toLowerCase().includes(q))
       );
     });
@@ -582,7 +651,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                 <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
                   <span>诛冬API 统一网关</span>
                   <span className="font-mono text-[12px] font-normal text-fg-2">
-                    {ZHUDONG_SITE_ORIGIN}
+                    {activeBaseUrl}
                   </span>
                 </div>
                 <div className="text-caption text-fg-2">
@@ -744,82 +813,156 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                         </td>
                       </tr>
                     ) : (
-                      filteredModels.map((m) => (
-                        <tr
-                          key={m.id}
-                          className="transition-colors hover:bg-muted/40"
-                        >
-                          <td className="px-4 py-2.5">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono font-semibold text-fg-1">
-                                {m.id}
-                              </span>
-                              {m.tag && (
-                                <span className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-px text-[10px] font-semibold zd-amber-pill">
-                                  <Sparkles className="h-2.5 w-2.5" />
-                                  {m.tag}
+                      filteredModels.map((m) => {
+                        const effectivePrice = computeEffectiveModelPrice(
+                          m,
+                          groupFilter,
+                          groupRatioMap,
+                        );
+                        return (
+                          <tr
+                            key={m.id}
+                            className="transition-colors hover:bg-muted/40"
+                          >
+                            <td className="px-4 py-2.5">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono font-semibold text-fg-1">
+                                  {m.id}
+                                </span>
+                                {m.tag && (
+                                  <span className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-px text-[10px] font-semibold zd-amber-pill">
+                                    <Sparkles className="h-2.5 w-2.5" />
+                                    {m.tag}
+                                  </span>
+                                )}
+                              </div>
+                              {m.description && (
+                                <div
+                                  className="mt-0.5 max-w-[320px] truncate text-[11px] text-fg-3"
+                                  title={m.description}
+                                >
+                                  {m.description}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <div className="font-medium text-fg-1">
+                                {m.vendor}
+                              </div>
+                              <div className="text-[11px] text-fg-3">
+                                {m.protocol}
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 text-fg-2">
+                              {m.groups.join(" / ") || "default"}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-1">
+                              {effectivePrice.mode === "included" ? (
+                                <span className="font-sans text-[12px] font-medium text-success-text">
+                                  {effectivePrice.ratioLabel}
+                                </span>
+                              ) : effectivePrice.mode === "per_call" ? (
+                                <div>
+                                  <div>
+                                    {formatModelPrice(effectivePrice.unitPrice)}{" "}
+                                    / 次
+                                  </div>
+                                  {groupFilter === "全部" &&
+                                    effectivePrice.ratio !== 1 && (
+                                      <div className="mt-0.5 font-sans text-[10.5px] text-fg-3">
+                                        按{" "}
+                                        {formatRatioShort(effectivePrice.ratio)}
+                                      </div>
+                                    )}
+                                </div>
+                              ) : effectivePrice.mode === "token" &&
+                                (effectivePrice.inPrice > 0 ||
+                                  effectivePrice.outPrice > 0) ? (
+                                <div>
+                                  <div>
+                                    {formatModelPrice(effectivePrice.inPrice)} /{" "}
+                                    {formatModelPrice(effectivePrice.outPrice)}
+                                  </div>
+                                  <div className="mt-0.5 flex items-center justify-end gap-1.5 font-sans text-[10.5px] text-fg-3">
+                                    <span>输入 / 输出 · 每 1M</span>
+                                    {groupFilter === "全部" &&
+                                      effectivePrice.ratio !== 1 && (
+                                        <span
+                                          title={
+                                            effectivePrice.appliedGroupName
+                                              ? `按「${effectivePrice.appliedGroupName}」分组倍率折算`
+                                              : undefined
+                                          }
+                                          className="rounded bg-subtle px-1 py-px font-mono text-[10px] font-medium text-fg-2"
+                                        >
+                                          按{" "}
+                                          {formatRatioShort(
+                                            effectivePrice.ratio,
+                                          )}
+                                        </span>
+                                      )}
+                                  </div>
+                                  {effectivePrice.cacheReadPrice != null &&
+                                    effectivePrice.cacheReadPrice > 0 && (
+                                      <div className="mt-0.5 font-sans text-[10.5px] text-fg-3">
+                                        缓存读{" "}
+                                        <span className="font-mono">
+                                          {formatModelPrice(
+                                            effectivePrice.cacheReadPrice,
+                                          )}
+                                        </span>
+                                      </div>
+                                    )}
+                                </div>
+                              ) : (
+                                <span className="font-sans text-[12px] text-fg-2">
+                                  {m.billing === "group"
+                                    ? "按分组倍率"
+                                    : "按站点实时倍率"}
                                 </span>
                               )}
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5">
-                            <div className="font-medium text-fg-1">
-                              {m.vendor}
-                            </div>
-                            <div className="text-[11px] text-fg-3">
-                              {m.protocol}
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5 text-fg-2">
-                            {m.groups.join(" / ") || "default"}
-                          </td>
-                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-1">
-                            {m.billing === "per_call"
-                              ? `¥${m.inPrice} / 次`
-                              : m.billing === "group"
-                                ? "按分组倍率"
-                                : m.inPrice > 0
-                                  ? `¥${m.inPrice} / ¥${m.outPrice}`
-                                  : "按站点实时倍率"}
-                          </td>
-                          <td className="whitespace-nowrap px-4 py-2.5 text-right">
-                            <div className="inline-flex items-center gap-1">
-                              <Button
-                                type="button"
-                                variant="quiet"
-                                size="compact"
-                                onClick={() => {
-                                  void copyText(m.id)
-                                    .then(() =>
-                                      toast.success(`已复制模型 ID：${m.id}`),
-                                    )
-                                    .catch((error) => {
-                                      toast.error("复制失败", {
-                                        description:
-                                          extractErrorMessage(error) ||
-                                          undefined,
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                <Button
+                                  type="button"
+                                  variant="quiet"
+                                  size="compact"
+                                  onClick={() => {
+                                    void copyText(m.id)
+                                      .then(() =>
+                                        toast.success(`已复制模型 ID：${m.id}`),
+                                      )
+                                      .catch((error) => {
+                                        toast.error("复制失败", {
+                                          description:
+                                            extractErrorMessage(error) ||
+                                            undefined,
+                                        });
                                       });
-                                    });
-                                }}
-                              >
-                                <Copy className="h-3.5 w-3.5" />
-                                复制
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="neutral"
-                                size="compact"
-                                onClick={() =>
-                                  onJumpToApp(guessTargetAppForVendor(m.vendor))
-                                }
-                              >
-                                去接入
-                                <ArrowRight className="h-3 w-3" />
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
+                                  }}
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                  复制
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="neutral"
+                                  size="compact"
+                                  onClick={() =>
+                                    onJumpToApp(
+                                      guessTargetAppForVendor(m.vendor),
+                                    )
+                                  }
+                                >
+                                  去接入
+                                  <ArrowRight className="h-3 w-3" />
+                                </Button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

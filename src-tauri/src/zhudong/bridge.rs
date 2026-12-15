@@ -80,6 +80,9 @@ pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
         if lower.contains("官key") || lower.contains("official") {
             return "deepseek-v4-pro";
         }
+        if lower.contains("0审查") || lower.contains("无审查") {
+            return "deepseek-v4.1-flash-abliterated";
+        }
         return "deepseek-v4.1-flash";
     }
     if lower.contains("glm") {
@@ -3590,9 +3593,9 @@ mod tests {
         let cases = [
             ("claude", "Claude Code官方纯血max-可外接"),
             ("claude-desktop", "Claude Code官方纯血max-可外接"),
-            ("codex", "ChatGPT【企业】propmax"),
+            ("codex", "GPT Ultra Fast"),
             ("gemini", "default"),
-            ("grokbuild", "ChatGPT【企业】propmax"),
+            ("grokbuild", "GPT Ultra Fast"),
             ("opencode", "Claude Code官方纯血max-可外接"),
             ("openclaw", "deepseek"),
             ("hermes", "deepseek"),
@@ -4009,7 +4012,7 @@ mod tests {
 
     #[test]
     fn grokbuild_uses_namespaced_zhudong_profile_table_and_validates() {
-        let mut req = sample_request("grokbuild", "ChatGPT【企业】propmax");
+        let mut req = sample_request("grokbuild", "GPT Ultra Fast");
         req.model = Some("gpt-6.2-astra".into());
         let (provider, _, _) =
             build_bridged_provider(&AppType::GrokBuild, DEFAULT_BASE_URL, &req).unwrap();
@@ -4483,8 +4486,12 @@ mod tests {
             "claude-sonnet-5-5"
         );
         assert_eq!(
-            recommended_model_for(&AppType::Codex, "ChatGPT【企业】propmax"),
+            recommended_model_for(&AppType::Codex, "GPT Ultra Fast"),
             "gpt-6.2-astra"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Dsh, "0审查deepseek"),
+            "deepseek-v4.1-flash-abliterated"
         );
         assert_eq!(
             recommended_model_for(&AppType::OpenCode, "GPT生图"),

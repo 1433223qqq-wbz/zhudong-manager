@@ -1,4 +1,4 @@
-//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 18 分组 / 38 模型兜底目录。
+//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 19 分组 / 40 模型兜底目录。
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_BASE_URL: &str = "https://zdai.xyz";
 /// 历史已迁移的旧站点主机名（仅用于自动迁移与旧配置识别）
 pub const LEGACY_ZHUDONG_HOSTS: &[&str] = &["zzz.wbzai.cn"];
+/// 默认官方 QQ 交流群号（站点公告未解析出群号时的权威兜底）
+pub const DEFAULT_QQ_GROUP: &str = "685293105";
 /// 默认每 ¥1 对应的配额数（new-api `quota_per_unit`）
 pub const DEFAULT_QUOTA_PER_UNIT: i64 = 500_000;
 /// 网页安全登录弹窗的 Tauri 窗口标签（必须在 lib.rs 中豁免退出与状态持久化）
@@ -73,6 +75,14 @@ pub struct ZhudongUserProfile {
     pub status: i32,
 }
 
+fn default_docs_link() -> String {
+    format!("{DEFAULT_BASE_URL}/docs?page=quick-start")
+}
+
+fn default_qq_group() -> String {
+    DEFAULT_QQ_GROUP.to_string()
+}
+
 /// 站点运行状态（来自 `/api/status`）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +96,10 @@ pub struct ZhudongSiteStatus {
     pub enable_online_topup: bool,
     pub top_up_link: String,
     pub server_address: String,
+    #[serde(default = "default_docs_link")]
+    pub docs_link: String,
+    #[serde(default = "default_qq_group")]
+    pub qq_group: String,
 }
 
 impl Default for ZhudongSiteStatus {
@@ -100,6 +114,8 @@ impl Default for ZhudongSiteStatus {
             enable_online_topup: true,
             top_up_link: format!("{DEFAULT_BASE_URL}/console/topup"),
             server_address: DEFAULT_BASE_URL.to_string(),
+            docs_link: default_docs_link(),
+            qq_group: default_qq_group(),
         }
     }
 }
@@ -277,6 +293,15 @@ pub struct ZhudongLogItem {
     pub use_time: i64,
     pub is_stream: bool,
     pub content: String,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_tokens: i64,
+    #[serde(default)]
+    pub total_input_tokens: i64,
+    /// 单次调用提示词缓存命中率（0.0–1.0）；非文本调用或无可缓存输入时为 None
+    #[serde(default)]
+    pub cache_hit_rate: Option<f64>,
 }
 
 /// 定价与分组快照
@@ -316,6 +341,10 @@ pub struct ZhudongModelInfo {
     pub model_ratio: f64,
     pub completion_ratio: f64,
     pub tag: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub cache_read_price_cny: Option<f64>,
 }
 
 /// 兑换码核销结果
@@ -749,10 +778,10 @@ pub fn sanitize_slug(input: &str) -> String {
 }
 
 // ============================================================================
-// 内置权威兜底目录：18 分组（14 商业分组 + 4 订阅卡分组）+ 38 活跃模型（与 zdai.xyz 同步）
+// 内置权威兜底目录：19 分组（15 商业分组 + 4 订阅卡分组）+ 40 活跃模型（与 zdai.xyz 同步）
 // ============================================================================
 
-/// 18 个诛冬分组兜底列表（14 个商业分组 + 4 个 DeepSeek 不限量订阅卡分组）
+/// 19 个诛冬分组兜底列表（15 个商业分组 + 4 个 DeepSeek 不限量订阅卡分组）
 pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
     vec![
         ZhudongGroupInfo {
@@ -780,10 +809,10 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             usable: true,
         },
         ZhudongGroupInfo {
-            name: "ChatGPT【企业】propmax".into(),
+            name: "GPT Ultra Fast".into(),
             ratio: 0.22,
             ratio_label: "0.22x".into(),
-            description: "ChatGPT 企业级满配线路，全模型不降智".into(),
+            description: "原生不降智，禁止蒸馏，缓存95；默认Ultra Fast（免费）".into(),
             highlight: true,
             usable: true,
         },
@@ -829,9 +858,17 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
         },
         ZhudongGroupInfo {
             name: "deepseek官key".into(),
-            ratio: 0.35,
-            ratio_label: "0.35x 低谷 / 0.7x 高峰".into(),
-            description: "官方原生 Key，低谷0.35倍率 高峰0.7倍率 自动调换倍率".into(),
+            ratio: 0.70,
+            ratio_label: "0.70x 高峰 / 0.35x 低谷".into(),
+            description: "官方原生key，低谷0.35倍率 高峰0.7倍率 自动调换倍率".into(),
+            highlight: false,
+            usable: true,
+        },
+        ZhudongGroupInfo {
+            name: "0审查deepseek".into(),
+            ratio: 1.0,
+            ratio_label: "1.00x".into(),
+            description: "无审查 DeepSeek 专线，可以回答任意问题 0 拒绝".into(),
             highlight: false,
             usable: true,
         },
@@ -869,7 +906,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
         },
         ZhudongGroupInfo {
             name: "deepseek不限量科研卡专属".into(),
-            ratio: 1.0,
+            ratio: 0.0,
             ratio_label: "套餐计费".into(),
             description: "配合 DeepSeek 不限量科研订阅卡使用".into(),
             highlight: false,
@@ -877,7 +914,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
         },
         ZhudongGroupInfo {
             name: "deepseek不限量卡专属".into(),
-            ratio: 1.0,
+            ratio: 0.0,
             ratio_label: "套餐计费".into(),
             description: "配合 DeepSeek 不限量订阅卡使用".into(),
             highlight: false,
@@ -885,7 +922,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
         },
         ZhudongGroupInfo {
             name: "deepseek低速高并发不限量科研卡专属".into(),
-            ratio: 1.0,
+            ratio: 0.0,
             ratio_label: "套餐计费".into(),
             description: "配合 DeepSeek 低速高并发不限量科研订阅卡使用".into(),
             highlight: false,
@@ -893,7 +930,7 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
         },
         ZhudongGroupInfo {
             name: "deepseek低速高并发不限量卡专属".into(),
-            ratio: 1.0,
+            ratio: 0.0,
             ratio_label: "套餐计费".into(),
             description: "配合 DeepSeek 低速高并发不限量订阅卡使用".into(),
             highlight: false,
@@ -911,6 +948,7 @@ fn mk_model(
     billing_type: &str,
     input_price_cny: f64,
     output_price_cny: f64,
+    cache_read_price_cny: Option<f64>,
     tag: &str,
 ) -> ZhudongModelInfo {
     let model_ratio = if billing_type == "token" && input_price_cny > 0.0 {
@@ -934,10 +972,12 @@ fn mk_model(
         model_ratio,
         completion_ratio,
         tag: tag.into(),
+        description: String::new(),
+        cache_read_price_cny,
     }
 }
 
-/// 38 个诛冬活跃模型兜底目录
+/// 40 个诛冬活跃模型兜底目录（1.0x 基准价：token 计费为 ¥/1M tokens，per_call 为 ¥/次；前端按所选分组倍率换算）
 pub fn fallback_models() -> Vec<ZhudongModelInfo> {
     vec![
         // Anthropic Claude (15)
@@ -952,8 +992,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            1.28,
-            6.4,
+            4.0,
+            20.0,
+            Some(0.20),
             "旗舰",
         ),
         mk_model(
@@ -967,8 +1008,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            0.64,
-            3.2,
+            2.0,
+            10.0,
+            Some(0.10),
             "热门",
         ),
         mk_model(
@@ -982,8 +1024,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            0.64,
-            3.2,
+            2.0,
+            10.0,
+            Some(0.20),
             "",
         ),
         mk_model(
@@ -997,8 +1040,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            1.6,
-            8.0,
+            5.0,
+            25.0,
+            Some(0.50),
             "",
         ),
         mk_model(
@@ -1011,8 +1055,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            13.8,
-            69.0,
+            10.0,
+            50.0,
+            Some(0.25),
             "",
         ),
         mk_model(
@@ -1021,8 +1066,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "Anthropic / OpenAI",
             &["Claude Code官方纯血max-可外接"],
             "token",
-            11.04,
-            55.2,
+            8.0,
+            40.0,
+            Some(0.20),
             "长文",
         ),
         mk_model(
@@ -1031,8 +1077,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "Anthropic / OpenAI",
             &["Claude Code官方纯血max-可外接"],
             "token",
-            13.8,
-            69.0,
+            10.0,
+            50.0,
+            Some(1.0),
             "",
         ),
         mk_model(
@@ -1045,8 +1092,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            1.6,
-            8.0,
+            5.0,
+            25.0,
+            Some(0.50),
             "",
         ),
         mk_model(
@@ -1059,8 +1107,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            1.6,
-            8.0,
+            5.0,
+            25.0,
+            Some(0.50),
             "",
         ),
         mk_model(
@@ -1073,8 +1122,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            1.6,
-            8.0,
+            5.0,
+            25.0,
+            Some(0.50),
             "",
         ),
         mk_model(
@@ -1087,8 +1137,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            1.6,
-            8.0,
+            5.0,
+            25.0,
+            Some(0.50),
             "",
         ),
         mk_model(
@@ -1101,8 +1152,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            0.96,
-            4.8,
+            3.0,
+            15.0,
+            Some(0.30),
             "",
         ),
         mk_model(
@@ -1115,8 +1167,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            0.032,
-            0.16,
+            0.1,
+            0.5,
+            Some(0.01),
             "极速",
         ),
         mk_model(
@@ -1129,8 +1182,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "default",
             ],
             "token",
-            0.32,
-            1.6,
+            1.0,
+            5.0,
+            Some(0.10),
             "",
         ),
         mk_model(
@@ -1139,24 +1193,42 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "Anthropic / OpenAI",
             &["Claude Kiro 正价满智商", "default"],
             "token",
-            0.96,
-            4.8,
+            3.0,
+            15.0,
+            Some(0.30),
             "",
         ),
-        // OpenAI GPT (7)
+        // OpenAI GPT (8)
         mk_model(
-            "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "OpenAI",
             "OpenAI Chat / Responses",
             &[
-                "ChatGPT【企业】propmax",
+                "GPT Ultra Fast",
                 "ChatGPT【企业】pro",
                 "ChatGPTpro",
                 "default",
             ],
             "token",
-            0.12,
-            0.6,
+            8.0,
+            40.0,
+            Some(0.40),
+            "新旗舰",
+        ),
+        mk_model(
+            "gpt-6.2-sol",
+            "OpenAI",
+            "OpenAI Chat / Responses",
+            &[
+                "GPT Ultra Fast",
+                "ChatGPT【企业】pro",
+                "ChatGPTpro",
+                "default",
+            ],
+            "token",
+            2.0,
+            10.0,
+            Some(0.10),
             "热门",
         ),
         mk_model(
@@ -1164,14 +1236,15 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI",
             "OpenAI Chat / Responses",
             &[
-                "ChatGPT【企业】propmax",
+                "GPT Ultra Fast",
                 "ChatGPT【企业】pro",
                 "ChatGPTpro",
                 "default",
             ],
             "token",
-            0.48,
-            2.4,
+            8.0,
+            40.0,
+            Some(0.40),
             "旗舰",
         ),
         mk_model(
@@ -1179,14 +1252,15 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI",
             "OpenAI Chat / Responses",
             &[
-                "ChatGPT【企业】propmax",
+                "GPT Ultra Fast",
                 "ChatGPT【企业】pro",
                 "ChatGPTpro",
                 "default",
             ],
             "token",
-            0.12,
-            0.6,
+            2.0,
+            10.0,
+            Some(0.10),
             "",
         ),
         mk_model(
@@ -1194,14 +1268,15 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI",
             "OpenAI Chat / Responses",
             &[
-                "ChatGPT【企业】propmax",
+                "GPT Ultra Fast",
                 "ChatGPT【企业】pro",
                 "ChatGPTpro",
                 "default",
             ],
             "token",
-            0.6,
-            3.0,
+            10.0,
+            50.0,
+            Some(1.0),
             "",
         ),
         mk_model(
@@ -1209,14 +1284,15 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI",
             "OpenAI Chat / Responses",
             &[
-                "ChatGPT【企业】propmax",
+                "GPT Ultra Fast",
                 "ChatGPT【企业】pro",
                 "ChatGPTpro",
                 "default",
             ],
             "token",
-            0.12,
-            0.6,
+            2.0,
+            10.0,
+            Some(0.20),
             "",
         ),
         mk_model(
@@ -1224,29 +1300,26 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI",
             "OpenAI Chat / Responses",
             &[
-                "ChatGPT【企业】propmax",
+                "GPT Ultra Fast",
                 "ChatGPT【企业】pro",
                 "ChatGPTpro",
                 "default",
             ],
             "token",
-            0.24,
-            1.2,
+            4.0,
+            20.0,
+            Some(0.40),
             "",
         ),
         mk_model(
             "gpt-5.6-terra",
             "OpenAI",
             "OpenAI Chat / Responses",
-            &[
-                "ChatGPT【企业】propmax",
-                "ChatGPT【企业】pro",
-                "ChatGPTpro",
-                "default",
-            ],
+            &["ChatGPT【企业】pro", "ChatGPTpro", "default"],
             "token",
-            0.12,
-            0.72,
+            2.0,
+            12.0,
+            Some(0.20),
             "",
         ),
         // OpenAI Image (6)
@@ -1258,6 +1331,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "per_call",
             0.0635,
             0.0,
+            None,
             "生图",
         ),
         mk_model(
@@ -1268,6 +1342,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "per_call",
             0.0635,
             0.0,
+            None,
             "生图",
         ),
         mk_model(
@@ -1278,6 +1353,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "per_call",
             0.0635,
             0.0,
+            None,
             "生图",
         ),
         mk_model(
@@ -1288,6 +1364,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "per_call",
             0.0635,
             0.0,
+            None,
             "生图",
         ),
         mk_model(
@@ -1296,8 +1373,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI Images",
             &["GPT生图", "default"],
             "per_call",
-            0.0803,
+            0.08025,
             0.0,
+            None,
             "生图",
         ),
         mk_model(
@@ -1308,9 +1386,10 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "per_call",
             0.0635,
             0.0,
+            None,
             "生图",
         ),
-        // DeepSeek (2)
+        // DeepSeek (3)
         mk_model(
             "deepseek-v4.1-flash",
             "DeepSeek",
@@ -1325,27 +1404,33 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
                 "deepseek低速高并发不限量科研卡专属",
                 "default",
             ],
-            "group",
-            0.0,
-            0.0,
+            "token",
+            2.0,
+            8.0,
+            Some(0.04),
             "高速",
         ),
         mk_model(
             "deepseek-v4-pro",
             "DeepSeek",
             "OpenAI Chat",
-            &[
-                "deepseek",
-                "deepseek科研",
-                "deepseek官key",
-                "deepseek不限量卡专属",
-                "deepseek不限量科研卡专属",
-                "default",
-            ],
+            &["deepseek官key", "default"],
             "token",
-            1.08,
-            3.24,
+            9.0,
+            27.0,
+            Some(0.30),
             "推理",
+        ),
+        mk_model(
+            "deepseek-v4.1-flash-abliterated",
+            "DeepSeek",
+            "OpenAI Chat",
+            &["0审查deepseek", "default"],
+            "token",
+            1.32,
+            5.4,
+            Some(0.72),
+            "无审查",
         ),
         // Zhipu GLM (3)
         mk_model(
@@ -1354,8 +1439,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI Chat",
             &["GLM", "default"],
             "token",
-            0.96,
-            3.36,
+            8.0,
+            28.0,
+            Some(2.0),
             "国模",
         ),
         mk_model(
@@ -1364,8 +1450,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI Chat",
             &["GLM", "default"],
             "token",
-            0.96,
-            3.36,
+            8.0,
+            28.0,
+            Some(2.0),
             "",
         ),
         mk_model(
@@ -1374,8 +1461,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI Chat",
             &["GLM", "default"],
             "token",
-            0.096,
-            0.336,
+            0.8,
+            2.8,
+            Some(0.23),
             "超值",
         ),
         // Moonshot Kimi (2)
@@ -1385,8 +1473,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI Chat",
             &["高稳kimi-k3", "default"],
             "token",
-            1.04,
-            5.44,
+            13.0,
+            68.0,
+            Some(1.30),
             "新",
         ),
         mk_model(
@@ -1395,8 +1484,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI Chat",
             &["高稳kimi-k3", "default"],
             "token",
-            1.6,
-            8.0,
+            20.0,
+            100.0,
+            Some(2.0),
             "高稳",
         ),
         // MiniMax (2)
@@ -1406,8 +1496,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI / Anthropic",
             &["MiniMax官key无限制", "default"],
             "token",
-            0.6,
-            2.4,
+            5.0,
+            20.0,
+            Some(0.30),
             "科研",
         ),
         mk_model(
@@ -1416,8 +1507,9 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "OpenAI / Anthropic",
             &["MiniMax官key无限制", "default"],
             "token",
-            0.6,
-            2.4,
+            5.0,
+            20.0,
+            None,
             "",
         ),
         // Zhudong (1)
@@ -1429,6 +1521,7 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "per_call",
             0.005,
             0.0,
+            None,
             "科研",
         ),
     ]
@@ -1769,16 +1862,38 @@ mod tests {
         assert!(!default_status.turnstile_check);
         assert_eq!(default_status.top_up_link, "https://zdai.xyz/console/topup");
         assert_eq!(default_status.server_address, "https://zdai.xyz");
+        assert_eq!(
+            default_status.docs_link,
+            "https://zdai.xyz/docs?page=quick-start"
+        );
+        assert_eq!(default_status.qq_group, DEFAULT_QQ_GROUP);
+
+        // Legacy ZhudongSiteStatus JSON without docsLink/qqGroup deserializes with defaults
+        let legacy_status: ZhudongSiteStatus = serde_json::from_str(
+            r#"{"systemName":"诛冬API","version":"1.0","emailVerification":true,"turnstileCheck":false,"quotaPerUnit":500000,"displayInCurrency":true,"enableOnlineTopup":true,"topUpLink":"https://zdai.xyz/console/topup","serverAddress":"https://zdai.xyz"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_status.docs_link,
+            "https://zdai.xyz/docs?page=quick-start"
+        );
+        assert_eq!(legacy_status.qq_group, "685293105");
     }
 
     #[test]
-    fn fallback_pricing_has_18_groups_and_38_models() {
+    fn fallback_pricing_has_19_groups_and_40_models() {
         let snapshot = fallback_pricing_snapshot();
         assert_eq!(snapshot.source, "fallback");
-        assert_eq!(snapshot.groups.len(), 18);
-        assert_eq!(snapshot.models.len(), 38);
+        assert_eq!(snapshot.groups.len(), 19);
+        assert_eq!(snapshot.models.len(), 40);
         assert!(snapshot.groups.iter().any(|g| g.name == "deepseek"));
         assert!(snapshot.groups.iter().any(|g| g.name == "deepseek科研"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "0审查deepseek"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "GPT Ultra Fast"));
+        assert!(!snapshot
+            .groups
+            .iter()
+            .any(|g| g.name == "ChatGPT【企业】propmax"));
         assert!(snapshot
             .groups
             .iter()
@@ -1795,7 +1910,31 @@ mod tests {
             .any(|g| g.name == "Claude Code官方纯血max"));
         assert!(!snapshot.groups.iter().any(|g| g.name == "ChatGPT【特惠】"));
 
+        let ds_official = snapshot
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek官key")
+            .unwrap();
+        assert!((ds_official.ratio - 0.70).abs() < 1e-6);
+        assert_eq!(ds_official.ratio_label, "0.70x 高峰 / 0.35x 低谷");
+
+        for card_name in [
+            "deepseek不限量科研卡专属",
+            "deepseek不限量卡专属",
+            "deepseek低速高并发不限量科研卡专属",
+            "deepseek低速高并发不限量卡专属",
+        ] {
+            let g = snapshot
+                .groups
+                .iter()
+                .find(|g| g.name == card_name)
+                .unwrap();
+            assert!((g.ratio - 0.0).abs() < 1e-6, "{card_name}");
+            assert_eq!(g.ratio_label, "套餐计费", "{card_name}");
+        }
+
         assert!(snapshot.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
+        assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.3-astra"));
         assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.2-astra"));
         assert!(snapshot.models.iter().any(|m| m.id == "MiniMax-M4"));
         assert!(snapshot.models.iter().any(|m| m.id == "sn-minimax-m4"));
@@ -1806,24 +1945,35 @@ mod tests {
             .iter()
             .find(|m| m.id == "deepseek-v4-pro")
             .unwrap();
-        assert!(ds_pro.groups.iter().any(|g| g == "deepseek"));
-        assert!(ds_pro.groups.iter().any(|g| g == "deepseek科研"));
-        assert!(ds_pro.groups.iter().any(|g| g == "deepseek官key"));
-        assert!(ds_pro.groups.iter().any(|g| g == "deepseek不限量卡专属"));
-        assert!(ds_pro
-            .groups
-            .iter()
-            .any(|g| g == "deepseek不限量科研卡专属"));
-        assert!(ds_pro.groups.iter().any(|g| g == "default"));
+        assert_eq!(ds_pro.groups, ["deepseek官key", "default"]);
+        assert_eq!(ds_pro.billing_type, "token");
+        assert!((ds_pro.input_price_cny - 9.0).abs() < 1e-6);
+        assert!((ds_pro.output_price_cny - 27.0).abs() < 1e-6);
+        assert_eq!(ds_pro.cache_read_price_cny, Some(0.30));
 
         let ds_flash = snapshot
             .models
             .iter()
             .find(|m| m.id == "deepseek-v4.1-flash")
             .unwrap();
+        assert_eq!(ds_flash.billing_type, "token");
+        assert!((ds_flash.input_price_cny - 2.0).abs() < 1e-6);
+        assert!((ds_flash.output_price_cny - 8.0).abs() < 1e-6);
+        assert_eq!(ds_flash.cache_read_price_cny, Some(0.04));
         assert!(ds_flash.groups.iter().any(|g| g == "deepseek"));
         assert!(ds_flash.groups.iter().any(|g| g == "deepseek科研"));
         assert!(ds_flash.groups.iter().any(|g| g == "deepseek官key"));
+
+        let ds_ablit = snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4.1-flash-abliterated")
+            .unwrap();
+        assert_eq!(ds_ablit.groups, ["0审查deepseek", "default"]);
+        assert_eq!(ds_ablit.billing_type, "token");
+        assert!((ds_ablit.input_price_cny - 1.32).abs() < 1e-6);
+        assert!((ds_ablit.output_price_cny - 5.4).abs() < 1e-6);
+        assert_eq!(ds_ablit.cache_read_price_cny, Some(0.72));
 
         let zhudong = snapshot.models.iter().find(|m| m.id == "诛冬").unwrap();
         assert_eq!(zhudong.groups, ["诛冬重型科研"]);
@@ -1973,6 +2123,16 @@ mod tests {
         assert_eq!(serialized["periodCny"], serde_json::json!(12.5));
         assert_eq!(serialized["periodTokens"], serde_json::json!(45_000));
         assert_eq!(serialized["isPeriodAggregate"], serde_json::json!(true));
+
+        // Legacy ZhudongLogItem payload without cache fields deserializes cleanly
+        let legacy_item: ZhudongLogItem = serde_json::from_str(
+            r#"{"id":1,"createdAt":1733300000,"logType":2,"modelName":"gpt-5.4","tokenName":"main","group":"default","promptTokens":1000,"completionTokens":200,"quota":500,"costCny":0.001,"useTime":2,"isStream":true,"content":""}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_item.cache_read_tokens, 0);
+        assert_eq!(legacy_item.cache_creation_tokens, 0);
+        assert_eq!(legacy_item.total_input_tokens, 0);
+        assert_eq!(legacy_item.cache_hit_rate, None);
     }
 
     #[test]
