@@ -8,9 +8,15 @@ import {
 } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
 import {
+  isJwtAuthMode,
+  isModelPlazaAuthMode,
   zhudongApi,
-  type AccessTokenLoginInput,
   type ApiKeyLoginInput,
+  type PasswordLoginInput,
+  type PersonalApiKeyLoginInput,
+  type Sub2CreatePaymentOrderInput,
+  type Sub2UsageSnapshotQuery,
+  type TwoFactorLoginInput,
   type ZhudongCreateTokenInput,
   type ZhudongDesktopInstallerAppId,
   type ZhudongInjectRequest,
@@ -19,6 +25,8 @@ import {
   type ZhudongLogsQuery,
   type ZhudongSessionSnapshot,
   type ZhudongSiteProbeResult,
+  type ZhudongTokenListQuery,
+  type ZhudongUpdateTokenInput,
 } from "@/lib/api/zhudong";
 import type { AppId } from "@/lib/api/types";
 import { providersApi } from "@/lib/api/providers";
@@ -30,12 +38,68 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 export const zhudongKeys = {
   all: ["zhudong"] as const,
   session: ["zhudong", "session"] as const,
+  publicSettings: (baseUrl?: string) =>
+    ["zhudong", "publicSettings", baseUrl ?? "default"] as const,
+  publicSettingsRoot: ["zhudong", "publicSettings"] as const,
   siteStatus: (baseUrl?: string) =>
     ["zhudong", "siteStatus", baseUrl ?? "default"] as const,
   siteStatusRoot: ["zhudong", "siteStatus"] as const,
-  tokens: (page: number, size: number) =>
-    ["zhudong", "tokens", page, size] as const,
+  statusMeta: (baseUrl?: string) =>
+    ["zhudong", "statusMeta", baseUrl ?? "default"] as const,
+  statusMetaRoot: ["zhudong", "statusMeta"] as const,
+  channelMonitor: (baseUrl?: string) =>
+    ["zhudong", "channelMonitor", baseUrl ?? "default"] as const,
+  channelMonitorRoot: ["zhudong", "channelMonitor"] as const,
+  vendorStatus: (baseUrl?: string) =>
+    ["zhudong", "vendorStatus", baseUrl ?? "default"] as const,
+  vendorStatusRoot: ["zhudong", "vendorStatus"] as const,
+  availableGroups: ["zhudong", "availableGroups"] as const,
+  modelPlaza: ["zhudong", "modelPlaza"] as const,
+  pricing: ["zhudong", "pricing"] as const,
+  personalApiKeyInfo: ["zhudong", "personalApiKeyInfo"] as const,
+  tokens: (params?: ZhudongTokenListQuery) =>
+    [
+      "zhudong",
+      "tokens",
+      {
+        page: Math.max(1, params?.page ?? 1),
+        size: params?.size ?? 100,
+        search: params?.search?.trim() || null,
+        status: params?.status?.trim() || null,
+        groupId:
+          typeof params?.groupId === "number" && params.groupId > 0
+            ? params.groupId
+            : null,
+      },
+    ] as const,
   tokensRoot: ["zhudong", "tokens"] as const,
+  verificationFactors: ["zhudong", "verificationFactors"] as const,
+  tokenModelLimits: (id: number) =>
+    ["zhudong", "tokenModelLimits", id] as const,
+  keyRotationGate: ["zhudong", "keyRotationGate"] as const,
+  boosts: ["zhudong", "boosts"] as const,
+  plans: ["zhudong", "plans"] as const,
+  subscriptions: ["zhudong", "subscriptions"] as const,
+  paymentConfig: ["zhudong", "paymentConfig"] as const,
+  paymentOrders: (page: number, pageSize: number) =>
+    ["zhudong", "paymentOrders", page, pageSize] as const,
+  paymentOrdersRoot: ["zhudong", "paymentOrders"] as const,
+  paymentOrder: (orderId: number) =>
+    ["zhudong", "paymentOrder", orderId] as const,
+  redeemHistory: (page: number, pageSize: number, redeemType?: string) =>
+    ["zhudong", "redeemHistory", page, pageSize, redeemType || "all"] as const,
+  redeemHistoryRoot: ["zhudong", "redeemHistory"] as const,
+  usageSnapshot: (params?: Sub2UsageSnapshotQuery) =>
+    [
+      "zhudong",
+      "usageSnapshot",
+      {
+        startDate: params?.startDate?.trim() || null,
+        endDate: params?.endDate?.trim() || null,
+        timezone: params?.timezone?.trim() || null,
+      },
+    ] as const,
+  usageSnapshotRoot: ["zhudong", "usageSnapshot"] as const,
   logs: (input?: ZhudongLogsQuery) =>
     [
       "zhudong",
@@ -45,6 +109,14 @@ export const zhudongKeys = {
         pageSize: input?.pageSize ?? null,
         modelName: input?.modelName?.trim() || null,
         tokenName: input?.tokenName?.trim() || null,
+        apiKeyId:
+          typeof input?.apiKeyId === "number" && input.apiKeyId > 0
+            ? input.apiKeyId
+            : null,
+        groupId:
+          typeof input?.groupId === "number" && input.groupId > 0
+            ? input.groupId
+            : null,
         startTimestamp:
           typeof input?.startTimestamp === "number" && input.startTimestamp > 0
             ? Math.floor(input.startTimestamp)
@@ -53,10 +125,12 @@ export const zhudongKeys = {
           typeof input?.endTimestamp === "number" && input.endTimestamp > 0
             ? Math.floor(input.endTimestamp)
             : null,
+        startDate: input?.startDate?.trim() || null,
+        endDate: input?.endDate?.trim() || null,
+        timezone: input?.timezone?.trim() || null,
       },
     ] as const,
   logsRoot: ["zhudong", "logs"] as const,
-  pricing: ["zhudong", "pricing"] as const,
   quickKeyBilling: ["zhudong", "quickKeyBilling"] as const,
   syncStatus: (apps?: AppId[]) =>
     ["zhudong", "syncStatus", apps ? apps.join(",") : "all"] as const,
@@ -68,7 +142,19 @@ async function clearZhudongAccountCaches(queryClient: QueryClient) {
   await queryClient.cancelQueries({ queryKey: zhudongKeys.all });
   queryClient.removeQueries({ queryKey: zhudongKeys.tokensRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.logsRoot });
+  queryClient.removeQueries({ queryKey: zhudongKeys.usageSnapshotRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.quickKeyBilling });
+  queryClient.removeQueries({ queryKey: zhudongKeys.modelPlaza });
+  queryClient.removeQueries({ queryKey: zhudongKeys.availableGroups });
+  queryClient.removeQueries({ queryKey: zhudongKeys.verificationFactors });
+  queryClient.removeQueries({ queryKey: zhudongKeys.keyRotationGate });
+  queryClient.removeQueries({ queryKey: zhudongKeys.personalApiKeyInfo });
+  queryClient.removeQueries({ queryKey: zhudongKeys.boosts });
+  queryClient.removeQueries({ queryKey: zhudongKeys.plans });
+  queryClient.removeQueries({ queryKey: zhudongKeys.subscriptions });
+  queryClient.removeQueries({ queryKey: zhudongKeys.paymentConfig });
+  queryClient.removeQueries({ queryKey: zhudongKeys.paymentOrdersRoot });
+  queryClient.removeQueries({ queryKey: zhudongKeys.redeemHistoryRoot });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.syncStatusRoot });
 }
@@ -109,6 +195,7 @@ function getSessionAccountFingerprint(
     snapshot.baseUrl ?? "",
     snapshot.user?.id ?? "",
     snapshot.quickApiKeyMasked ?? "",
+    snapshot.personalApiKeyPrefix ?? "",
   ].join("|");
 }
 
@@ -118,19 +205,67 @@ function getSessionSnapshotFingerprint(
   if (!snapshot) return "none";
   return [
     getSessionAccountFingerprint(snapshot),
-    snapshot.quotaPerUnit ?? "",
-    snapshot.user?.quota ?? "",
-    snapshot.user?.usedQuota ?? "",
+    snapshot.user?.balance ?? "",
     snapshot.user?.quotaCny ?? "",
     snapshot.user?.usedQuotaCny ?? "",
+    snapshot.user?.totalRecharged ?? "",
+    snapshot.user?.concurrency ?? "",
     snapshot.user?.username ?? "",
     snapshot.user?.displayName ?? "",
     snapshot.user?.group ?? "",
     snapshot.quickKeyGroup ?? "",
     snapshot.quickKeyLabel ?? "",
+    snapshot.allowApiKeyWrite ? "1" : "0",
+    snapshot.legacyPatDeprecated ? "1" : "0",
     snapshot.lastSyncedAt ?? "",
     snapshot.autoSyncEnabled ? "1" : "0",
   ].join("|");
+}
+
+function invalidateQueriesForSession(
+  queryClient: QueryClient,
+  snapshot: ZhudongSessionSnapshot,
+) {
+  if (!snapshot.authenticated) return;
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.syncStatusRoot });
+
+  if (snapshot.authMode === "api_key") {
+    void queryClient.invalidateQueries({
+      queryKey: zhudongKeys.quickKeyBilling,
+    });
+    void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
+    return;
+  }
+
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.usageSnapshotRoot,
+  });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.subscriptions });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.availableGroups });
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.redeemHistoryRoot,
+  });
+
+  if (isModelPlazaAuthMode(snapshot.authMode)) {
+    void queryClient.invalidateQueries({ queryKey: zhudongKeys.modelPlaza });
+  }
+  if (isJwtAuthMode(snapshot.authMode)) {
+    void queryClient.invalidateQueries({
+      queryKey: zhudongKeys.verificationFactors,
+    });
+    void queryClient.invalidateQueries({
+      queryKey: zhudongKeys.personalApiKeyInfo,
+    });
+    void queryClient.invalidateQueries({ queryKey: zhudongKeys.paymentConfig });
+    void queryClient.invalidateQueries({
+      queryKey: zhudongKeys.keyRotationGate,
+    });
+  }
 }
 
 async function applyZhudongSessionSnapshot(
@@ -188,24 +323,20 @@ async function applyZhudongSessionSnapshot(
         void queryClient.invalidateQueries({
           queryKey: zhudongKeys.siteStatusRoot,
         });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.publicSettingsRoot,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.statusMetaRoot,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.channelMonitorRoot,
+        });
       }
       if (snapshot) {
         queryClient.setQueryData(zhudongKeys.session, snapshot);
         state.lastSnapshotKey = nextSnapshotKey;
-        if (snapshot.authenticated) {
-          void queryClient.invalidateQueries({
-            queryKey: zhudongKeys.tokensRoot,
-          });
-          if (snapshot.authMode === "api_key") {
-            void queryClient.invalidateQueries({
-              queryKey: zhudongKeys.quickKeyBilling,
-            });
-          } else {
-            void queryClient.invalidateQueries({
-              queryKey: zhudongKeys.logsRoot,
-            });
-          }
-        }
+        invalidateQueriesForSession(queryClient, snapshot);
       } else {
         state.lastSnapshotKey = null;
         void queryClient.invalidateQueries({
@@ -230,30 +361,12 @@ async function applyZhudongSessionSnapshot(
   state.pendingPromise = null;
   state.lastSnapshotKey = nextSnapshotKey;
   queryClient.setQueryData(zhudongKeys.session, snapshot);
-  void queryClient.invalidateQueries({
-    queryKey: zhudongKeys.tokensRoot,
-  });
-  if (snapshot.authMode === "api_key") {
-    void queryClient.invalidateQueries({
-      queryKey: zhudongKeys.quickKeyBilling,
-    });
-  } else {
-    void queryClient.invalidateQueries({
-      queryKey: zhudongKeys.logsRoot,
-    });
-  }
-  void queryClient.invalidateQueries({
-    queryKey: zhudongKeys.pricing,
-  });
-  void queryClient.invalidateQueries({
-    queryKey: zhudongKeys.syncStatusRoot,
-  });
+  invalidateQueriesForSession(queryClient, snapshot);
 }
 
 /**
  * Subscribe to Rust backend Tauri events ("zhudong-auth-changed" and "zhudong-synced")
- * so React Query caches refresh immediately when the web login window completes
- * or any provider injection finishes.
+ * so React Query caches stay synchronized with native auth transitions and app syncs.
  */
 export function useZhudongEvents() {
   const queryClient = useQueryClient();
@@ -320,7 +433,7 @@ function isWindowActive(): boolean {
 
 /**
  * 窗口回焦自动刷新关键缓存，并在已登录且开启自动同步时以节流方式静默刷新账户余额与会话：
- * - 窗口回焦（>=15s 节流）：刷新令牌、实时定价、应用同步状态、桌面客户端检测、单 Key 额度、站内日志；
+ * - 窗口回焦（>=15s 节流）：按当前登录态刷新令牌、定价/峰谷元数据、并发与订阅、应用同步状态、桌面客户端检测、单 Key 额度；
  * - 启动首次（lastSyncedAt 缺失或 >45s）、回焦（>=60s 节流）及活跃期每 3 分钟静默调用 refreshProfile，
  *   通过 in-flight 互斥锁避免堆积，且静默吞掉网络异常以免打扰用户。
  */
@@ -408,25 +521,42 @@ export function useZhudongAutoSync(
   useEffect(() => {
     return subscribeWindowFocus(() => {
       const now = Date.now();
+      const current = sessionRef.current;
       if (
         now - lastFocusInvalidateAtRef.current >=
         FOCUS_INVALIDATE_THROTTLE_MS
       ) {
         lastFocusInvalidateAtRef.current = now;
-        void queryClient.invalidateQueries({
-          queryKey: zhudongKeys.tokensRoot,
-        });
         void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.statusMetaRoot,
+        });
         void queryClient.invalidateQueries({
           queryKey: zhudongKeys.syncStatusRoot,
         });
         void queryClient.invalidateQueries({
           queryKey: zhudongKeys.desktopClients,
         });
-        void queryClient.invalidateQueries({
-          queryKey: zhudongKeys.quickKeyBilling,
-        });
-        void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
+        if (current?.authenticated) {
+          void queryClient.invalidateQueries({
+            queryKey: zhudongKeys.tokensRoot,
+          });
+          if (current.authMode === "api_key") {
+            void queryClient.invalidateQueries({
+              queryKey: zhudongKeys.quickKeyBilling,
+            });
+          } else {
+            void queryClient.invalidateQueries({
+              queryKey: zhudongKeys.boosts,
+            });
+            void queryClient.invalidateQueries({
+              queryKey: zhudongKeys.subscriptions,
+            });
+            void queryClient.invalidateQueries({
+              queryKey: zhudongKeys.usageSnapshotRoot,
+            });
+          }
+        }
       }
       void runSilentProfileRefresh(FOCUS_PROFILE_THROTTLE_MS);
     });
@@ -442,6 +572,8 @@ export function useZhudongAutoSync(
     return () => window.clearInterval(timer);
   }, [accountKey, runSilentProfileRefresh]);
 }
+
+// === Core Session & Public Queries ===
 
 export function useZhudongSession() {
   return useQuery({
@@ -478,43 +610,54 @@ export function useZhudongSiteStatus(baseUrl?: string, enabled = true) {
   });
 }
 
-export function useZhudongTokens(options?: {
-  page?: number;
-  size?: number;
-  enabled?: boolean;
-}) {
-  // Standardized 1-based page index matching Rust zhudong_list_tokens (page.max(1))
-  const page = Math.max(1, options?.page ?? 1);
-  const size = options?.size ?? 100;
+export function useZhudongStatusMeta(baseUrl?: string, enabled = true) {
   return useQuery({
-    queryKey: zhudongKeys.tokens(page, size),
-    queryFn: () => zhudongApi.listTokens(page, size),
-    enabled: options?.enabled ?? true,
+    queryKey: zhudongKeys.statusMeta(baseUrl),
+    queryFn: () => zhudongApi.getStatusMeta(baseUrl),
+    enabled,
     staleTime: 30_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongChannelMonitor(baseUrl?: string, enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.channelMonitor(baseUrl),
+    queryFn: () => zhudongApi.getChannelMonitorSnapshot(baseUrl),
+    enabled,
+    staleTime: 60_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongAvailableGroups(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.availableGroups,
+    queryFn: () => zhudongApi.listAvailableGroups(),
+    enabled,
+    staleTime: 60_000,
     retry: 1,
   });
 }
 
-export function useZhudongLogs(input?: ZhudongLogsQuery, enabled = true) {
-  const normalizedInput: ZhudongLogsQuery = {
-    page: Math.max(1, input?.page ?? 1),
-    ...(input?.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
-    ...(input?.modelName?.trim() ? { modelName: input.modelName.trim() } : {}),
-    ...(input?.tokenName?.trim() ? { tokenName: input.tokenName.trim() } : {}),
-    ...(typeof input?.startTimestamp === "number" && input.startTimestamp > 0
-      ? { startTimestamp: Math.floor(input.startTimestamp) }
-      : {}),
-    ...(typeof input?.endTimestamp === "number" && input.endTimestamp > 0
-      ? { endTimestamp: Math.floor(input.endTimestamp) }
-      : {}),
-  };
+/**
+ * Strictly gated on JWT or `uak_` (`personal_api_key`) auth.
+ * Never fires anonymously or in `sk-` mode, and never retries 401.
+ */
+export function useZhudongModelPlaza(
+  session: ZhudongSessionSnapshot | null | undefined,
+  enabled = true,
+) {
+  const canQuery =
+    enabled &&
+    Boolean(session?.authenticated) &&
+    isModelPlazaAuthMode(session?.authMode);
   return useQuery({
-    queryKey: zhudongKeys.logs(normalizedInput),
-    queryFn: () => zhudongApi.fetchLogs(normalizedInput),
-    enabled,
-    placeholderData: keepPreviousData,
-    staleTime: 15_000,
-    retry: 1,
+    queryKey: zhudongKeys.modelPlaza,
+    queryFn: () => zhudongApi.fetchModelPlaza(),
+    enabled: canQuery,
+    staleTime: 60_000,
+    retry: 0,
   });
 }
 
@@ -525,6 +668,156 @@ export function useZhudongPricing(enabled = true) {
     enabled,
     staleTime: 60_000,
     retry: 1,
+  });
+}
+
+// === API Keys Queries ===
+
+export function useZhudongTokens(
+  options?: ZhudongTokenListQuery & { enabled?: boolean },
+) {
+  const queryParams: ZhudongTokenListQuery = {
+    page: Math.max(1, options?.page ?? 1),
+    size: options?.size ?? 100,
+    ...(options?.search?.trim() ? { search: options.search.trim() } : {}),
+    ...(options?.status?.trim() ? { status: options.status.trim() } : {}),
+    ...(typeof options?.groupId === "number" && options.groupId > 0
+      ? { groupId: options.groupId }
+      : {}),
+  };
+  return useQuery({
+    queryKey: zhudongKeys.tokens(queryParams),
+    queryFn: () => zhudongApi.listTokens(queryParams),
+    enabled: options?.enabled ?? true,
+    staleTime: 30_000,
+    retry: 1,
+  });
+}
+
+export function useZhudongVerificationFactors(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.verificationFactors,
+    queryFn: () => zhudongApi.getVerificationFactors(),
+    enabled,
+    staleTime: 60_000,
+    retry: 0,
+  });
+}
+
+// === Wallet, Boosts, Plans, Subscriptions, Payment & Redeem Queries ===
+
+export function useZhudongBoosts(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.boosts,
+    queryFn: () => zhudongApi.getBoosts(),
+    enabled,
+    staleTime: 30_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongPlans(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.plans,
+    queryFn: () => zhudongApi.listPlans(),
+    enabled,
+    staleTime: 60_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongSubscriptions(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.subscriptions,
+    queryFn: () => zhudongApi.listSubscriptions(),
+    enabled,
+    staleTime: 30_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongPaymentConfig(enabled = true) {
+  return useQuery({
+    queryKey: zhudongKeys.paymentConfig,
+    queryFn: () => zhudongApi.getPaymentConfig(),
+    enabled,
+    staleTime: 60_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongRedeemHistory(options?: {
+  page?: number;
+  pageSize?: number;
+  redeemType?: string;
+  enabled?: boolean;
+}) {
+  const page = Math.max(1, options?.page ?? 1);
+  const pageSize = options?.pageSize ?? 20;
+  const redeemType = options?.redeemType?.trim() || undefined;
+  return useQuery({
+    queryKey: zhudongKeys.redeemHistory(page, pageSize, redeemType),
+    queryFn: () => zhudongApi.getRedeemHistory(page, pageSize, redeemType),
+    enabled: options?.enabled ?? true,
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+    retry: 0,
+  });
+}
+
+// === Usage & Quick Key Queries ===
+
+export function useZhudongUsageSnapshot(
+  params?: Sub2UsageSnapshotQuery,
+  enabled = true,
+) {
+  const normalized: Sub2UsageSnapshotQuery = {
+    ...(params?.startDate?.trim()
+      ? { startDate: params.startDate.trim() }
+      : {}),
+    ...(params?.endDate?.trim() ? { endDate: params.endDate.trim() } : {}),
+    ...(params?.timezone?.trim() ? { timezone: params.timezone.trim() } : {}),
+  };
+  return useQuery({
+    queryKey: zhudongKeys.usageSnapshot(normalized),
+    queryFn: () => zhudongApi.fetchUsageSnapshot(normalized),
+    enabled,
+    placeholderData: keepPreviousData,
+    // Matches Sub2API snapshot-v2 45s backend cache to avoid Heavy rate limit bursts
+    staleTime: 45_000,
+    retry: 0,
+  });
+}
+
+export function useZhudongLogs(input?: ZhudongLogsQuery, enabled = true) {
+  const normalizedInput: ZhudongLogsQuery = {
+    page: Math.max(1, input?.page ?? 1),
+    ...(input?.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+    ...(input?.modelName?.trim() ? { modelName: input.modelName.trim() } : {}),
+    ...(input?.tokenName?.trim() ? { tokenName: input.tokenName.trim() } : {}),
+    ...(typeof input?.apiKeyId === "number" && input.apiKeyId > 0
+      ? { apiKeyId: input.apiKeyId }
+      : {}),
+    ...(typeof input?.groupId === "number" && input.groupId > 0
+      ? { groupId: input.groupId }
+      : {}),
+    ...(typeof input?.startTimestamp === "number" && input.startTimestamp > 0
+      ? { startTimestamp: Math.floor(input.startTimestamp) }
+      : {}),
+    ...(typeof input?.endTimestamp === "number" && input.endTimestamp > 0
+      ? { endTimestamp: Math.floor(input.endTimestamp) }
+      : {}),
+    ...(input?.startDate?.trim() ? { startDate: input.startDate.trim() } : {}),
+    ...(input?.endDate?.trim() ? { endDate: input.endDate.trim() } : {}),
+    ...(input?.timezone?.trim() ? { timezone: input.timezone.trim() } : {}),
+  };
+  return useQuery({
+    queryKey: zhudongKeys.logs(normalizedInput),
+    queryFn: () => zhudongApi.fetchLogs(normalizedInput),
+    enabled,
+    placeholderData: keepPreviousData,
+    staleTime: 15_000,
+    retry: 0,
   });
 }
 
@@ -557,18 +850,41 @@ export function useZhudongDesktopClients(enabled = true) {
   });
 }
 
-export function useZhudongOpenLoginWindow() {
-  return useMutation({
-    mutationFn: (path?: string) => zhudongApi.openLoginWindow(path),
-  });
-}
+// === Auth Mutations ===
 
-export function useZhudongLoginWithAccessToken() {
+export function useZhudongLoginWithPassword() {
   const queryClient = useQueryClient();
   return useMutation({
     onMutate: () => ++authMutationSeq,
-    mutationFn: (input: AccessTokenLoginInput) =>
-      zhudongApi.loginWithAccessToken(input),
+    mutationFn: (input: PasswordLoginInput) =>
+      zhudongApi.loginWithPassword(input),
+    onSuccess: async (result, _vars, mutationSeq) => {
+      if (mutationSeq !== authMutationSeq) return;
+      if (!result.requires2fa && result.session) {
+        await applyZhudongSessionSnapshot(queryClient, result.session);
+      }
+    },
+  });
+}
+
+export function useZhudongLoginWith2fa() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    onMutate: () => ++authMutationSeq,
+    mutationFn: (input: TwoFactorLoginInput) => zhudongApi.loginWith2fa(input),
+    onSuccess: async (snapshot, _vars, mutationSeq) => {
+      if (mutationSeq !== authMutationSeq) return;
+      await applyZhudongSessionSnapshot(queryClient, snapshot);
+    },
+  });
+}
+
+export function useZhudongLoginWithPersonalApiKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    onMutate: () => ++authMutationSeq,
+    mutationFn: (input: PersonalApiKeyLoginInput) =>
+      zhudongApi.loginWithPersonalApiKey(input),
     onSuccess: async (snapshot, _vars, mutationSeq) => {
       if (mutationSeq !== authMutationSeq) return;
       await applyZhudongSessionSnapshot(queryClient, snapshot);
@@ -595,9 +911,6 @@ export function useZhudongRefreshProfile() {
     mutationFn: () => zhudongApi.refreshProfile(),
     onSuccess: async (snapshot, _vars, mutationSeq) => {
       if (mutationSeq !== authMutationSeq) return;
-      // Rely on applyZhudongSessionSnapshot fingerprint dedup with the
-      // zhudong-auth-changed event listener so session updates immediately
-      // without double-invalidating tokens / billing / logs.
       await applyZhudongSessionSnapshot(queryClient, snapshot);
     },
   });
@@ -615,6 +928,8 @@ export function useZhudongLogout() {
   });
 }
 
+// === API Keys Mutations ===
+
 export function useZhudongCreateToken() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -622,6 +937,20 @@ export function useZhudongCreateToken() {
       zhudongApi.createToken(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+    },
+  });
+}
+
+export function useZhudongUpdateToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ZhudongUpdateTokenInput) =>
+      zhudongApi.updateToken(input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.keyRotationGate,
+      });
     },
   });
 }
@@ -636,12 +965,110 @@ export function useZhudongDeleteToken() {
   });
 }
 
+export function useZhudongSaveLocalTokenSecret() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { id: number; apiKey: string }) =>
+      zhudongApi.saveLocalTokenSecret(params.id, params.apiKey),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+    },
+  });
+}
+
+export function useZhudongUpdateTokenModelLimits() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { id: number; enabled: boolean; models: string[] }) =>
+      zhudongApi.updateTokenModelLimits(
+        params.id,
+        params.enabled,
+        params.models,
+      ),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.tokenModelLimits(vars.id),
+      });
+    },
+  });
+}
+
 export function useZhudongClearTokenModelLimits() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: number) => zhudongApi.clearTokenModelLimits(id),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.tokenModelLimits(id),
+      });
+    },
+  });
+}
+
+// === Subscriptions, Payment & Redeem Mutations ===
+
+export function useZhudongBalancePaySubscription() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (planId: number) => zhudongApi.balancePaySubscription(planId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.session });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.subscriptions,
+      });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.usageSnapshotRoot,
+      });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
+    },
+  });
+}
+
+export function useZhudongCreatePaymentOrder() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Sub2CreatePaymentOrderInput) =>
+      zhudongApi.createPaymentOrder(input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.paymentOrdersRoot,
+      });
+    },
+  });
+}
+
+export function useZhudongVerifyPaymentOrder() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (outTradeNo: string) =>
+      zhudongApi.verifyPaymentOrder(outTradeNo),
+    onSuccess: (result) => {
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.paymentOrdersRoot,
+      });
+      if (result.status?.toUpperCase() === "COMPLETED") {
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.session });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.subscriptions,
+        });
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+      }
+    },
+  });
+}
+
+export function useZhudongCancelPaymentOrder() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (orderId: number) => zhudongApi.cancelPaymentOrder(orderId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.paymentOrdersRoot,
+      });
     },
   });
 }
@@ -653,6 +1080,13 @@ export function useZhudongRedeemCode() {
     onSuccess: (result) => {
       if (!result.success) return;
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.session });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.redeemHistoryRoot,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.subscriptions,
+      });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
     },
   });
@@ -663,6 +1097,8 @@ export function useZhudongProbeApiKey() {
     mutationFn: (apiKey?: string) => zhudongApi.probeApiKey(apiKey),
   });
 }
+
+// === Bridge & Desktop Mutations ===
 
 export function useZhudongInjectProvider() {
   const queryClient = useQueryClient();

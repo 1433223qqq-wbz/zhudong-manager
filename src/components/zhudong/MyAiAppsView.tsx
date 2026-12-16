@@ -10,10 +10,13 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Edit3,
+  ExternalLink,
   Globe,
   KeyRound,
   Layers,
   Loader2,
+  Lock,
   MessageCircle,
   PlayCircle,
   Plus,
@@ -32,9 +35,14 @@ import type { AppId } from "@/lib/api/types";
 import { providersApi } from "@/lib/api/providers";
 import { settingsApi } from "@/lib/api/settings";
 import {
-  DEFAULT_QUOTA_PER_UNIT,
+  canWriteKeysWithSession,
   formatCny,
+  getAuthModeLabel,
+  isAccountAuthMode,
+  isJwtAuthMode,
+  parseZhudongError,
   zhudongApi,
+  type Sub2KeyVerificationInput,
   type ZhudongAppSyncStatus,
   type ZhudongBridgedProvider,
   type ZhudongDesktopInstallerAppId,
@@ -42,6 +50,7 @@ import {
   type ZhudongToken,
 } from "@/lib/api/zhudong";
 import {
+  buildZhudongSiteUrl,
   deriveCodexCatalogExtraModels,
   getGroupRatioBadge,
   getZhudongConfigAppId,
@@ -52,11 +61,13 @@ import {
   ZHUDONG_QQ_GROUP,
   ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
+  ZHUDONG_SITE_PATHS,
   type ZhudongAppSpec,
   type ZhudongManagedAppId,
 } from "@/config/zhudongCatalog";
 import {
   useZhudongAppsSyncStatus,
+  useZhudongAvailableGroups,
   useZhudongBatchInjectProviders,
   useZhudongClearTokenModelLimits,
   useZhudongCreateToken,
@@ -67,11 +78,16 @@ import {
   useZhudongInjectProvider,
   useZhudongMigrateLegacyProviders,
   useZhudongPricing,
+  useZhudongQuickKeyBilling,
   useZhudongRestartAndOpenApp,
+  useZhudongSaveLocalTokenSecret,
   useZhudongSession,
   useZhudongSiteStatus,
   useZhudongSwitchOfficial,
   useZhudongTokens,
+  useZhudongUpdateToken,
+  useZhudongUpdateTokenModelLimits,
+  useZhudongVerificationFactors,
 } from "@/hooks/useZhudong";
 import { useAppMode } from "@/lib/query/proxy";
 import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
@@ -258,19 +274,54 @@ function deriveApiFormat(appId: AppId, model: string): string {
 }
 
 function isTokenExpired(token: ZhudongToken, nowMs = Date.now()): boolean {
+  if (token.expiresAt) {
+    const expMs = Date.parse(token.expiresAt);
+    if (Number.isFinite(expMs) && expMs <= nowMs) return true;
+  }
   return token.expiredTime > 0 && token.expiredTime * 1000 <= nowMs;
 }
 
 function isTokenDepleted(token: ZhudongToken): boolean {
-  return token.id > 0 && !token.unlimitedQuota && token.remainQuota <= 0;
+  return token.id > 0 && !token.unlimitedQuota && token.remainCny <= 0;
+}
+
+function isTokenActiveStatus(token: ZhudongToken): boolean {
+  return token.status === 1 || token.statusText?.toLowerCase() === "active";
 }
 
 function isTokenUsable(token: ZhudongToken, nowMs = Date.now()): boolean {
   return (
-    token.status === 1 &&
+    isTokenActiveStatus(token) &&
     !isTokenExpired(token, nowMs) &&
     !isTokenDepleted(token)
   );
+}
+
+function isTokenPlaintextAvailable(token: ZhudongToken): boolean {
+  if (token.id <= 0) {
+    return true;
+  }
+  if (token.hasPlaintext) {
+    return true;
+  }
+  const raw = token.key?.trim() ?? "";
+  return (
+    raw.length >= 16 &&
+    !raw.includes("*") &&
+    !raw.includes("•") &&
+    !raw.includes("...")
+  );
+}
+
+function formatExpiryShort(iso: string | null | undefined): string {
+  if (!iso) return "永不过期";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
 }
 
 function deriveClaudeTierModels(
@@ -363,9 +414,13 @@ export function MyAiAppsView({
   const session = sessionQuery.data;
   const isAuthenticated = Boolean(session?.authenticated);
   const isAccountLoggedIn =
-    isAuthenticated &&
-    (session?.authMode === "web_session" ||
-      session?.authMode === "access_token");
+    isAuthenticated && isAccountAuthMode(session?.authMode);
+  const isJwt = isAuthenticated && isJwtAuthMode(session?.authMode);
+  const isPersonalApiKeyMode =
+    isAuthenticated && session?.authMode === "personal_api_key";
+  const isPersonalApiKeyReadOnly =
+    isPersonalApiKeyMode && !session?.allowApiKeyWrite;
+  const canWriteKeys = canWriteKeysWithSession(session);
   const isApiKeyMode = isAuthenticated && session?.authMode === "api_key";
 
   // Standardized 1-based pagination matching Rust zhudong_list_tokens
@@ -374,11 +429,26 @@ export function MyAiAppsView({
     size: 100,
     enabled: isAuthenticated,
   });
+  const availableGroupsQuery = useZhudongAvailableGroups(isAccountLoggedIn);
+  const verificationFactorsQuery = useZhudongVerificationFactors(isJwt);
+  const quickKeyBillingQuery = useZhudongQuickKeyBilling(isApiKeyMode);
   const syncStatusQuery = useZhudongAppsSyncStatus(FLAGSHIP_CONFIG_APP_IDS);
   const pricingQuery = useZhudongPricing(true);
   const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
     /\/+$/,
     "",
+  );
+  const profileUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.profile,
+  );
+  const purchaseUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.purchase,
+  );
+  const keyUsageUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.keyUsage,
   );
   const siteStatusQuery = useZhudongSiteStatus(activeBaseUrl, true);
   const docsUrl =
@@ -387,7 +457,10 @@ export function MyAiAppsView({
     siteStatusQuery.data?.status?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
 
   const createTokenMutation = useZhudongCreateToken();
+  const updateTokenMutation = useZhudongUpdateToken();
   const deleteTokenMutation = useZhudongDeleteToken();
+  const saveLocalSecretMutation = useZhudongSaveLocalTokenSecret();
+  const updateModelLimitsMutation = useZhudongUpdateTokenModelLimits();
   const clearModelLimitsMutation = useZhudongClearTokenModelLimits();
   const injectMutation = useZhudongInjectProvider();
   const batchInjectMutation = useZhudongBatchInjectProviders();
@@ -424,9 +497,46 @@ export function MyAiAppsView({
   const [newTokenGroup, setNewTokenGroup] = useState<string>(
     selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name,
   );
+  const [newTokenExtraGroupIds, setNewTokenExtraGroupIds] = useState<number[]>(
+    [],
+  );
   const [newTokenUnlimited, setNewTokenUnlimited] = useState(true);
   const [newTokenBudgetCny, setNewTokenBudgetCny] = useState("20");
+  const [newTokenExpiresDays, setNewTokenExpiresDays] = useState("0");
   const [injectAfterCreate, setInjectAfterCreate] = useState(true);
+  const [createVerifyMethod, setCreateVerifyMethod] = useState<
+    "password" | "totp"
+  >("password");
+  const [createVerifySecret, setCreateVerifySecret] = useState("");
+
+  // Save local plaintext modal state (Action ① for remote hashed keys)
+  const [saveSecretTarget, setSaveSecretTarget] = useState<ZhudongToken | null>(
+    null,
+  );
+  const [saveSecretInput, setSaveSecretInput] = useState("");
+
+  // Rotate key modal state (Action ② for remote hashed keys & key rotation)
+  const [rotateTarget, setRotateTarget] = useState<ZhudongToken | null>(null);
+  const [rotateVerifyMethod, setRotateVerifyMethod] = useState<
+    "password" | "totp"
+  >("password");
+  const [rotateVerifySecret, setRotateVerifySecret] = useState("");
+
+  // Edit key & model limits modal state
+  const [editTarget, setEditTarget] = useState<ZhudongToken | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editGroup, setEditGroup] = useState("");
+  const [editActive, setEditActive] = useState(true);
+  const [editUnlimited, setEditUnlimited] = useState(true);
+  const [editBudgetCny, setEditBudgetCny] = useState("20");
+  const [editExpiresDays, setEditExpiresDays] = useState("");
+  const [editModelLimitsEnabled, setEditModelLimitsEnabled] = useState(false);
+  const [editModelLimitsText, setEditModelLimitsText] = useState("");
+
+  // Inline 403 write-permission hint for uak_ users
+  const [writeForbiddenNotice, setWriteForbiddenNotice] = useState<
+    string | null
+  >(null);
 
   // Batch inject modal state
   const [batchOpen, setBatchOpen] = useState(false);
@@ -457,6 +567,9 @@ export function MyAiAppsView({
   const userTouchedProxyAppsRef = useRef<Set<AppId>>(new Set());
   const deletingRef = useRef(false);
   const createSubmittingRef = useRef(false);
+  const editSubmittingRef = useRef(false);
+  const rotateSubmittingRef = useRef(false);
+  const saveSecretSubmittingRef = useRef(false);
   const quickCreatingRef = useRef(false);
   const batchSubmittingRef = useRef(false);
   const injectingKeysRef = useRef<Set<string>>(new Set());
@@ -468,6 +581,13 @@ export function MyAiAppsView({
   useEffect(() => {
     setSelectedModels({});
     setDeleteTarget(null);
+    setSaveSecretTarget(null);
+    setSaveSecretInput("");
+    setRotateTarget(null);
+    setRotateVerifySecret("");
+    setEditTarget(null);
+    setCreateVerifySecret("");
+    setWriteForbiddenNotice(null);
     setBatchTokenByApp({});
     userTouchedProxyAppsRef.current.clear();
   }, [
@@ -477,7 +597,27 @@ export function MyAiAppsView({
     session?.quickApiKeyMasked,
   ]);
 
-  const quotaPerUnit = session?.quotaPerUnit ?? DEFAULT_QUOTA_PER_UNIT;
+  const verificationFactors = verificationFactorsQuery.data;
+  const requiresKeyVerification = Boolean(
+    isJwt &&
+      !verificationFactors?.bypassedByApiKey &&
+      (verificationFactors?.required ??
+        siteStatusQuery.data?.status?.publicSettings
+          ?.apiKeyCreateVerificationEnabled ??
+        false),
+  );
+  const verifySupportsPassword = verificationFactors?.passwordEnabled !== false;
+  const verifySupportsTotp = Boolean(verificationFactors?.totpEnabled);
+
+  useEffect(() => {
+    if (!verifySupportsPassword && verifySupportsTotp) {
+      setCreateVerifyMethod("totp");
+      setRotateVerifyMethod("totp");
+    } else if (!verifySupportsTotp) {
+      setCreateVerifyMethod("password");
+      setRotateVerifyMethod("password");
+    }
+  }, [verifySupportsPassword, verifySupportsTotp]);
 
   const syncByApp = useMemo(() => {
     const map = new Map<
@@ -632,14 +772,52 @@ export function MyAiAppsView({
     hasLivePricing ||
     Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
 
+  const groupIdByName = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const g of availableGroupsQuery.data ?? []) {
+      if (g.name && typeof g.id === "number" && g.id > 0) {
+        map.set(g.name, g.id);
+      }
+    }
+    for (const g of pricingQuery.data?.groups ?? []) {
+      if (g.name && typeof g.id === "number" && g.id > 0 && !map.has(g.name)) {
+        map.set(g.name, g.id);
+      }
+    }
+    return map;
+  }, [availableGroupsQuery.data, pricingQuery.data?.groups]);
+
   const availableGroups = useMemo(() => {
+    if (availableGroupsQuery.data && availableGroupsQuery.data.length > 0) {
+      const seen = new Set<string>();
+      const list: { id: number | null; name: string; ratioText: string }[] = [];
+      for (const g of availableGroupsQuery.data) {
+        if (!g.name || seen.has(g.name)) continue;
+        if (g.status && g.status.toLowerCase() === "disabled") continue;
+        seen.add(g.name);
+        const eff = g.userRateMultiplier ?? g.rateMultiplier;
+        list.push({
+          id: g.id > 0 ? g.id : null,
+          name: g.name,
+          ratioText:
+            typeof eff === "number" && eff > 0
+              ? `${eff.toFixed(2)}x`
+              : "标准倍率",
+        });
+      }
+      if (list.length > 0) {
+        return list;
+      }
+    }
+
     if (hasLiveGroupFilter && pricingQuery.data) {
       const names = new Set<string>();
-      const list: { name: string; ratioText: string }[] = [];
+      const list: { id: number | null; name: string; ratioText: string }[] = [];
       for (const g of pricingQuery.data.groups) {
         if (!g.name || g.usable === false || names.has(g.name)) continue;
         names.add(g.name);
         list.push({
+          id: typeof g.id === "number" && g.id > 0 ? g.id : null,
           name: g.name,
           ratioText:
             g.ratioLabel?.trim() ||
@@ -649,14 +827,17 @@ export function MyAiAppsView({
         });
       }
       if (list.length === 0) {
-        return [{ name: "default", ratioText: "标准倍率" }];
+        return [{ id: null, name: "default", ratioText: "标准倍率" }];
       }
       return list;
     }
 
-    const map = new Map<string, { name: string; ratioText: string }>();
+    const map = new Map<
+      string,
+      { id: number | null; name: string; ratioText: string }
+    >();
     for (const g of ZHUDONG_FALLBACK_GROUPS) {
-      map.set(g.name, { name: g.name, ratioText: g.ratioText });
+      map.set(g.name, { id: null, name: g.name, ratioText: g.ratioText });
     }
     for (const g of pricingQuery.data?.groups ?? []) {
       if (!g.name) continue;
@@ -667,12 +848,14 @@ export function MyAiAppsView({
           ? `${g.ratio.toFixed(2)}x`
           : undefined);
       map.set(g.name, {
+        id:
+          typeof g.id === "number" && g.id > 0 ? g.id : (existing?.id ?? null),
         name: g.name,
         ratioText: liveRatio || existing?.ratioText || "标准倍率",
       });
     }
     return Array.from(map.values());
-  }, [hasLiveGroupFilter, pricingQuery.data]);
+  }, [availableGroupsQuery.data, hasLiveGroupFilter, pricingQuery.data]);
 
   const usableGroupNameSet = useMemo(
     () => new Set(availableGroups.map((g) => g.name)),
@@ -827,13 +1010,18 @@ export function MyAiAppsView({
       const aUsable = isTokenUsable(a, nowMs) ? 1 : 0;
       const bUsable = isTokenUsable(b, nowMs) ? 1 : 0;
       if (aUsable !== bUsable) return bUsable - aUsable;
+      const aPlain = isTokenPlaintextAvailable(a) ? 1 : 0;
+      const bPlain = isTokenPlaintextAvailable(b) ? 1 : 0;
+      if (aPlain !== bPlain) return bPlain - aPlain;
       return b.id - a.id;
     });
   }, [tokensQuery.data?.items, effectiveRecommendedGroups]);
 
   const enabledTokens = useMemo(() => {
     const nowMs = Date.now();
-    return sortedTokens.filter((tok) => isTokenUsable(tok, nowMs));
+    return sortedTokens.filter(
+      (tok) => isTokenUsable(tok, nowMs) && isTokenPlaintextAvailable(tok),
+    );
   }, [sortedTokens]);
 
   const hasDisplayedActiveToken =
@@ -1023,21 +1211,71 @@ export function MyAiAppsView({
     }
   };
 
-  const handleOpenCreateModal = () => {
+  const handleKeyWriteError = (actionTitle: string, error: unknown) => {
+    const parsed = parseZhudongError(error);
+    if (parsed.code === "PERSONAL_API_KEY_FORBIDDEN") {
+      const msg =
+        "当前个人接口密钥（uak_）未开启密钥写权限，请前往官网 /profile 开启「允许 API Key 写操作 (allow_api_key_write)」或切换为账密登录（JWT）。";
+      setWriteForbiddenNotice(msg);
+      toast.warning(`${actionTitle}被拦截（仅只读权限）`, {
+        description: msg,
+      });
+      return;
+    }
+    if (parsed.code === "RATE_LIMITED") {
+      const waitHint =
+        parsed.retryAfterSeconds != null
+          ? `请在 ${parsed.retryAfterSeconds} 秒后再试。`
+          : "建/轮换密钥接口每分钟限 10 次，请稍后再试。";
+      toast.warning(`${actionTitle}触发限流`, {
+        description: waitHint,
+      });
+      return;
+    }
+    toast.error(actionTitle, {
+      description: parsed.message || extractErrorMessage(error) || undefined,
+    });
+  };
+
+  const buildVerificationPayload = (
+    method: "password" | "totp",
+    secret: string,
+  ): Sub2KeyVerificationInput | undefined => {
+    if (!requiresKeyVerification) return undefined;
+    const trimmed = secret.trim();
+    if (!trimmed) return undefined;
+    if (method === "totp") {
+      return { method: "totp", totpCode: trimmed };
+    }
+    return { method: "password", password: trimmed };
+  };
+
+  const handleOpenCreateModal = (presetGroup?: string, presetName?: string) => {
     if (!isAccountLoggedIn) {
       toast.info("新建站内分组密钥需要先登录诛冬账号");
       onOpenLogin();
       return;
     }
-    setNewTokenName(`${selectedApp.shortName}-诛冬专属`);
+    if (isPersonalApiKeyReadOnly) {
+      const msg =
+        "当前个人接口密钥（uak_）处于只读模式，新建密钥前请先在官网 /profile 开启写权限（allow_api_key_write），或切换为账密登录（JWT）。";
+      setWriteForbiddenNotice(msg);
+      toast.warning("个人接口密钥当前仅只读", { description: msg });
+      return;
+    }
+    setNewTokenName(presetName || `${selectedApp.shortName}-诛冬专属`);
+    const desiredGroup = presetGroup?.trim() || primaryRecommendedGroup;
     const initialGroup =
       availableGroups.length > 0 &&
-      !availableGroups.some((g) => g.name === primaryRecommendedGroup)
+      !availableGroups.some((g) => g.name === desiredGroup)
         ? availableGroups[0].name
-        : primaryRecommendedGroup;
+        : desiredGroup;
     setNewTokenGroup(initialGroup);
+    setNewTokenExtraGroupIds([]);
     setNewTokenUnlimited(true);
     setNewTokenBudgetCny("20");
+    setNewTokenExpiresDays("0");
+    setCreateVerifySecret("");
     setInjectAfterCreate(true);
     setCreateOpen(true);
   };
@@ -1050,15 +1288,42 @@ export function MyAiAppsView({
       toast.error("请输入密钥名称");
       return;
     }
-    let remainQuota: number | undefined;
+    let quotaCny = 0;
     if (!newTokenUnlimited) {
       const cny = Number.parseFloat(newTokenBudgetCny.trim());
       if (!Number.isFinite(cny) || cny <= 0) {
-        toast.error("请输入大于 0 的有效额度金额（元）");
+        toast.error("请输入大于 0 的有效额度金额（人民币元）");
         return;
       }
-      remainQuota = Math.max(1, Math.round(cny * quotaPerUnit));
+      quotaCny = cny;
     }
+    const parsedDays = Number.parseInt(newTokenExpiresDays.trim(), 10);
+    const expiresInDays =
+      Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : undefined;
+
+    let verification: Sub2KeyVerificationInput | undefined;
+    if (requiresKeyVerification) {
+      verification = buildVerificationPayload(
+        createVerifyMethod,
+        createVerifySecret,
+      );
+      if (!verification) {
+        toast.error(
+          createVerifyMethod === "totp"
+            ? "请输入 6 位 2FA 动态口令完成安全验证"
+            : "请输入账户登录密码完成安全验证",
+        );
+        return;
+      }
+    }
+
+    const primaryGroupId = groupIdByName.get(newTokenGroup) ?? null;
+    const mergedGroupIds =
+      primaryGroupId !== null
+        ? Array.from(new Set([primaryGroupId, ...newTokenExtraGroupIds]))
+        : newTokenExtraGroupIds.length > 0
+          ? [...newTokenExtraGroupIds]
+          : undefined;
 
     createSubmittingRef.current = true;
     const targetApp = selectedApp;
@@ -1069,20 +1334,27 @@ export function MyAiAppsView({
       const created = await createTokenMutation.mutateAsync({
         name,
         group: newTokenGroup,
+        ...(primaryGroupId !== null ? { groupId: primaryGroupId } : {}),
+        ...(mergedGroupIds && mergedGroupIds.length > 1
+          ? { groupIds: mergedGroupIds }
+          : {}),
         unlimitedQuota: newTokenUnlimited,
-        remainQuota,
-        expiredTime: -1,
+        quotaCny: newTokenUnlimited ? 0 : quotaCny,
+        ...(expiresInDays !== undefined ? { expiresInDays } : {}),
+        ...(verification ? { verification } : {}),
       });
-      toast.success(`已创建分组密钥「${created.name}」`);
+      toast.success(`已创建管家托管密钥「${created.name}」`, {
+        description: "完整明文已自动加密保存至本机安全库，可随时一键注入客户端",
+      });
+      setWriteForbiddenNotice(null);
+      setCreateVerifySecret("");
       setCreateOpen(false);
       resolvedGroup = created.group || newTokenGroup || "default";
       createdToken = created.group
         ? created
         : { ...created, group: resolvedGroup };
     } catch (error) {
-      toast.error("创建密钥失败", {
-        description: extractErrorMessage(error) || undefined,
-      });
+      handleKeyWriteError("创建密钥失败", error);
     } finally {
       createSubmittingRef.current = false;
     }
@@ -1103,10 +1375,222 @@ export function MyAiAppsView({
     }
   };
 
+  const handleOpenSaveSecretModal = (token: ZhudongToken) => {
+    setSaveSecretTarget(token);
+    setSaveSecretInput("");
+  };
+
+  const handleSaveLocalSecretSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (
+      !saveSecretTarget ||
+      saveSecretSubmittingRef.current ||
+      saveLocalSecretMutation.isPending
+    ) {
+      return;
+    }
+    const cleaned = saveSecretInput.trim();
+    if (!cleaned || !cleaned.startsWith("sk-") || cleaned.length < 16) {
+      toast.error("请粘贴完整的 sk-... 明文密钥");
+      return;
+    }
+    const expectedPrefix = saveSecretTarget.keyPrefix?.trim();
+    if (expectedPrefix && expectedPrefix.startsWith("sk-")) {
+      const literalPrefix = expectedPrefix.split(/[*•…]|\.\.\./)[0];
+      if (literalPrefix.length > 3 && !cleaned.startsWith(literalPrefix)) {
+        toast.warning(
+          `粘贴的密钥前缀与「${saveSecretTarget.name}」记录的 ${expectedPrefix} 不一致，请核对是否为同一把密钥`,
+        );
+        return;
+      }
+    }
+    saveSecretSubmittingRef.current = true;
+    try {
+      await saveLocalSecretMutation.mutateAsync({
+        id: saveSecretTarget.id,
+        apiKey: cleaned,
+      });
+      toast.success(`已为「${saveSecretTarget.name}」补录本地加密明文`, {
+        description: "现在可以直接一键注入到 AI 客户端或复制明文",
+      });
+      setSaveSecretTarget(null);
+      setSaveSecretInput("");
+    } catch (error) {
+      toast.error("补录本地明文失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      saveSecretSubmittingRef.current = false;
+    }
+  };
+
+  const handleOpenRotateModal = (token: ZhudongToken) => {
+    if (isPersonalApiKeyReadOnly) {
+      const msg =
+        "轮换密钥需要写权限，请先前往官网 /profile 开启个人接口密钥写权限（allow_api_key_write），或切换账密登录（JWT）。";
+      setWriteForbiddenNotice(msg);
+      toast.warning("个人接口密钥当前仅只读", { description: msg });
+      return;
+    }
+    setRotateTarget(token);
+    setRotateVerifySecret("");
+  };
+
+  const handleRotateTokenSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (
+      !rotateTarget ||
+      rotateSubmittingRef.current ||
+      updateTokenMutation.isPending
+    ) {
+      return;
+    }
+    let verification: Sub2KeyVerificationInput | undefined;
+    if (requiresKeyVerification) {
+      verification = buildVerificationPayload(
+        rotateVerifyMethod,
+        rotateVerifySecret,
+      );
+      if (!verification) {
+        toast.error(
+          rotateVerifyMethod === "totp"
+            ? "请输入 6 位 2FA 动态口令以确认轮换密钥"
+            : "请输入账户登录密码以确认轮换密钥",
+        );
+        return;
+      }
+    }
+    const target = rotateTarget;
+    rotateSubmittingRef.current = true;
+    try {
+      const updated = await updateTokenMutation.mutateAsync({
+        id: target.id,
+        regenerateKey: true,
+        ...(verification ? { verification } : {}),
+      });
+      setWriteForbiddenNotice(null);
+      setRotateTarget(null);
+      setRotateVerifySecret("");
+      const activeInApp = isTokenActiveInCurrentApp(target);
+      toast.success(`已轮换并缓存新密钥「${updated.name}」`, {
+        description: activeInApp
+          ? "新明文已加密保存至本机，请点击卡片上的「更新」将新密钥重新写入当前客户端。"
+          : "新明文已自动加密保存至本机安全库，旧密钥已失效。",
+      });
+    } catch (error) {
+      handleKeyWriteError("轮换密钥失败", error);
+    } finally {
+      rotateSubmittingRef.current = false;
+    }
+  };
+
+  const handleOpenEditModal = (token: ZhudongToken) => {
+    if (isPersonalApiKeyReadOnly) {
+      const msg =
+        "编辑密钥与模型限制需要写权限，请先在官网 /profile 开启 allow_api_key_write 或切换账密登录（JWT）。";
+      setWriteForbiddenNotice(msg);
+      toast.warning("个人接口密钥当前仅只读", { description: msg });
+      return;
+    }
+    setEditTarget(token);
+    setEditName(token.name);
+    setEditGroup(token.group || availableGroups[0]?.name || "default");
+    setEditActive(isTokenActiveStatus(token));
+    setEditUnlimited(token.unlimitedQuota);
+    setEditBudgetCny(token.quotaCny > 0 ? String(token.quotaCny) : "20");
+    setEditExpiresDays("");
+    setEditModelLimitsEnabled(Boolean(token.modelLimitsEnabled));
+    const listText =
+      token.modelLimitsList && token.modelLimitsList.length > 0
+        ? token.modelLimitsList.join(", ")
+        : token.modelLimits || "";
+    setEditModelLimitsText(listText);
+  };
+
+  const handleEditTokenSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (
+      !editTarget ||
+      editSubmittingRef.current ||
+      updateTokenMutation.isPending ||
+      updateModelLimitsMutation.isPending
+    ) {
+      return;
+    }
+    const trimmedName = editName.trim();
+    if (!trimmedName) {
+      toast.error("密钥名称不能为空");
+      return;
+    }
+    let quotaCny = 0;
+    if (!editUnlimited) {
+      const parsed = Number.parseFloat(editBudgetCny.trim());
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        toast.error("请输入大于 0 的有效额度上限（元）");
+        return;
+      }
+      quotaCny = parsed;
+    }
+    const parsedDays = editExpiresDays.trim()
+      ? Number.parseInt(editExpiresDays.trim(), 10)
+      : Number.NaN;
+    const expiresInDays =
+      Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : undefined;
+    const nextGroupId = groupIdByName.get(editGroup) ?? editTarget.groupId;
+    const parsedLimitModels = editModelLimitsText
+      .split(/[,，\n\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const target = editTarget;
+    editSubmittingRef.current = true;
+    try {
+      await updateTokenMutation.mutateAsync({
+        id: target.id,
+        name: trimmedName,
+        ...(nextGroupId != null && nextGroupId > 0
+          ? { groupId: nextGroupId }
+          : {}),
+        status: editActive ? "active" : "inactive",
+        quotaCny: editUnlimited ? 0 : quotaCny,
+        ...(expiresInDays !== undefined ? { expiresInDays } : {}),
+      });
+      await updateModelLimitsMutation.mutateAsync({
+        id: target.id,
+        enabled: editModelLimitsEnabled,
+        models: editModelLimitsEnabled ? parsedLimitModels : [],
+      });
+      setWriteForbiddenNotice(null);
+      setEditTarget(null);
+      toast.success(`已更新密钥「${trimmedName}」配置与模型限制`);
+    } catch (error) {
+      handleKeyWriteError("更新密钥配置失败", error);
+    } finally {
+      editSubmittingRef.current = false;
+    }
+  };
+
   const handleQuickCreateAndInject = async () => {
     if (quickCreatingRef.current || quickCreating) return;
     if (!isAccountLoggedIn) {
       onOpenLogin();
+      return;
+    }
+    if (isPersonalApiKeyReadOnly) {
+      const msg =
+        "当前个人接口密钥（uak_）处于只读模式，请先前往官网 /profile 开启写权限（allow_api_key_write）或切换账密登录（JWT）。";
+      setWriteForbiddenNotice(msg);
+      toast.warning("个人接口密钥当前仅只读", { description: msg });
+      return;
+    }
+    if (requiresKeyVerification) {
+      toast.info(
+        "当前站点开启了创建密钥安全验证，请输入密码或 2FA 验证码后确认创建",
+      );
+      handleOpenCreateModal(
+        primaryRecommendedGroup,
+        `${selectedApp.shortName}-${primaryRecommendedGroup.slice(0, 12)}`,
+      );
       return;
     }
     const targetApp = selectedApp;
@@ -1124,11 +1608,13 @@ export function MyAiAppsView({
     quickCreatingRef.current = true;
     setQuickCreating(true);
     try {
+      const primaryGroupId = groupIdByName.get(primaryRecommendedGroup) ?? null;
       const created = await createTokenMutation.mutateAsync({
         name: `${targetApp.shortName}-${primaryRecommendedGroup.slice(0, 12)}`,
         group: primaryRecommendedGroup,
+        ...(primaryGroupId !== null ? { groupId: primaryGroupId } : {}),
         unlimitedQuota: true,
-        expiredTime: -1,
+        quotaCny: 0,
       });
       const group = created.group || primaryRecommendedGroup;
       const modelOptions = getModelOptionsFor(targetApp, group, created);
@@ -1166,9 +1652,7 @@ export function MyAiAppsView({
           `已自动创建「${primaryRecommendedGroup}」密钥并启用到 ${targetApp.name}`,
       );
     } catch (error) {
-      toast.error("一键创建并接入失败", {
-        description: extractErrorMessage(error) || undefined,
-      });
+      handleKeyWriteError("一键创建并接入失败", error);
     } finally {
       quickCreatingRef.current = false;
       setQuickCreating(false);
@@ -1180,6 +1664,13 @@ export function MyAiAppsView({
     model: string,
     appOverride?: ZhudongAppSpec,
   ) => {
+    if (!isTokenPlaintextAvailable(token)) {
+      toast.warning("该密钥本地暂无明文，无法写入客户端", {
+        description:
+          "请点击卡片下方的「补录本地明文」「轮换生成新密钥」或「新建管家托管密钥」。",
+      });
+      return;
+    }
     const trimmedModel = model.trim();
     if (!trimmedModel) {
       toast.warning("该分组当前暂无可用模型，无法写入配置");
@@ -1678,9 +2169,7 @@ export function MyAiAppsView({
         `已解除密钥「${token.name}」的模型限制${modelsHint}${activeHint}`,
       );
     } catch (error) {
-      toast.error("解除令牌模型限制失败", {
-        description: extractErrorMessage(error) || undefined,
-      });
+      handleKeyWriteError("解除令牌模型限制失败", error);
     } finally {
       clearingLimitTokenIdsRef.current.delete(token.id);
       setClearingLimitTokenIds((prev) => {
@@ -1700,9 +2189,7 @@ export function MyAiAppsView({
       await deleteTokenMutation.mutateAsync(target.id);
       toast.success(`已删除密钥「${target.name}」`);
     } catch (error) {
-      toast.error("删除密钥失败", {
-        description: extractErrorMessage(error) || undefined,
-      });
+      handleKeyWriteError("删除密钥失败", error);
     } finally {
       deletingRef.current = false;
       setDeleteTarget(null);
@@ -2189,7 +2676,7 @@ export function MyAiAppsView({
                   type="button"
                   variant="solid"
                   size="compact"
-                  onClick={handleOpenCreateModal}
+                  onClick={() => handleOpenCreateModal()}
                 >
                   <Plus className="h-3.5 w-3.5" />
                   新建分组密钥
@@ -2408,8 +2895,10 @@ export function MyAiAppsView({
                     登录诛冬账户，一键同步全部 API 密钥
                   </h4>
                   <p className="m-0 max-w-md text-caption text-fg-2">
-                    支持官网安全窗口登录（完整余额/令牌管理），也支持粘贴单把{" "}
-                    <span className="font-mono">sk-...</span> 密钥免登极速接入。
+                    支持原生账密登录（含 2FA）、个人接口密钥（
+                    <span className="font-mono">uak_...</span>
+                    ）或单把 <span className="font-mono">sk-...</span>{" "}
+                    密钥免登极速接入。
                   </p>
                 </div>
                 <div className="flex items-center gap-2 pt-1">
@@ -2426,6 +2915,243 @@ export function MyAiAppsView({
               </div>
             ) : (
               <>
+                {/* 403 PERSONAL_API_KEY_FORBIDDEN or read-only uak_ guidance banner */}
+                {(writeForbiddenNotice || isPersonalApiKeyReadOnly) && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-warning/45 bg-warning-soft/80 px-4 py-3 text-[12.5px] text-warning-text">
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <Lock className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-semibold">
+                          个人接口密钥（uak_）当前处于只读模式
+                        </div>
+                        <div className="opacity-90">
+                          {writeForbiddenNotice ||
+                            "如需在管家内新建、编辑、轮换或删除 API 密钥，请前往官网安全设置开启 allow_api_key_write，或切换为账密登录（JWT）。"}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="solid"
+                        size="compact"
+                        onClick={() => {
+                          void settingsApi
+                            .openExternal(profileUrl)
+                            .catch((error) => {
+                              toast.error("打开官网安全设置失败", {
+                                description:
+                                  extractErrorMessage(error) || undefined,
+                              });
+                            });
+                        }}
+                      >
+                        前往 /profile 开启写权限
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="neutral"
+                        size="compact"
+                        onClick={onOpenLogin}
+                      >
+                        切换账密登录
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Rich sk- Quick Mode /v1/account/key & /v1/account/groups info panel */}
+                {isApiKeyMode && (
+                  <div className="zd-card space-y-2.5 rounded-panel p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold zd-amber-pill">
+                          {getAuthModeLabel("api_key")}
+                        </span>
+                        <span className="text-[13.5px] font-semibold text-fg-1">
+                          {quickKeyBillingQuery.data?.accountKey?.name ||
+                            session?.quickKeyLabel ||
+                            "当前推理密钥"}
+                        </span>
+                        {quickKeyBillingQuery.data?.accountKey && (
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[10.5px] font-semibold",
+                              quickKeyBillingQuery.data.accountKey.isUsable
+                                ? "bg-success-soft text-success-text"
+                                : "bg-danger-soft text-danger-text",
+                            )}
+                          >
+                            {quickKeyBillingQuery.data.accountKey.isUsable
+                              ? "状态正常"
+                              : quickKeyBillingQuery.data.accountKey
+                                  .unusableCause ||
+                                quickKeyBillingQuery.data.accountKey.status ||
+                                "不可用"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="quiet"
+                          size="compact"
+                          disabled={quickKeyBillingQuery.isFetching}
+                          onClick={() => void quickKeyBillingQuery.refetch()}
+                        >
+                          <RefreshCw
+                            className={cn(
+                              "h-3.5 w-3.5",
+                              quickKeyBillingQuery.isFetching && "animate-spin",
+                            )}
+                          />
+                          刷新密钥状态
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="quiet"
+                          size="compact"
+                          onClick={() => {
+                            void settingsApi
+                              .openExternal(keyUsageUrl)
+                              .catch(() => undefined);
+                          }}
+                        >
+                          密钥自查页
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+
+                    {quickKeyBillingQuery.isLoading ? (
+                      <div className="flex items-center gap-2 text-caption text-fg-2">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-action-text" />
+                        正在拉取 /v1/account/key 与绑定分组信息...
+                      </div>
+                    ) : quickKeyBillingQuery.data?.accountKey ? (
+                      <div className="space-y-2 text-[12px] text-fg-2">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                          <span>
+                            额度：
+                            <strong className="font-mono tabular-nums text-fg-1">
+                              {!quickKeyBillingQuery.data.accountKey
+                                .quotaLimited
+                                ? quickKeyBillingQuery.data.accountBalanceCny !=
+                                  null
+                                  ? `共享余额 ${formatCny(quickKeyBillingQuery.data.accountBalanceCny, 2)}`
+                                  : "不限额度"
+                                : `剩余 ${formatCny(quickKeyBillingQuery.data.accountKey.quotaRemainingCny, 2)} / ${formatCny(quickKeyBillingQuery.data.accountKey.quotaLimitCny, 2)}`}
+                            </strong>
+                          </span>
+                          <span>
+                            已消费：
+                            <strong className="font-mono tabular-nums text-fg-1">
+                              {formatCny(
+                                quickKeyBillingQuery.data.accountKey
+                                  .quotaUsedCny,
+                                2,
+                              )}
+                            </strong>
+                          </span>
+                          <span>
+                            有效期：
+                            <strong className="text-fg-1">
+                              {formatExpiryShort(
+                                quickKeyBillingQuery.data.accountKey.expiresAt,
+                              )}
+                            </strong>
+                            {quickKeyBillingQuery.data.accountKey
+                              .daysUntilExpiry != null && (
+                              <span className="ms-1 text-fg-3">
+                                （剩{" "}
+                                {
+                                  quickKeyBillingQuery.data.accountKey
+                                    .daysUntilExpiry
+                                }{" "}
+                                天）
+                              </span>
+                            )}
+                          </span>
+                          {quickKeyBillingQuery.data.accountKey
+                            .concurrencyLimit != null && (
+                            <span>
+                              并发上限：
+                              <strong className="font-mono text-fg-1">
+                                {
+                                  quickKeyBillingQuery.data.accountKey
+                                    .concurrencyLimit
+                                }
+                              </strong>
+                            </span>
+                          )}
+                          {quickKeyBillingQuery.data.accountKey.routeMode && (
+                            <span>
+                              路由模式：
+                              <strong className="font-mono text-fg-1">
+                                {quickKeyBillingQuery.data.accountKey.routeMode}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+
+                        {quickKeyBillingQuery.data.accountKey.groups.length >
+                          0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-fg-3">可用分组：</span>
+                            {quickKeyBillingQuery.data.accountKey.groups.map(
+                              (g) => (
+                                <span
+                                  key={g.id}
+                                  className="inline-flex items-center gap-1 rounded bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-1"
+                                >
+                                  {g.name}
+                                  {g.rateMultiplier > 0 && (
+                                    <span className="font-mono text-action-text">
+                                      {g.rateMultiplier.toFixed(2)}x
+                                    </span>
+                                  )}
+                                </span>
+                              ),
+                            )}
+                          </div>
+                        )}
+
+                        {!quickKeyBillingQuery.data.accountKey.isUsable && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-danger/40 bg-danger-soft px-3 py-2 text-[12px] text-danger-text">
+                            <span>
+                              该密钥当前不可用于推理调用（原因：
+                              {quickKeyBillingQuery.data.accountKey
+                                .unusableCause ||
+                                quickKeyBillingQuery.data.message ||
+                                "已过期、已耗尽或已禁用"}
+                              ）。
+                            </span>
+                            <Button
+                              type="button"
+                              variant="neutral"
+                              size="compact"
+                              onClick={() => {
+                                void settingsApi
+                                  .openExternal(purchaseUrl)
+                                  .catch(() => undefined);
+                              }}
+                            >
+                              前往充值 / 续费
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    ) : quickKeyBillingQuery.data ? (
+                      <div className="text-[12px] text-fg-2">
+                        {quickKeyBillingQuery.data.message ||
+                          "已完成单 Key 基础探测，可直接使用下方卡片接入客户端。"}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
                 {/* 1-Click Create & Inject Card when recommended group token is missing */}
                 {isAccountLoggedIn &&
                   !tokensQuery.isLoading &&
@@ -2581,15 +3307,20 @@ export function MyAiAppsView({
                             configuredModel,
                           ),
                       );
-                      const isDisabledStatus = token.status !== 1;
+                      const isDisabledStatus = !isTokenActiveStatus(token);
                       const isExpiredToken = isTokenExpired(token);
                       const isDepletedToken = isTokenDepleted(token);
+                      const hasLocalPlaintext =
+                        isTokenPlaintextAvailable(token);
+                      const isRemoteHashedOnly =
+                        token.id > 0 && !hasLocalPlaintext;
                       const isUnavailableToken =
                         isDisabledStatus || isExpiredToken || isDepletedToken;
                       const isNoAvailableModels = modelOptions.length === 0;
                       const cannotInjectToken =
                         anyActionPendingCurrentApp ||
                         isUnavailableToken ||
+                        isRemoteHashedOnly ||
                         isNoAvailableModels ||
                         isGroupUnavailable;
                       const unavailableReason = isDisabledStatus
@@ -2598,7 +3329,9 @@ export function MyAiAppsView({
                           ? "该密钥已过期，无法写入配置"
                           : isDepletedToken
                             ? "该密钥额度已用尽，无法写入配置"
-                            : undefined;
+                            : isRemoteHashedOnly
+                              ? "该密钥仅前缀可见（服务端哈希存储），请先补录本地明文、轮换生成新密钥或新建托管密钥"
+                              : undefined;
                       const injectDisabledTitle = unavailableReason
                         ? unavailableReason
                         : isGroupUnavailable
@@ -2609,8 +3342,8 @@ export function MyAiAppsView({
                               ? "该分组当前暂无可用模型，无法写入配置"
                               : undefined;
                       const quotaLabel = token.unlimitedQuota
-                        ? "无限额度"
-                        : `剩余 ${formatCny(token.remainCny)}`;
+                        ? "不限额度"
+                        : `剩余 ${formatCny(token.remainCny, 2)}`;
                       const busyThis = injectingKeys.has(cardKey);
                       const busyDeactivate = deactivatingKeys.has(cardKey);
                       const busyClearLimits = clearingLimitTokenIds.has(
@@ -2641,6 +3374,17 @@ export function MyAiAppsView({
                                 {recommended && (
                                   <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
                                     推荐线路
+                                  </span>
+                                )}
+                                {isRemoteHashedOnly && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning-text">
+                                    <Lock className="h-3 w-3" />
+                                    仅前缀可见（服务端哈希存储）
+                                  </span>
+                                )}
+                                {token.needsRotation && (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning-text">
+                                    建议轮换
                                   </span>
                                 )}
                                 {isActive &&
@@ -2708,48 +3452,72 @@ export function MyAiAppsView({
                                 <span className="tabular-nums">
                                   {quotaLabel}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void (async () => {
-                                      let rawKey = token.key;
-                                      if (
-                                        (rawKey.includes("*") ||
-                                          rawKey.includes("•")) &&
-                                        token.id > 0
-                                      ) {
-                                        rawKey =
-                                          await zhudongApi.revealTokenKey(
-                                            token.id,
+                                {token.expiresAt && (
+                                  <span className="text-[11px] text-fg-3">
+                                    到期：{formatExpiryShort(token.expiresAt)}
+                                  </span>
+                                )}
+                                {isRemoteHashedOnly ? (
+                                  <span
+                                    className="inline-flex items-center gap-1 font-mono text-fg-3"
+                                    title="服务端仅保存哈希，无法直接复制明文"
+                                  >
+                                    {token.keyPrefix || token.maskedKey}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void (async () => {
+                                        let rawKey = token.key;
+                                        if (
+                                          (!rawKey ||
+                                            rawKey.includes("*") ||
+                                            rawKey.includes("•")) &&
+                                          token.id > 0
+                                        ) {
+                                          rawKey =
+                                            await zhudongApi.revealTokenKey(
+                                              token.id,
+                                            );
+                                        }
+                                        if (
+                                          !rawKey ||
+                                          rawKey.includes("*") ||
+                                          rawKey.includes("•")
+                                        ) {
+                                          throw new Error(
+                                            "本地安全库暂无此密钥明文，请先补录明文或轮换密钥",
                                           );
-                                      }
-                                      if (
-                                        !rawKey ||
-                                        rawKey.includes("*") ||
-                                        rawKey.includes("•")
-                                      ) {
-                                        throw new Error(
-                                          "未能获取完整明文密钥，请刷新后重试",
+                                        }
+                                        await copyText(rawKey);
+                                        toast.success(
+                                          `已复制密钥「${token.name}」`,
                                         );
-                                      }
-                                      await copyText(rawKey);
-                                      toast.success(
-                                        `已复制密钥「${token.name}」`,
-                                      );
-                                    })().catch((error) =>
-                                      toast.error("复制密钥失败", {
-                                        description:
-                                          extractErrorMessage(error) ||
-                                          undefined,
-                                      }),
-                                    );
-                                  }}
-                                  className="inline-flex items-center gap-1 font-mono text-fg-3 hover:text-action-text"
-                                  title="点击复制完整 sk- 密钥"
-                                >
-                                  {token.maskedKey}
-                                  <Copy className="h-3 w-3" />
-                                </button>
+                                      })().catch((error) => {
+                                        const parsed = parseZhudongError(error);
+                                        if (
+                                          parsed.code ===
+                                          "LOCAL_KEY_SECRET_MISSING"
+                                        ) {
+                                          handleOpenSaveSecretModal(token);
+                                          return;
+                                        }
+                                        toast.error("复制密钥失败", {
+                                          description:
+                                            parsed.message ||
+                                            extractErrorMessage(error) ||
+                                            undefined,
+                                        });
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 font-mono text-fg-3 hover:text-action-text"
+                                    title="点击复制完整 sk- 密钥（来自本机加密安全库）"
+                                  >
+                                    {token.maskedKey || token.keyPrefix}
+                                    <Copy className="h-3 w-3" />
+                                  </button>
+                                )}
                               </div>
                             </div>
 
@@ -2863,19 +3631,105 @@ export function MyAiAppsView({
                               )}
 
                               {isAccountLoggedIn && token.id > 0 && (
-                                <Button
-                                  type="button"
-                                  variant="quiet"
-                                  size="icon-compact"
-                                  aria-label={`删除密钥 ${token.name}`}
-                                  onClick={() => setDeleteTarget(token)}
-                                  className="text-fg-3 hover:text-danger-text"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
+                                <div className="inline-flex items-center gap-0.5">
+                                  <Button
+                                    type="button"
+                                    variant="quiet"
+                                    size="icon-compact"
+                                    aria-label={`编辑密钥 ${token.name}`}
+                                    title={
+                                      canWriteKeys
+                                        ? "编辑名称、额度、分组与模型白名单"
+                                        : "需开启个人密钥写权限或账密登录"
+                                    }
+                                    onClick={() => handleOpenEditModal(token)}
+                                    className="text-fg-3 hover:text-action-text"
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="quiet"
+                                    size="icon-compact"
+                                    aria-label={`轮换密钥 ${token.name}`}
+                                    title={
+                                      canWriteKeys
+                                        ? "轮换生成新明文密钥（旧密钥立即失效）"
+                                        : "需开启个人密钥写权限或账密登录"
+                                    }
+                                    onClick={() => handleOpenRotateModal(token)}
+                                    className="text-fg-3 hover:text-action-text"
+                                  >
+                                    <RotateCw className="h-3.5 w-3.5" />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="quiet"
+                                    size="icon-compact"
+                                    aria-label={`删除密钥 ${token.name}`}
+                                    onClick={() => {
+                                      if (isPersonalApiKeyReadOnly) {
+                                        handleKeyWriteError(
+                                          "删除密钥失败",
+                                          "[PERSONAL_API_KEY_FORBIDDEN]",
+                                        );
+                                        return;
+                                      }
+                                      setDeleteTarget(token);
+                                    }}
+                                    className="text-fg-3 hover:text-danger-text"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                </div>
                               )}
                             </div>
                           </div>
+
+                          {/* Explicit 3-action panel for remote hashed keys without cached local plaintext */}
+                          {isRemoteHashedOnly && (
+                            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-control border border-warning/40 bg-warning-soft/65 px-3 py-2.5 text-[12px] text-warning-text">
+                              <span className="min-w-0 flex-1 leading-relaxed">
+                                该密钥为网页端或其他设备创建，服务端仅保存不可逆哈希，本地暂无明文，不能直接注入客户端。请选择以下任一方式托管：
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Button
+                                  type="button"
+                                  variant="neutral"
+                                  size="compact"
+                                  onClick={() =>
+                                    handleOpenSaveSecretModal(token)
+                                  }
+                                >
+                                  <KeyRound className="h-3.5 w-3.5" />
+                                  补录本地明文
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="neutral"
+                                  size="compact"
+                                  onClick={() => handleOpenRotateModal(token)}
+                                >
+                                  <RotateCw className="h-3.5 w-3.5" />
+                                  轮换生成新密钥
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="solid"
+                                  size="compact"
+                                  onClick={() =>
+                                    handleOpenCreateModal(
+                                      token.group || primaryRecommendedGroup,
+                                      `${selectedApp.shortName}-托管密钥`,
+                                    )
+                                  }
+                                >
+                                  <Plus className="h-3.5 w-3.5" />
+                                  新建管家托管密钥
+                                </Button>
+                              </div>
+                            </div>
+                          )}
 
                           {hasModelLimitsConflict && (
                             <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-control border border-warning/40 bg-warning-soft/80 px-3 py-2 text-[12px] text-warning-text">
@@ -3008,15 +3862,15 @@ export function MyAiAppsView({
           }}
         >
           <DialogHeader>
-            <DialogTitle>新建诛冬分组密钥</DialogTitle>
+            <DialogTitle>新建诛冬管家托管密钥</DialogTitle>
             <DialogDescription>
               为 {selectedApp.name} 创建一把专用分组 API
-              密钥，便于精细隔离费用与线路。
+              密钥，完整明文将在创建瞬间加密缓存至本机安全库。
             </DialogDescription>
           </DialogHeader>
           <form
             onSubmit={(e) => void handleCreateTokenSubmit(e)}
-            className="space-y-4 px-6 pb-2"
+            className="max-h-[70vh] space-y-3.5 overflow-y-auto px-6 pb-2"
           >
             <label className="block space-y-1.5">
               <span className="text-caption font-medium text-fg-1">
@@ -3031,9 +3885,20 @@ export function MyAiAppsView({
 
             <label className="block space-y-1.5">
               <span className="text-caption font-medium text-fg-1">
-                绑定线路分组
+                主绑定线路分组
               </span>
-              <Select value={newTokenGroup} onValueChange={setNewTokenGroup}>
+              <Select
+                value={newTokenGroup}
+                onValueChange={(value) => {
+                  setNewTokenGroup(value);
+                  const nextId = groupIdByName.get(value);
+                  if (nextId != null) {
+                    setNewTokenExtraGroupIds((prev) =>
+                      prev.filter((id) => id !== nextId),
+                    );
+                  }
+                }}
+              >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -3047,11 +3912,51 @@ export function MyAiAppsView({
               </Select>
             </label>
 
+            {availableGroups.filter(
+              (g) => g.id !== null && g.name !== newTokenGroup,
+            ).length > 0 && (
+              <div className="space-y-1.5">
+                <span className="text-caption font-medium text-fg-1">
+                  附加可访问分组（可选，多分组路由）
+                </span>
+                <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto rounded-control border border-border bg-muted/30 p-2">
+                  {availableGroups
+                    .filter((g) => g.id !== null && g.name !== newTokenGroup)
+                    .map((g) => {
+                      const gid = g.id!;
+                      const checked = newTokenExtraGroupIds.includes(gid);
+                      return (
+                        <button
+                          key={gid}
+                          type="button"
+                          onClick={() =>
+                            setNewTokenExtraGroupIds((prev) =>
+                              checked
+                                ? prev.filter((id) => id !== gid)
+                                : [...prev, gid],
+                            )
+                          }
+                          className={cn(
+                            "rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                            checked
+                              ? "border-action bg-action-soft font-semibold text-action-text"
+                              : "border-border bg-surface text-fg-2 hover:text-fg-1",
+                          )}
+                        >
+                          {checked ? "✓ " : "+ "}
+                          {g.name}
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
             <div className="flex items-center justify-between rounded-control border border-border bg-muted/50 px-3 py-2.5">
               <div>
                 <div className="text-body font-medium text-fg-1">不限额度</div>
                 <div className="text-caption text-fg-3">
-                  直接共享账户总余额（推荐）
+                  quota = 0，直接共享账户总余额（推荐）
                 </div>
               </div>
               <Switch
@@ -3063,7 +3968,7 @@ export function MyAiAppsView({
             {!newTokenUnlimited && (
               <label className="block space-y-1.5">
                 <span className="text-caption font-medium text-fg-1">
-                  密钥额度上限（元 ¥）
+                  密钥额度上限（人民币 ¥，1:1 直扣）
                 </span>
                 <Input
                   type="number"
@@ -3073,6 +3978,91 @@ export function MyAiAppsView({
                   onChange={(e) => setNewTokenBudgetCny(e.target.value)}
                 />
               </label>
+            )}
+
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">有效期</span>
+              <Select
+                value={newTokenExpiresDays}
+                onValueChange={setNewTokenExpiresDays}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="0">永不过期</SelectItem>
+                  <SelectItem value="7">7 天</SelectItem>
+                  <SelectItem value="30">30 天</SelectItem>
+                  <SelectItem value="90">90 天</SelectItem>
+                  <SelectItem value="365">365 天</SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+
+            {requiresKeyVerification ? (
+              <div className="space-y-2 rounded-control border border-[var(--zd-brand-border)] bg-action-soft/50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-fg-1">
+                    <Lock className="h-3.5 w-3.5 text-action-text" />
+                    创建密钥安全验证
+                  </span>
+                  {verifySupportsPassword && verifySupportsTotp && (
+                    <div className="inline-flex rounded bg-subtle p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreateVerifyMethod("password");
+                          setCreateVerifySecret("");
+                        }}
+                        className={cn(
+                          "rounded px-2 py-0.5 font-medium",
+                          createVerifyMethod === "password"
+                            ? "bg-surface text-fg-1 shadow-sm"
+                            : "text-fg-2",
+                        )}
+                      >
+                        账户密码
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreateVerifyMethod("totp");
+                          setCreateVerifySecret("");
+                        }}
+                        className={cn(
+                          "rounded px-2 py-0.5 font-medium",
+                          createVerifyMethod === "totp"
+                            ? "bg-surface text-fg-1 shadow-sm"
+                            : "text-fg-2",
+                        )}
+                      >
+                        2FA 口令
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <Input
+                  type={createVerifyMethod === "password" ? "password" : "text"}
+                  inputMode={
+                    createVerifyMethod === "totp" ? "numeric" : undefined
+                  }
+                  value={createVerifySecret}
+                  onChange={(e) => setCreateVerifySecret(e.target.value)}
+                  placeholder={
+                    createVerifyMethod === "totp"
+                      ? "请输入 6 位 2FA 动态验证码"
+                      : "请输入当前诛冬账户登录密码"
+                  }
+                  className={createVerifyMethod === "totp" ? "font-mono" : ""}
+                />
+              </div>
+            ) : (
+              isPersonalApiKeyMode &&
+              canWriteKeys && (
+                <div className="rounded-control border border-border bg-subtle/60 px-3 py-2 text-[11.5px] text-fg-2">
+                  当前使用已授权写权限的个人接口密钥（uak_），自动免密创建密钥。
+                </div>
+              )
             )}
 
             <label className="flex cursor-pointer items-center justify-between rounded-control border border-border px-3 py-2.5">
@@ -3103,6 +4093,347 @@ export function MyAiAppsView({
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 )}
                 确认创建
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Action ①: Save Local Plaintext Secret Modal */}
+      <Dialog
+        open={Boolean(saveSecretTarget)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && saveLocalSecretMutation.isPending) return;
+          if (!nextOpen) {
+            setSaveSecretTarget(null);
+            setSaveSecretInput("");
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>补录本地明文密钥</DialogTitle>
+            <DialogDescription>
+              为「{saveSecretTarget?.name}」（前缀{" "}
+              <span className="font-mono">
+                {saveSecretTarget?.keyPrefix || saveSecretTarget?.maskedKey}
+              </span>
+              ）补录完整 <span className="font-mono">sk-...</span>{" "}
+              明文。明文仅加密保存在本机钥匙串/本地库，不会上传第三方。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => void handleSaveLocalSecretSubmit(e)}
+            className="space-y-4 px-6 pb-2"
+          >
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">
+                完整 API Key 明文
+              </span>
+              <Input
+                type="password"
+                value={saveSecretInput}
+                onChange={(e) => setSaveSecretInput(e.target.value)}
+                placeholder="粘贴该密钥创建时保存的 sk-... 完整明文"
+                className="font-mono"
+              />
+            </label>
+            <DialogFooter className="px-0">
+              <Button
+                type="button"
+                variant="neutral"
+                disabled={saveLocalSecretMutation.isPending}
+                onClick={() => {
+                  setSaveSecretTarget(null);
+                  setSaveSecretInput("");
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant="solid"
+                disabled={saveLocalSecretMutation.isPending}
+              >
+                {saveLocalSecretMutation.isPending && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                加密保存到本机
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Action ②: Rotate Key (regenerateKey: true) Modal */}
+      <Dialog
+        open={Boolean(rotateTarget)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && updateTokenMutation.isPending) return;
+          if (!nextOpen) {
+            setRotateTarget(null);
+            setRotateVerifySecret("");
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>轮换生成新密钥</DialogTitle>
+            <DialogDescription>
+              将重置「{rotateTarget?.name}
+              」的密钥值并立即缓存新明文到本机安全库。
+              <strong className="text-danger-text">
+                旧密钥字符串将立即失效
+              </strong>
+              ，请确认没有其他未同步服务正在依赖旧密钥。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => void handleRotateTokenSubmit(e)}
+            className="space-y-4 px-6 pb-2"
+          >
+            {requiresKeyVerification ? (
+              <div className="space-y-2 rounded-control border border-[var(--zd-brand-border)] bg-action-soft/50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-fg-1">
+                    <Lock className="h-3.5 w-3.5 text-action-text" />
+                    轮换密钥安全验证
+                  </span>
+                  {verifySupportsPassword && verifySupportsTotp && (
+                    <div className="inline-flex rounded bg-subtle p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRotateVerifyMethod("password");
+                          setRotateVerifySecret("");
+                        }}
+                        className={cn(
+                          "rounded px-2 py-0.5 font-medium",
+                          rotateVerifyMethod === "password"
+                            ? "bg-surface text-fg-1 shadow-sm"
+                            : "text-fg-2",
+                        )}
+                      >
+                        账户密码
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRotateVerifyMethod("totp");
+                          setRotateVerifySecret("");
+                        }}
+                        className={cn(
+                          "rounded px-2 py-0.5 font-medium",
+                          rotateVerifyMethod === "totp"
+                            ? "bg-surface text-fg-1 shadow-sm"
+                            : "text-fg-2",
+                        )}
+                      >
+                        2FA 口令
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <Input
+                  type={rotateVerifyMethod === "password" ? "password" : "text"}
+                  inputMode={
+                    rotateVerifyMethod === "totp" ? "numeric" : undefined
+                  }
+                  value={rotateVerifySecret}
+                  onChange={(e) => setRotateVerifySecret(e.target.value)}
+                  placeholder={
+                    rotateVerifyMethod === "totp"
+                      ? "请输入 6 位 2FA 动态验证码"
+                      : "请输入当前诛冬账户登录密码"
+                  }
+                  className={rotateVerifyMethod === "totp" ? "font-mono" : ""}
+                />
+              </div>
+            ) : (
+              isPersonalApiKeyMode &&
+              canWriteKeys && (
+                <div className="rounded-control border border-border bg-subtle/60 px-3 py-2 text-[11.5px] text-fg-2">
+                  当前使用写权限个人接口密钥（uak_），自动免密执行单 Key 轮换。
+                </div>
+              )
+            )}
+            <DialogFooter className="px-0">
+              <Button
+                type="button"
+                variant="neutral"
+                disabled={updateTokenMutation.isPending}
+                onClick={() => {
+                  setRotateTarget(null);
+                  setRotateVerifySecret("");
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant="solid"
+                disabled={updateTokenMutation.isPending}
+              >
+                {updateTokenMutation.isPending && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                确认轮换并缓存新明文
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Edit Token & Model Limits Modal */}
+      <Dialog
+        open={Boolean(editTarget)}
+        onOpenChange={(nextOpen) => {
+          if (
+            !nextOpen &&
+            (updateTokenMutation.isPending ||
+              updateModelLimitsMutation.isPending)
+          ) {
+            return;
+          }
+          if (!nextOpen) setEditTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>编辑密钥与模型白名单</DialogTitle>
+            <DialogDescription>
+              调整密钥分组、人民币额度上限、启停状态及模型白名单限制。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => void handleEditTokenSubmit(e)}
+            className="max-h-[70vh] space-y-3.5 overflow-y-auto px-6 pb-2"
+          >
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">
+                密钥名称
+              </span>
+              <Input
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">
+                绑定线路分组
+              </span>
+              <Select value={editGroup} onValueChange={setEditGroup}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {availableGroups.map((g) => (
+                    <SelectItem key={g.name} value={g.name}>
+                      {g.name} ({g.ratioText})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </label>
+
+            <div className="flex items-center justify-between rounded-control border border-border bg-muted/50 px-3 py-2">
+              <span className="text-body font-medium text-fg-1">启用状态</span>
+              <Switch checked={editActive} onCheckedChange={setEditActive} />
+            </div>
+
+            <div className="flex items-center justify-between rounded-control border border-border bg-muted/50 px-3 py-2">
+              <div>
+                <div className="text-body font-medium text-fg-1">不限额度</div>
+                <div className="text-[11.5px] text-fg-3">
+                  关闭后可设置 1:1 人民币额度上限
+                </div>
+              </div>
+              <Switch
+                checked={editUnlimited}
+                onCheckedChange={setEditUnlimited}
+              />
+            </div>
+
+            {!editUnlimited && (
+              <label className="block space-y-1.5">
+                <span className="text-caption font-medium text-fg-1">
+                  额度上限（人民币 ¥）
+                </span>
+                <Input
+                  type="number"
+                  min="0.01"
+                  step="any"
+                  value={editBudgetCny}
+                  onChange={(e) => setEditBudgetCny(e.target.value)}
+                />
+              </label>
+            )}
+
+            <label className="block space-y-1.5">
+              <span className="text-caption font-medium text-fg-1">
+                重置有效天数（留空保持原有效期）
+              </span>
+              <Input
+                type="number"
+                min="1"
+                step="1"
+                value={editExpiresDays}
+                onChange={(e) => setEditExpiresDays(e.target.value)}
+                placeholder="例如：30（留空不改）"
+              />
+            </label>
+
+            <div className="space-y-2 rounded-control border border-border p-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[13px] font-medium text-fg-1">
+                    模型白名单限制
+                  </div>
+                  <div className="text-[11px] text-fg-3">
+                    仅允许该密钥调用指定的模型 ID（逗号或换行分隔）
+                  </div>
+                </div>
+                <Switch
+                  checked={editModelLimitsEnabled}
+                  onCheckedChange={setEditModelLimitsEnabled}
+                />
+              </div>
+              {editModelLimitsEnabled && (
+                <Input
+                  value={editModelLimitsText}
+                  onChange={(e) => setEditModelLimitsText(e.target.value)}
+                  placeholder="例如：claude-sonnet-5-5, gpt-6.2-astra"
+                  className="font-mono text-[12px]"
+                />
+              )}
+            </div>
+
+            <DialogFooter className="px-0">
+              <Button
+                type="button"
+                variant="neutral"
+                disabled={
+                  updateTokenMutation.isPending ||
+                  updateModelLimitsMutation.isPending
+                }
+                onClick={() => setEditTarget(null)}
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant="solid"
+                disabled={
+                  updateTokenMutation.isPending ||
+                  updateModelLimitsMutation.isPending
+                }
+              >
+                {(updateTokenMutation.isPending ||
+                  updateModelLimitsMutation.isPending) && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                保存修改
               </Button>
             </DialogFooter>
           </form>
@@ -3144,10 +4475,14 @@ export function MyAiAppsView({
               <div className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 px-3.5 py-2.5 text-caption">
                 <div className="space-y-0.5">
                   <div className="font-semibold text-fg-1">
-                    当前暂无可用的已启用 API 密钥
+                    {sortedTokens.length > 0
+                      ? "当前暂无含本地明文的已启用 API 密钥"
+                      : "当前暂无可用的已启用 API 密钥"}
                   </div>
                   <div className="text-fg-2">
-                    请先创建一把分组密钥，或检查账户密钥是否已启用。
+                    {sortedTokens.length > 0
+                      ? "服务端哈希存储的密钥需先在主列表「补录本地明文」或「轮换生成新密钥」，也可直接新建管家托管密钥。"
+                      : "请先创建一把分组密钥，或检查账户密钥是否已启用。"}
                   </div>
                 </div>
                 {isAccountLoggedIn && (

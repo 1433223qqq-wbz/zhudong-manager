@@ -1,29 +1,48 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
+  Clock,
   Copy,
+  ExternalLink,
   Gauge,
+  HeartPulse,
   Loader2,
+  Moon,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
+  Sun,
   Wifi,
+  Zap,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import type { AppId } from "@/lib/api/types";
-import { zhudongApi } from "@/lib/api/zhudong";
+import { settingsApi } from "@/lib/api/settings";
 import {
+  formatCnyPrecise,
+  isModelPlazaAuthMode,
+  zhudongApi,
+  type ZhudongKeyBilling,
+} from "@/lib/api/zhudong";
+import {
+  buildZhudongSiteUrl,
   computeEffectiveModelPrice,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
   ZHUDONG_SITE_ORIGIN,
+  ZHUDONG_SITE_PATHS,
 } from "@/config/zhudongCatalog";
 import {
+  useZhudongChannelMonitor,
+  useZhudongModelPlaza,
   useZhudongPricing,
   useZhudongProbeApiKey,
   useZhudongSession,
   useZhudongSiteStatus,
+  useZhudongStatusMeta,
   useZhudongTokens,
 } from "@/hooks/useZhudong";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
@@ -90,14 +109,7 @@ function inferVendorFromModelId(id: string, liveVendor?: string): string {
 
 function formatModelPrice(price: number): string {
   if (!Number.isFinite(price) || price <= 0) return "¥0.00";
-  const rounded = Math.round((price + Number.EPSILON) * 1_000_000) / 1_000_000;
-  const trimmed = rounded.toFixed(5).replace(/0+$/, "");
-  const dotIdx = trimmed.indexOf(".");
-  const decimals = dotIdx === -1 ? 0 : trimmed.length - dotIdx - 1;
-  if (decimals <= 2) {
-    return `¥${rounded.toFixed(2)}`;
-  }
-  return `¥${trimmed}`;
+  return formatCnyPrecise(price, 2, 5);
 }
 
 function formatRatioShort(ratio: number): string {
@@ -106,6 +118,46 @@ function formatRatioShort(ratio: number): string {
   const dotIdx = trimmed.indexOf(".");
   const decimals = dotIdx === -1 ? 0 : trimmed.length - dotIdx - 1;
   return decimals <= 2 ? `${rounded.toFixed(2)}x` : `${trimmed}x`;
+}
+
+function formatContextWindow(tokens: number | null | undefined): string | null {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) {
+    return null;
+  }
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}K`;
+  }
+  return `${tokens}`;
+}
+
+function getLongContextBasisMeta(basis: string | null | undefined): {
+  label: string;
+  tooltip: string;
+  toneClass: string;
+} | null {
+  const norm = (basis ?? "").trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === "whole_request") {
+    return {
+      label: "长上下文·全请求",
+      tooltip:
+        "计费基准 whole_request：当单次请求超过长上下文阈值时，整次请求按长上下文费率计费",
+      toneClass: "bg-warning-soft text-warning-text",
+    };
+  }
+  if (norm === "marginal") {
+    return {
+      label: "长上下文·仅超额",
+      tooltip:
+        "计费基准 marginal：仅超出长上下文阈值的部分按高阶费率计费，阈值内维持基础费率",
+      toneClass: "bg-success-soft text-success-text",
+    };
+  }
+  return null;
 }
 
 function guessTargetAppForVendor(vendor: string): AppId {
@@ -119,6 +171,141 @@ function guessTargetAppForVendor(vendor: string): AppId {
   return "opencode";
 }
 
+function formatHealthStatus(overall: string | null | undefined): {
+  label: string;
+  toneClass: string;
+} {
+  const norm = (overall ?? "").trim().toLowerCase();
+  if (norm === "healthy" || norm === "good" || norm === "ok") {
+    return {
+      label: "运行健康",
+      toneClass: "bg-success-soft text-success-text",
+    };
+  }
+  if (norm === "degraded" || norm === "warning" || norm === "warn") {
+    return {
+      label: "轻度波动",
+      toneClass: "bg-warning-soft text-warning-text",
+    };
+  }
+  if (norm === "unhealthy" || norm === "critical" || norm === "down") {
+    return { label: "异常波动", toneClass: "bg-danger-soft text-danger-text" };
+  }
+  return {
+    label: overall || "监测中",
+    toneClass: "bg-subtle text-fg-2",
+  };
+}
+
+interface ProbeDiagnostic {
+  severity: "warning" | "error" | "info";
+  httpStatus?: number | null;
+  title: string;
+  detail: string;
+  actionKind?: "purchase" | "monitor" | null;
+}
+
+function classifyKeyProbeResult(
+  keyRes: ZhudongKeyBilling | null,
+  rejectedError?: string,
+): ProbeDiagnostic | undefined {
+  if (rejectedError) {
+    return {
+      severity: "error",
+      title: "API Key 探测请求异常",
+      detail: rejectedError,
+    };
+  }
+  if (!keyRes || keyRes.valid) return undefined;
+
+  const status = keyRes.httpStatus ?? null;
+  const reason = (keyRes.errorReason ?? keyRes.errorKind ?? "").toUpperCase();
+
+  if (status === 502 || reason.includes("UPSTREAM")) {
+    return {
+      severity: "warning",
+      httpStatus: 502,
+      title: "上游通道临时异常（您的密钥正常）",
+      detail:
+        "网关返回 502 上游故障掩码，这与您的 API Key 无关，本地密钥不会被清空。请稍后重试或切换其他分组/模型。",
+      actionKind: "monitor",
+    };
+  }
+  if (status === 402 || reason.includes("INSUFFICIENT_QUOTA")) {
+    return {
+      severity: "error",
+      httpStatus: 402,
+      title: "余额、密钥额度或订阅周期已耗尽 (HTTP 402)",
+      detail:
+        keyRes.message ||
+        "当前账户余额、密钥配额或订阅周期额度已用尽，请充值余额或续费套餐后继续调用。",
+      actionKind: "purchase",
+    };
+  }
+  if (
+    status === 429 ||
+    reason.includes("RATE_LIMIT") ||
+    reason.includes("CONCURRENCY")
+  ) {
+    const retryHint =
+      keyRes.retryAfterSeconds != null
+        ? `建议等待 ${keyRes.retryAfterSeconds} 秒后重试。`
+        : "";
+    return {
+      severity: "warning",
+      httpStatus: 429,
+      title: "触发并发或速率限制 (HTTP 429)",
+      detail:
+        `${keyRes.message || "已达到当前通道的并发或 RPM 上限。"} ${retryHint} 如需更高并发可在「充值与订阅」购买 24h 并发加速卡。`.trim(),
+      actionKind: "purchase",
+    };
+  }
+  if (status === 403) {
+    let title = "访问受限或权限不足 (HTTP 403)";
+    if (reason.includes("API_KEY_EXPIRED")) {
+      title = "该 API 密钥已过期 (HTTP 403)";
+    } else if (reason.includes("SUBSCRIPTION")) {
+      title = "订阅套餐未生效、已暂停或已到期 (HTTP 403)";
+    } else if (reason.includes("GROUP")) {
+      title = "无权访问目标线路分组 (HTTP 403)";
+    } else if (reason.includes("BALANCE_DISABLED")) {
+      title = "账户按量余额功能已关闭 (HTTP 403)";
+    }
+    return {
+      severity: "error",
+      httpStatus: 403,
+      title,
+      detail:
+        keyRes.message ||
+        "该错误源于密钥有效期、订阅状态、分组权限或 IP 限制，并非密钥格式错误。",
+      actionKind: reason.includes("SUBSCRIPTION") ? "purchase" : null,
+    };
+  }
+  if (status === 401) {
+    return {
+      severity: "error",
+      httpStatus: 401,
+      title: "API 密钥无效或已被禁用 (HTTP 401)",
+      detail:
+        keyRes.message ||
+        "服务端拒绝了该 sk- 密钥鉴权，请检查密钥是否被删除、轮换或禁用。",
+    };
+  }
+  if (keyRes.networkError) {
+    return {
+      severity: "warning",
+      title: "网络异常或网关暂不可达",
+      detail: keyRes.message || "请检查本机网络连接或代理配置后重试。",
+    };
+  }
+  return {
+    severity: "error",
+    httpStatus: status,
+    title: status ? `密钥探测未通过 (HTTP ${status})` : "密钥探测未通过",
+    detail: keyRes.message || "请核对密钥状态或稍后重试。",
+  };
+}
+
 export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
@@ -128,7 +315,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     reachable: boolean;
     siteLatencyMs?: number | null;
     error?: string;
-    keyWarning?: string;
+    keyDiagnostic?: ProbeDiagnostic;
     keyLatencyMs?: number | null;
     modelCount?: number;
     checkedAt: string;
@@ -147,6 +334,8 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
 
   const sessionQuery = useZhudongSession();
   const session = sessionQuery.data;
+  const canQueryModelPlaza =
+    Boolean(session?.authenticated) && isModelPlazaAuthMode(session?.authMode);
 
   // Clear per-account speed test results whenever user / auth mode changes
   useEffect(() => {
@@ -160,106 +349,260 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     session?.user?.id,
     session?.quickApiKeyMasked,
   ]);
+
+  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
+    /\/+$/,
+    "",
+  );
+  const monitorUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.monitor,
+  );
+  const purchaseUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.purchase,
+  );
+  const modelPlazaUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.modelPlaza,
+  );
+
   const tokensQuery = useZhudongTokens({
     page: 1,
     size: 100,
     enabled: Boolean(session?.authenticated),
   });
   const pricingQuery = useZhudongPricing(true);
-  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
-    /\/+$/,
-    "",
-  );
+  // Strictly gated on JWT / uak_ inside useZhudongModelPlaza (never fires anonymously!)
+  const modelPlazaQuery = useZhudongModelPlaza(session, canQueryModelPlaza);
+  const statusMetaQuery = useZhudongStatusMeta(activeBaseUrl, true);
+  const channelMonitorQuery = useZhudongChannelMonitor(activeBaseUrl, true);
   const siteStatusQuery = useZhudongSiteStatus(activeBaseUrl, true);
   const probeMutation = useZhudongProbeApiKey();
 
-  const hasLivePricing = pricingQuery.data?.source === "live";
+  const peakValleyState =
+    statusMetaQuery.data?.peakValleyState ??
+    pricingQuery.data?.peakValleyState ??
+    null;
+
+  const statusGroupMetaByName = useMemo(() => {
+    const map = new Map<
+      string,
+      NonNullable<typeof statusMetaQuery.data>["groupsMeta"][number]
+    >();
+    for (const gm of statusMetaQuery.data?.groupsMeta ?? []) {
+      const key = gm.name || gm.groupName;
+      if (key) map.set(key, gm);
+    }
+    return map;
+  }, [statusMetaQuery.data]);
+
+  const hasModelPlazaData = Boolean(
+    canQueryModelPlaza &&
+      modelPlazaQuery.data &&
+      modelPlazaQuery.data.groups.length > 0,
+  );
+  const hasLivePricing =
+    hasModelPlazaData ||
+    pricingQuery.data?.source === "live" ||
+    Boolean((statusMetaQuery.data?.groupsMeta.length ?? 0) > 0);
   const hasLiveGroupFilter =
-    hasLivePricing ||
+    hasModelPlazaData ||
+    pricingQuery.data?.source === "live" ||
     Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
 
-  // Strictly use live usable groups when synced; fall back to reference catalog offline
+  // Build commercial groups list with userRateMultiplier, effectiveMultiplier, peak-valley, and channel health
   const groups = useMemo(() => {
     const map = new Map<
       string,
       {
         name: string;
-        ratio: number;
+        baseRatio: number;
+        effectiveRatio: number;
+        userRateMultiplier: number | null;
         ratioText: string;
         note: string;
         highlight: boolean;
+        billingType: string;
+        isValley: boolean | null;
+        isPeak: boolean | null;
+        onlineChannels: number | null;
+        totalChannels: number | null;
       }
     >();
 
-    if (hasLiveGroupFilter && pricingQuery.data) {
-      for (const live of pricingQuery.data.groups) {
-        if (!live.name || live.usable === false) continue;
-        const fallback = fallbackGroupMeta.get(live.name);
-        const liveDesc = live.description?.trim() ?? "";
-        const numericRatio =
-          typeof live.ratio === "number" && Number.isFinite(live.ratio)
-            ? live.ratio
+    if (hasModelPlazaData && modelPlazaQuery.data) {
+      for (const pg of modelPlazaQuery.data.groups) {
+        if (!pg.name) continue;
+        const statusMeta = statusGroupMetaByName.get(pg.name);
+        const fallback = fallbackGroupMeta.get(pg.name);
+        const baseRatio =
+          typeof pg.rateMultiplier === "number" &&
+          Number.isFinite(pg.rateMultiplier)
+            ? pg.rateMultiplier
             : (fallback?.numericRatio ?? 1);
+        const userRatio =
+          typeof pg.userRateMultiplier === "number" &&
+          Number.isFinite(pg.userRateMultiplier) &&
+          pg.userRateMultiplier >= 0
+            ? pg.userRateMultiplier
+            : null;
+        const effectiveRatio =
+          userRatio ?? statusMeta?.effectiveMultiplier ?? baseRatio;
+        const billingType = statusMeta?.billingType || "token";
         const ratioText =
-          live.ratioLabel?.trim() ||
-          (numericRatio === 0
-            ? fallback?.ratioText || "套餐计费"
-            : numericRatio > 0
-              ? `${numericRatio.toFixed(2)}x`
-              : fallback?.ratioText || "标准倍率");
-        map.set(live.name, {
-          name: live.name,
-          ratio: numericRatio,
+          statusMeta?.ratioLabel?.trim() ||
+          (billingType === "per_call"
+            ? statusMeta?.billingLabel || "按次计费"
+            : effectiveRatio === 0
+              ? "套餐计费"
+              : `${effectiveRatio.toFixed(2)}x`);
+        map.set(pg.name, {
+          name: pg.name,
+          baseRatio,
+          effectiveRatio,
+          userRateMultiplier: userRatio,
           ratioText,
-          note: liveDesc || fallback?.note || "商业可用线路分组",
+          note:
+            pg.description?.trim() ||
+            statusMeta?.description?.trim() ||
+            fallback?.note ||
+            "商业可用线路分组",
           highlight: Boolean(
-            live.highlight || (!liveDesc && fallback?.highlight),
+            fallback?.highlight ||
+              pg.isExclusive ||
+              (userRatio != null && userRatio < baseRatio),
           ),
+          billingType,
+          isValley: statusMeta?.isValley ?? null,
+          isPeak: statusMeta?.isPeak ?? null,
+          onlineChannels: statusMeta != null ? statusMeta.onlineChannels : null,
+          totalChannels: statusMeta != null ? statusMeta.totalChannels : null,
         });
       }
       return Array.from(map.values());
     }
 
+    if (hasLiveGroupFilter && pricingQuery.data) {
+      for (const live of pricingQuery.data.groups) {
+        if (!live.name || live.usable === false) continue;
+        const statusMeta = statusGroupMetaByName.get(live.name);
+        const fallback = fallbackGroupMeta.get(live.name);
+        const baseRatio =
+          typeof live.ratio === "number" && Number.isFinite(live.ratio)
+            ? live.ratio
+            : (fallback?.numericRatio ?? 1);
+        const userRatio =
+          typeof live.userRateMultiplier === "number" &&
+          Number.isFinite(live.userRateMultiplier) &&
+          live.userRateMultiplier >= 0
+            ? live.userRateMultiplier
+            : null;
+        const effectiveRatio =
+          userRatio ??
+          live.effectiveMultiplier ??
+          statusMeta?.effectiveMultiplier ??
+          baseRatio;
+        const ratioText =
+          live.ratioLabel?.trim() ||
+          statusMeta?.ratioLabel?.trim() ||
+          (effectiveRatio === 0
+            ? fallback?.ratioText || "套餐计费"
+            : effectiveRatio > 0
+              ? `${effectiveRatio.toFixed(2)}x`
+              : fallback?.ratioText || "标准倍率");
+        map.set(live.name, {
+          name: live.name,
+          baseRatio,
+          effectiveRatio,
+          userRateMultiplier: userRatio,
+          ratioText,
+          note:
+            live.description?.trim() ||
+            statusMeta?.description?.trim() ||
+            fallback?.note ||
+            "商业可用线路分组",
+          highlight: Boolean(live.highlight || fallback?.highlight),
+          billingType: live.billingType || statusMeta?.billingType || "token",
+          isValley: statusMeta?.isValley ?? null,
+          isPeak: statusMeta?.isPeak ?? null,
+          onlineChannels:
+            live.onlineChannels ?? statusMeta?.onlineChannels ?? null,
+          totalChannels:
+            live.totalChannels ?? statusMeta?.totalChannels ?? null,
+        });
+      }
+      if (map.size > 0) return Array.from(map.values());
+    }
+
+    // Fallback + public status-meta merge for sk- / anonymous / offline
     for (const g of ZHUDONG_FALLBACK_GROUPS) {
       map.set(g.name, {
         name: g.name,
-        ratio: g.numericRatio,
+        baseRatio: g.numericRatio,
+        effectiveRatio: g.numericRatio,
+        userRateMultiplier: null,
         ratioText: g.ratioText,
         note: g.note,
         highlight: g.highlight,
+        billingType: g.ratioText.includes("按次") ? "per_call" : "token",
+        isValley: null,
+        isPeak: null,
+        onlineChannels: null,
+        totalChannels: null,
       });
     }
-    for (const live of pricingQuery.data?.groups ?? []) {
-      if (!live.name) continue;
-      const existing = map.get(live.name);
-      const liveDesc = live.description?.trim() ?? "";
-      const numericRatio =
-        typeof live.ratio === "number" && Number.isFinite(live.ratio)
-          ? live.ratio
-          : (existing?.ratio ?? 1);
-      map.set(live.name, {
-        name: live.name,
-        ratio: numericRatio,
+    for (const sm of statusMetaQuery.data?.groupsMeta ?? []) {
+      const name = sm.name || sm.groupName;
+      if (!name) continue;
+      const existing = map.get(name);
+      const baseRatio =
+        typeof sm.rateMultiplier === "number" &&
+        Number.isFinite(sm.rateMultiplier)
+          ? sm.rateMultiplier
+          : (existing?.baseRatio ?? 1);
+      const effectiveRatio = sm.effectiveMultiplier ?? baseRatio;
+      map.set(name, {
+        name,
+        baseRatio,
+        effectiveRatio,
+        userRateMultiplier: null,
         ratioText:
-          live.ratioLabel?.trim() ||
-          (numericRatio === 0
-            ? existing?.ratioText || "套餐计费"
-            : numericRatio > 0
-              ? `${numericRatio.toFixed(2)}x`
-              : existing?.ratioText || "标准倍率"),
-        note: liveDesc || existing?.note || "商业可用线路分组",
-        highlight: Boolean(live.highlight || existing?.highlight),
+          sm.ratioLabel?.trim() ||
+          (sm.billingType === "per_call"
+            ? sm.billingLabel || "按次计费"
+            : effectiveRatio === 0
+              ? "套餐计费"
+              : `${effectiveRatio.toFixed(2)}x`),
+        note: sm.description?.trim() || existing?.note || "商业可用线路分组",
+        highlight: Boolean(existing?.highlight || sm.isValley),
+        billingType: sm.billingType || existing?.billingType || "token",
+        isValley: sm.isValley ?? null,
+        isPeak: sm.isPeak ?? null,
+        onlineChannels: sm.onlineChannels,
+        totalChannels: sm.totalChannels,
       });
     }
     return Array.from(map.values());
-  }, [hasLiveGroupFilter, pricingQuery.data]);
+  }, [
+    hasLiveGroupFilter,
+    hasModelPlazaData,
+    modelPlazaQuery.data,
+    pricingQuery.data,
+    statusGroupMetaByName,
+    statusMetaQuery.data?.groupsMeta,
+  ]);
 
   const groupRatioMap = useMemo(
-    () => new Map(groups.map((g) => [g.name, g.ratio])),
+    () => new Map(groups.map((g) => [g.name, g.effectiveRatio])),
+    [groups],
+  );
+  const groupInfoByName = useMemo(
+    () => new Map(groups.map((g) => [g.name, g])),
     [groups],
   );
 
-  // Strictly use live models when synced; fall back to reference catalog offline
+  // Build unified model catalog with native 1:1 CNY pricing + longContextBasis + capabilities
   const models = useMemo(() => {
     const map = new Map<
       string,
@@ -274,10 +617,79 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         cacheReadPrice: number | null;
         description: string;
         tag: string;
+        longContextBasis: string | null;
+        contextWindow: number | null;
+        reasoning: boolean;
+        toolCall: boolean;
       }
     >();
 
-    if (hasLivePricing && pricingQuery.data) {
+    if (hasModelPlazaData && modelPlazaQuery.data) {
+      for (const pg of modelPlazaQuery.data.groups) {
+        for (const pm of pg.models ?? []) {
+          if (!pm.name) continue;
+          const existing = map.get(pm.name);
+          const fallback = fallbackModelMeta.get(pm.name);
+          const basePricing = pm.officialPricing ?? pm.pricing;
+          const inPrice = basePricing?.inputPrice ?? 0;
+          const outPrice = basePricing?.outputPrice ?? 0;
+          const cacheRead = basePricing?.cacheReadPrice ?? null;
+          if (existing) {
+            if (pg.name && !existing.groups.includes(pg.name)) {
+              existing.groups.push(pg.name);
+            }
+            if (existing.inPrice <= 0 && inPrice > 0) {
+              existing.inPrice = inPrice;
+              existing.outPrice = outPrice;
+            }
+            if (
+              existing.cacheReadPrice == null &&
+              typeof cacheRead === "number" &&
+              Number.isFinite(cacheRead)
+            ) {
+              existing.cacheReadPrice = cacheRead;
+            }
+            if (!existing.longContextBasis && pm.longContextBasis) {
+              existing.longContextBasis = pm.longContextBasis;
+            }
+            if (!existing.contextWindow && pm.contextWindow) {
+              existing.contextWindow = pm.contextWindow;
+            }
+            existing.reasoning = existing.reasoning || Boolean(pm.reasoning);
+            existing.toolCall = existing.toolCall || Boolean(pm.toolCall);
+          } else {
+            map.set(pm.name, {
+              id: pm.name,
+              vendor: inferVendorFromModelId(pm.name, fallback?.vendor),
+              protocol:
+                pm.platform?.trim() ||
+                fallback?.protocol ||
+                "OpenAI Compatible",
+              groups: pg.name ? [pg.name] : ["default"],
+              billing: pm.billingType || fallback?.billing || "token",
+              inPrice: inPrice > 0 ? inPrice : (fallback?.inPrice ?? 0),
+              outPrice: outPrice > 0 ? outPrice : (fallback?.outPrice ?? 0),
+              cacheReadPrice:
+                typeof cacheRead === "number" && Number.isFinite(cacheRead)
+                  ? cacheRead
+                  : (fallback?.cacheReadPrice ?? null),
+              description: fallback?.description || "",
+              tag: fallback?.tag || "",
+              longContextBasis: pm.longContextBasis ?? null,
+              contextWindow: pm.contextWindow ?? null,
+              reasoning: Boolean(pm.reasoning),
+              toolCall: Boolean(pm.toolCall),
+            });
+          }
+        }
+      }
+      if (map.size > 0) return Array.from(map.values());
+    }
+
+    if (
+      pricingQuery.data?.source === "live" &&
+      pricingQuery.data.models.length > 0
+    ) {
       for (const live of pricingQuery.data.models) {
         if (!live.id) continue;
         const fallback = fallbackModelMeta.get(live.id);
@@ -300,6 +712,10 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
               : (fallback?.cacheReadPrice ?? null),
           description: live.description?.trim() || fallback?.description || "",
           tag: live.tag?.trim() || fallback?.tag || "",
+          longContextBasis: live.longContextBasis ?? null,
+          contextWindow: live.contextWindow ?? null,
+          reasoning: Boolean(live.reasoning),
+          toolCall: Boolean(live.toolCall),
         });
       }
       return Array.from(map.values());
@@ -317,6 +733,10 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         cacheReadPrice: m.cacheReadPrice ?? null,
         description: m.description ?? "",
         tag: m.tag,
+        longContextBasis: null,
+        contextWindow: null,
+        reasoning: false,
+        toolCall: false,
       });
     }
     for (const live of pricingQuery.data?.models ?? []) {
@@ -338,6 +758,10 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
               : existing.cacheReadPrice,
           description: live.description?.trim() || existing.description,
           tag: live.tag || existing.tag,
+          longContextBasis: live.longContextBasis ?? existing.longContextBasis,
+          contextWindow: live.contextWindow ?? existing.contextWindow,
+          reasoning: Boolean(live.reasoning ?? existing.reasoning),
+          toolCall: Boolean(live.toolCall ?? existing.toolCall),
         });
       } else {
         map.set(live.id, {
@@ -355,13 +779,16 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
               : null,
           description: live.description?.trim() || "",
           tag: live.tag || "",
+          longContextBasis: live.longContextBasis ?? null,
+          contextWindow: live.contextWindow ?? null,
+          reasoning: Boolean(live.reasoning),
+          toolCall: Boolean(live.toolCall),
         });
       }
     }
     return Array.from(map.values());
-  }, [hasLivePricing, pricingQuery.data]);
+  }, [hasModelPlazaData, modelPlazaQuery.data, pricingQuery.data]);
 
-  // Dynamically include any live vendors from Rust (Google, xAI, 通义千问, MiniMax, 其他...)
   const vendorOptions = useMemo(() => {
     const baseSet = new Set<string>(BASE_VENDORS);
     const dynamicVendors = new Set<string>();
@@ -416,32 +843,29 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     });
   }, [models, deferredSearch, vendorFilter, groupFilter]);
 
+  const handleOpenExternal = async (url: string) => {
+    try {
+      await settingsApi.openExternal(url);
+    } catch (error) {
+      toast.error("打开外部链接失败", {
+        description: extractErrorMessage(error) || undefined,
+      });
+    }
+  };
+
   const handleRefreshPricing = async () => {
     try {
-      const res = await pricingQuery.refetch();
+      const tasks: Promise<unknown>[] = [
+        pricingQuery.refetch(),
+        statusMetaQuery.refetch(),
+        channelMonitorQuery.refetch(),
+      ];
+      if (canQueryModelPlaza) {
+        tasks.push(modelPlazaQuery.refetch());
+      }
+      await Promise.allSettled(tasks);
       if (!mountedRef.current) return;
-      if (res.error) {
-        toast.error("刷新模型价格失败", {
-          description: extractErrorMessage(res.error) || undefined,
-        });
-        return;
-      }
-      if (res.data?.source === "live") {
-        const modelCount = res.data.models.length;
-        const groupCount = res.data.groups.filter(
-          (g) => g.usable !== false,
-        ).length;
-        toast.success("已同步站点实时定价目录", {
-          description:
-            modelCount > 0 || groupCount > 0
-              ? `已获取 ${groupCount} 个可用分组与 ${modelCount} 个模型最新倍率`
-              : undefined,
-        });
-      } else {
-        toast.warning("实时价格拉取未成功，当前使用内置静态参考价", {
-          description: "请检查网络连接或稍后重试",
-        });
-      }
+      toast.success("已刷新模型广场定价、峰谷时段与渠道监控快照");
     } catch (error) {
       if (!mountedRef.current) return;
       toast.error("刷新模型价格失败", {
@@ -456,48 +880,68 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     speedTestingRef.current = true;
     setIsTestingSpeed(true);
     try {
-      const enabledTokens = (tokensQuery.data?.items ?? []).filter(
-        (t) => t.status === 1 && Boolean(t.key),
-      );
       const usableGroupNames = new Set(groups.map((g) => g.name));
-      const firstEnabledToken =
+      const activeLocalTokens = (tokensQuery.data?.items ?? []).filter(
+        (t) =>
+          (t.status === 1 || t.statusText?.toLowerCase() === "active") &&
+          (t.id <= 0 || t.hasPlaintext),
+      );
+      const firstToken =
         (hasLiveGroupFilter && usableGroupNames.size > 0
-          ? enabledTokens.find(
+          ? activeLocalTokens.find(
               (t) => Boolean(t.group) && usableGroupNames.has(t.group),
             )
-          : undefined) ?? enabledTokens[0];
-      const shouldProbeKey =
-        session?.authMode === "api_key" ||
-        (Boolean(session?.authenticated) && Boolean(firstEnabledToken?.key));
-      let probeKeyArg =
-        session?.authMode === "api_key" ? undefined : firstEnabledToken?.key;
-      let revealError: string | undefined;
-      if (
-        probeKeyArg &&
-        (probeKeyArg.includes("*") || probeKeyArg.includes("•")) &&
-        firstEnabledToken &&
-        firstEnabledToken.id > 0
-      ) {
-        try {
-          probeKeyArg = await zhudongApi.revealTokenKey(firstEnabledToken.id);
-          if (
-            !probeKeyArg ||
-            probeKeyArg.includes("*") ||
-            probeKeyArg.includes("•")
-          ) {
-            revealError = "未能获取完整明文密钥，无法执行密钥探测";
-            probeKeyArg = undefined;
+          : undefined) ?? activeLocalTokens[0];
+
+      const isQuickKey = session?.authMode === "api_key";
+      let probeKeyArg: string | undefined = isQuickKey
+        ? undefined
+        : firstToken?.key;
+      let shouldProbeKey = isQuickKey || Boolean(firstToken);
+      let vaultInfoNotice: ProbeDiagnostic | undefined;
+
+      if (!isQuickKey && firstToken && firstToken.id > 0) {
+        const raw = probeKeyArg?.trim() ?? "";
+        if (!raw || raw.includes("*") || raw.includes("•")) {
+          try {
+            const revealed = await zhudongApi.revealTokenKey(firstToken.id);
+            if (
+              revealed &&
+              !revealed.includes("*") &&
+              !revealed.includes("•")
+            ) {
+              probeKeyArg = revealed;
+            } else {
+              shouldProbeKey = false;
+              vaultInfoNotice = {
+                severity: "info",
+                title: "已跳过密钥探针（本机未缓存明文密钥）",
+                detail:
+                  "网关基础连通性正常；如需同时测试推理密钥响应，请在「我的 AI 应用」补录本地明文或新建托管密钥。",
+              };
+            }
+          } catch {
+            shouldProbeKey = false;
+            vaultInfoNotice = {
+              severity: "info",
+              title: "已跳过密钥探针（本机未缓存明文密钥）",
+              detail:
+                "网关基础连通性正常；如需同时测试推理密钥响应，请在「我的 AI 应用」补录本地明文或新建托管密钥。",
+            };
           }
-        } catch (error) {
-          revealError =
-            extractErrorMessage(error) || "获取明文密钥失败，无法执行密钥探测";
-          probeKeyArg = undefined;
         }
+      } else if (!isQuickKey && session?.authenticated && !firstToken) {
+        vaultInfoNotice = {
+          severity: "info",
+          title: "仅检测网关连通性（本机暂无含明文的可用密钥）",
+          detail:
+            "如需附带探测推理 API Key 状态，请在「我的 AI 应用」补录明文、轮换或新建托管密钥。",
+        };
       }
 
       const [statusRes, probeRes] = await Promise.allSettled([
         siteStatusQuery.refetch(),
-        shouldProbeKey && !revealError
+        shouldProbeKey
           ? probeMutation.mutateAsync(probeKeyArg)
           : Promise.resolve(null),
       ]);
@@ -518,32 +962,34 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       const siteLatency = reachable ? (statusData?.latencyMs ?? null) : null;
       const errorMsg = statusData?.error || statusError;
       const keyRes = probeRes.status === "fulfilled" ? probeRes.value : null;
-      const keyProbeError = revealError
-        ? revealError
-        : shouldProbeKey && !keyRes?.valid
-          ? probeRes.status === "rejected"
-            ? extractErrorMessage(probeRes.reason) || "API Key 探测请求失败"
-            : keyRes?.message || "当前 API Key 鉴权未通过或不可用"
+      const keyRejectedErr =
+        probeRes.status === "rejected"
+          ? extractErrorMessage(probeRes.reason) || "API Key 探测请求失败"
           : undefined;
+      const keyDiagnostic =
+        vaultInfoNotice ??
+        (shouldProbeKey
+          ? classifyKeyProbeResult(keyRes, keyRejectedErr)
+          : undefined);
 
       setSpeedResult({
         reachable,
         siteLatencyMs: siteLatency,
         error: reachable ? undefined : errorMsg,
-        keyWarning: reachable ? keyProbeError : undefined,
+        keyDiagnostic: reachable ? keyDiagnostic : undefined,
         keyLatencyMs: keyRes?.valid ? keyRes.latencyMs : null,
         modelCount: keyRes?.valid ? keyRes.models?.length : undefined,
         checkedAt: new Date().toLocaleTimeString("zh-CN"),
       });
 
       if (reachable) {
-        if (shouldProbeKey && !keyRes?.valid) {
+        if (keyDiagnostic && keyDiagnostic.severity !== "info") {
           toast.warning(
             siteLatency != null
-              ? `诛冬网关连通正常（${siteLatency}ms），但密钥探测未通过`
-              : "诛冬网关连通正常，但密钥探测未通过",
+              ? `诛冬网关连通正常（${siteLatency}ms），${keyDiagnostic.title}`
+              : keyDiagnostic.title,
             {
-              description: keyProbeError,
+              description: keyDiagnostic.detail,
             },
           );
         } else {
@@ -555,7 +1001,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
               description:
                 keyRes?.valid && keyRes.models.length > 0
                   ? `已探测到 ${keyRes.models.length} 个可用模型（密钥响应 ${keyRes.latencyMs}ms）`
-                  : undefined,
+                  : keyDiagnostic?.title,
             },
           );
         }
@@ -583,6 +1029,10 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
 
   const testingSpeed =
     isTestingSpeed || siteStatusQuery.isFetching || probeMutation.isPending;
+  const isRefreshingCatalog =
+    pricingQuery.isFetching ||
+    modelPlazaQuery.isFetching ||
+    statusMetaQuery.isFetching;
   const effectiveReachable = speedResult
     ? speedResult.reachable
     : siteStatusQuery.data?.reachable;
@@ -595,25 +1045,46 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     ? speedResult.error
     : siteStatusQuery.data?.error;
 
+  const monitorSnapshot = channelMonitorQuery.data;
+  const hideThroughput = Boolean(
+    siteStatusQuery.data?.status?.publicSettings
+      ?.channelMonitorHideThroughput ||
+      (monitorSnapshot?.metrics?.hasTraffic &&
+        monitorSnapshot.metrics.requestCount === 0),
+  );
+  const monitorHealthMeta = formatHealthStatus(
+    monitorSnapshot?.health?.overall,
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <AppPageHeader
         icon={<Gauge className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
-        title="模型与线路"
-        subtitle={`${groups.length} 可用分组 · ${models.length} 模型 · ${hasLivePricing ? "已与站点实时同步" : "内置参考目录"}`}
+        title="模型广场与测速"
+        subtitle={`${groups.length} 可用分组 / ${models.length} 模型 / ${hasModelPlazaData ? "模型广场专属折扣已同步" : hasLivePricing ? "站点实时元数据已同步" : "内置参考目录"}`}
         actions={
           <div className="flex items-center gap-2">
             <Button
               type="button"
+              variant="quiet"
+              size="compact"
+              onClick={() => void handleOpenExternal(monitorUrl)}
+            >
+              <HeartPulse className="h-3.5 w-3.5 text-action-text" />
+              渠道监控
+              <ExternalLink className="h-3 w-3 opacity-70" />
+            </Button>
+            <Button
+              type="button"
               variant="neutral"
               size="compact"
-              disabled={pricingQuery.isFetching}
+              disabled={isRefreshingCatalog}
               onClick={() => void handleRefreshPricing()}
             >
               <RefreshCw
                 className={cn(
                   "h-3.5 w-3.5",
-                  pricingQuery.isFetching && "animate-spin",
+                  isRefreshingCatalog && "animate-spin",
                 )}
               />
               刷新价格
@@ -640,84 +1111,345 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         id="main-content"
         className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-5"
       >
-        <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-6">
-          {/* Live Gateway Status Strip */}
-          <section className="zd-hero flex flex-wrap items-center justify-between gap-4 rounded-panel px-5 py-4">
-            <div className="flex items-center gap-3">
-              <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-action-soft text-action-text">
-                <Wifi className="h-4 w-4" />
-              </span>
-              <div>
-                <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
-                  <span>诛冬API 统一网关</span>
-                  <span className="font-mono text-[12px] font-normal text-fg-2">
-                    {activeBaseUrl}
-                  </span>
-                </div>
-                <div className="text-caption text-fg-2">
-                  64MB 超大请求体 · 600s 读写超时 · 流式直出无缓冲 · 自动规范化
-                  /v1 路径
+        <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5">
+          {/* 1. Live Gateway Status Strip + Classified Diagnostic */}
+          <section className="zd-hero space-y-3 rounded-panel px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-action-soft text-action-text">
+                  <Wifi className="h-4 w-4" />
+                </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-[14px] font-semibold text-fg-1">
+                    <span>诛冬API 统一网关</span>
+                    <span className="font-mono text-[12px] font-normal text-fg-2">
+                      {activeBaseUrl}
+                    </span>
+                  </div>
+                  <div className="text-caption text-fg-2">
+                    1:1 人民币元直扣 / 64MB 超大请求体 / 600s 读写超时 /
+                    流式直出无缓冲
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-4 text-caption tabular-nums">
-              <div className="text-end" title={effectiveError || undefined}>
-                <div className="text-fg-3">网关延迟</div>
-                {effectiveReachable === true ? (
-                  <div className="font-mono text-[14px] font-semibold text-success-text">
-                    {effectiveLatency != null
-                      ? `${effectiveLatency} ms`
-                      : "在线"}
-                  </div>
-                ) : effectiveReachable === false ? (
-                  <div className="font-mono text-[14px] font-semibold text-danger-text">
-                    不可达
-                  </div>
-                ) : (
-                  <div className="font-mono text-[14px] font-semibold text-fg-3">
-                    {siteStatusQuery.isLoading ? "检测中..." : "—"}
+              <div className="flex items-center gap-4 text-caption tabular-nums">
+                <div className="text-end" title={effectiveError || undefined}>
+                  <div className="text-fg-3">网关延迟</div>
+                  {effectiveReachable === true ? (
+                    <div className="font-mono text-[14px] font-semibold text-success-text">
+                      {effectiveLatency != null
+                        ? `${effectiveLatency} ms`
+                        : "在线"}
+                    </div>
+                  ) : effectiveReachable === false ? (
+                    <div className="font-mono text-[14px] font-semibold text-danger-text">
+                      不可达
+                    </div>
+                  ) : (
+                    <div className="font-mono text-[14px] font-semibold text-fg-3">
+                      {siteStatusQuery.isLoading ? "检测中..." : "—"}
+                    </div>
+                  )}
+                </div>
+                {speedResult?.checkedAt && (
+                  <div className="border-s border-border ps-4 text-end">
+                    <div className="text-fg-3">上次实测</div>
+                    <div className="font-mono text-[12px] text-fg-1">
+                      {speedResult.checkedAt}
+                      {speedResult.modelCount
+                        ? ` / ${speedResult.modelCount} 模型`
+                        : speedResult.keyDiagnostic
+                          ? speedResult.keyDiagnostic.httpStatus === 502
+                            ? " / 上游临时异常"
+                            : speedResult.keyDiagnostic.severity === "info"
+                              ? " / 网关正常"
+                              : ` / HTTP ${speedResult.keyDiagnostic.httpStatus ?? "异常"}`
+                          : ""}
+                    </div>
                   </div>
                 )}
               </div>
-              {speedResult?.checkedAt && (
-                <div
-                  className="border-s border-border ps-4 text-end"
-                  title={speedResult.keyWarning || undefined}
-                >
-                  <div className="text-fg-3">上次实测</div>
-                  <div className="font-mono text-[12px] text-fg-1">
-                    {speedResult.checkedAt}
-                    {speedResult.modelCount
-                      ? ` · ${speedResult.modelCount} 模型`
-                      : speedResult.keyWarning
-                        ? " · 密钥未通过"
-                        : ""}
+            </div>
+
+            {/* Classified Speed-Test / Key Probe Diagnostic Banner */}
+            {speedResult?.keyDiagnostic && (
+              <div
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3 rounded-control border px-3.5 py-2.5 text-[12.5px]",
+                  speedResult.keyDiagnostic.severity === "error"
+                    ? "border-danger/40 bg-danger-soft text-danger-text"
+                    : speedResult.keyDiagnostic.severity === "warning"
+                      ? "border-warning/45 bg-warning-soft text-warning-text"
+                      : "border-border bg-subtle/80 text-fg-2",
+                )}
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  {speedResult.keyDiagnostic.severity === "info" ? (
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-success-text" />
+                  ) : (
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  )}
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold">
+                      {speedResult.keyDiagnostic.title}
+                    </div>
+                    <div className="opacity-90">
+                      {speedResult.keyDiagnostic.detail}
+                    </div>
                   </div>
                 </div>
-              )}
-            </div>
+                {speedResult.keyDiagnostic.actionKind === "purchase" && (
+                  <Button
+                    type="button"
+                    variant="solid"
+                    size="compact"
+                    onClick={() => void handleOpenExternal(purchaseUrl)}
+                  >
+                    前往充值 / 买并发卡
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+                {speedResult.keyDiagnostic.actionKind === "monitor" && (
+                  <Button
+                    type="button"
+                    variant="neutral"
+                    size="compact"
+                    onClick={() => void handleOpenExternal(monitorUrl)}
+                  >
+                    查看渠道监控
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+            )}
           </section>
 
-          {/* Commercial Groups Grid */}
+          {/* 2. Real-time DeepSeek Peak/Valley Banner + Channel Monitor Snapshot */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* DeepSeek Peak / Valley Banner */}
+            <section
+              className={cn(
+                "zd-card flex flex-col justify-between gap-3 rounded-panel p-4",
+                peakValleyState?.isValley &&
+                  "border-success/40 bg-success-soft/25",
+              )}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className={cn(
+                      "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
+                      peakValleyState?.isValley
+                        ? "bg-success-soft text-success-text"
+                        : "bg-action-soft text-action-text",
+                    )}
+                  >
+                    {peakValleyState?.isValley ? (
+                      <Moon className="h-4 w-4" />
+                    ) : (
+                      <Sun className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="m-0 text-[13.5px] font-semibold text-fg-1">
+                        DeepSeek 官 Key 实时峰谷电价
+                      </h3>
+                      {peakValleyState ? (
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[10.5px] font-semibold",
+                            peakValleyState.isValley
+                              ? "bg-success-soft text-success-text"
+                              : "zd-amber-pill",
+                          )}
+                        >
+                          {peakValleyState.label ||
+                            (peakValleyState.isValley
+                              ? "低谷特惠"
+                              : "高峰时段")}
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] text-fg-3">
+                          {statusMetaQuery.isLoading ? "同步中..." : "待同步"}
+                        </span>
+                      )}
+                    </div>
+                    <p className="m-0 mt-0.5 text-[12px] text-fg-2">
+                      {peakValleyState
+                        ? peakValleyState.nextTransitionHint ||
+                          peakValleyState.nextChange ||
+                          "deepseek官key 分组按北京时间自动切换峰谷倍率"
+                        : "deepseek官key 分组低谷 0.35x / 高峰 0.70x 自动调价"}
+                    </p>
+                  </div>
+                </div>
+                {peakValleyState && (
+                  <div className="shrink-0 text-end">
+                    <div className="text-[11px] text-fg-3">当前倍率</div>
+                    <div
+                      className={cn(
+                        "font-mono text-[18px] font-bold tabular-nums",
+                        peakValleyState.isValley
+                          ? "text-success-text"
+                          : "text-action-text",
+                      )}
+                    >
+                      {formatRatioShort(
+                        peakValleyState.currentRatio ||
+                          peakValleyState.multiplier ||
+                          peakValleyState.ratio,
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {peakValleyState && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5 text-[11.5px] text-fg-3">
+                  <span className="font-mono tabular-nums">
+                    高峰 {formatRatioShort(peakValleyState.peakRatio)} / 低谷{" "}
+                    {formatRatioShort(peakValleyState.valleyRatio)}
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="h-3 w-3" />
+                    {peakValleyState.timezone || "Asia/Shanghai"}
+                    {peakValleyState.isWorkday ? "（工作日）" : "（非工作日）"}
+                  </span>
+                </div>
+              )}
+            </section>
+
+            {/* Channel Monitor V2 Snapshot Summary */}
+            <section className="zd-card flex flex-col justify-between gap-3 rounded-panel p-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-subtle text-fg-1">
+                    <HeartPulse className="h-4 w-4 text-action-text" />
+                  </span>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="m-0 text-[13.5px] font-semibold text-fg-1">
+                        全站渠道监控快照
+                      </h3>
+                      {monitorSnapshot?.health && (
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[10.5px] font-semibold",
+                            monitorHealthMeta.toneClass,
+                          )}
+                        >
+                          {monitorHealthMeta.label} ·{" "}
+                          {Math.round(monitorSnapshot.health.score)} 分
+                        </span>
+                      )}
+                    </div>
+                    <p className="m-0 mt-0.5 text-[12px] text-fg-2">
+                      基于全站实时推理遥测计算的成功率、首字延迟与缓存命中率
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  size="compact"
+                  onClick={() => void handleOpenExternal(monitorUrl)}
+                >
+                  完整监控
+                  <ExternalLink className="h-3 w-3" />
+                </Button>
+              </div>
+
+              {channelMonitorQuery.isLoading ? (
+                <div className="flex items-center gap-2 text-caption text-fg-3">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  正在获取渠道监控快照...
+                </div>
+              ) : monitorSnapshot?.metrics &&
+                monitorSnapshot.metrics.hasTraffic ? (
+                <div className="grid grid-cols-3 gap-2 border-t border-border pt-2.5 text-[12px] tabular-nums">
+                  <div>
+                    <div className="text-[11px] text-fg-3">请求成功率</div>
+                    <div className="font-mono text-[14px] font-semibold text-success-text">
+                      {(monitorSnapshot.metrics.successRate * 100).toFixed(1)}%
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-fg-3">首字 TTFT P50</div>
+                    <div className="font-mono text-[14px] font-semibold text-fg-1">
+                      {monitorSnapshot.metrics.ttft &&
+                      monitorSnapshot.metrics.ttft.p50Ms > 0
+                        ? `${Math.round(monitorSnapshot.metrics.ttft.p50Ms)} ms`
+                        : monitorSnapshot.metrics.ttft &&
+                            monitorSnapshot.metrics.ttft.avgMs > 0
+                          ? `${Math.round(monitorSnapshot.metrics.ttft.avgMs)} ms`
+                          : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-fg-3">
+                      {hideThroughput ? "平均缓存命中" : "实时吞吐"}
+                    </div>
+                    <div className="font-mono text-[14px] font-semibold text-fg-1">
+                      {hideThroughput
+                        ? `${(monitorSnapshot.metrics.cacheRate * 100).toFixed(1)}%`
+                        : `${Math.round(monitorSnapshot.metrics.rpm)} RPM`}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between border-t border-border pt-2.5 text-[12px] text-fg-3">
+                  <span>
+                    {channelMonitorQuery.isError
+                      ? "监控快照暂不可用，可点击右侧打开官网监控页"
+                      : "当前统计窗口暂无活跃流量采样"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenExternal(monitorUrl)}
+                    className="font-medium text-action-text hover:underline"
+                  >
+                    打开 /monitor
+                  </button>
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* 3. Commercial Groups Grid */}
           <section className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="m-0 text-section text-fg-1">
                 商业分组与倍率总览（点击卡片筛选该分组模型）
               </h3>
-              {groupFilter !== "全部" && (
+              <div className="flex items-center gap-3">
+                {groupFilter !== "全部" && (
+                  <button
+                    type="button"
+                    onClick={() => setGroupFilter("全部")}
+                    className="text-caption font-medium text-action-text hover:underline"
+                  >
+                    清除分组筛选 ({groupFilter})
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setGroupFilter("全部")}
-                  className="text-caption font-medium text-action-text hover:underline"
+                  onClick={() => void handleOpenExternal(modelPlazaUrl)}
+                  className="inline-flex items-center gap-1 text-caption font-medium text-fg-2 hover:text-action-text"
                 >
-                  清除分组筛选 ({groupFilter})
+                  官网模型广场
+                  <ExternalLink className="h-3 w-3" />
                 </button>
-              )}
+              </div>
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {groups.map((g) => {
                 const selected = groupFilter === g.name;
+                const hasPersonalDiscount =
+                  g.userRateMultiplier != null &&
+                  g.baseRatio > 0 &&
+                  Math.abs(g.userRateMultiplier - g.baseRatio) > 0.001;
                 return (
                   <button
                     key={g.name}
@@ -734,9 +1466,34 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                     )}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <span className="text-[13.5px] font-semibold leading-snug text-fg-1">
-                        {g.name}
-                      </span>
+                      <div className="min-w-0">
+                        <span className="text-[13.5px] font-semibold leading-snug text-fg-1">
+                          {g.name}
+                        </span>
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {hasPersonalDiscount && (
+                            <span className="inline-flex items-center gap-0.5 rounded-full bg-success-soft px-1.5 py-px text-[10px] font-semibold text-success-text">
+                              <Zap className="h-2.5 w-2.5" />
+                              专属折后 {formatRatioShort(g.userRateMultiplier!)}
+                            </span>
+                          )}
+                          {g.isValley === true && (
+                            <span className="rounded-full bg-success-soft px-1.5 py-px text-[10px] font-semibold text-success-text">
+                              当前低谷
+                            </span>
+                          )}
+                          {g.isPeak === true && (
+                            <span className="rounded-full bg-warning-soft px-1.5 py-px text-[10px] font-semibold text-warning-text">
+                              当前高峰
+                            </span>
+                          )}
+                          {g.totalChannels != null && g.totalChannels > 0 && (
+                            <span className="rounded bg-subtle px-1.5 py-px font-mono text-[10px] text-fg-3">
+                              在线 {g.onlineChannels ?? 0}/{g.totalChannels}
+                            </span>
+                          )}
+                        </div>
+                      </div>
                       <span
                         className={cn(
                           "shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold",
@@ -755,7 +1512,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
             </div>
           </section>
 
-          {/* Searchable Models Table */}
+          {/* 4. Searchable Models Table */}
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -795,7 +1552,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                       <th className="px-4 py-2.5 font-semibold">厂商 / 协议</th>
                       <th className="px-4 py-2.5 font-semibold">推荐分组</th>
                       <th className="px-4 py-2.5 text-right font-semibold">
-                        参考计费（输入 / 输出）
+                        人民币计费（输入 / 输出）
                       </th>
                       <th className="px-4 py-2.5 text-right font-semibold">
                         操作
@@ -819,13 +1576,28 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                           groupFilter,
                           groupRatioMap,
                         );
+                        const appliedGroupMeta = effectivePrice.appliedGroupName
+                          ? groupInfoByName.get(effectivePrice.appliedGroupName)
+                          : undefined;
+                        const hasUserDiscount = Boolean(
+                          appliedGroupMeta?.userRateMultiplier != null &&
+                            appliedGroupMeta.baseRatio > 0 &&
+                            Math.abs(
+                              appliedGroupMeta.userRateMultiplier -
+                                appliedGroupMeta.baseRatio,
+                            ) > 0.001,
+                        );
+                        const longCtxMeta = getLongContextBasisMeta(
+                          m.longContextBasis,
+                        );
+                        const ctxText = formatContextWindow(m.contextWindow);
                         return (
                           <tr
                             key={m.id}
                             className="transition-colors hover:bg-muted/40"
                           >
                             <td className="px-4 py-2.5">
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-mono font-semibold text-fg-1">
                                   {m.id}
                                 </span>
@@ -835,10 +1607,31 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                                     {m.tag}
                                   </span>
                                 )}
+                                {ctxText && (
+                                  <span className="rounded bg-subtle px-1.5 py-px font-mono text-[10px] text-fg-2">
+                                    {ctxText}
+                                  </span>
+                                )}
+                                {longCtxMeta && (
+                                  <span
+                                    title={longCtxMeta.tooltip}
+                                    className={cn(
+                                      "rounded px-1.5 py-px text-[10px] font-medium",
+                                      longCtxMeta.toneClass,
+                                    )}
+                                  >
+                                    {longCtxMeta.label}
+                                  </span>
+                                )}
+                                {m.reasoning && (
+                                  <span className="rounded bg-action-soft px-1.5 py-px text-[10px] text-action-text">
+                                    推理
+                                  </span>
+                                )}
                               </div>
                               {m.description && (
                                 <div
-                                  className="mt-0.5 max-w-[320px] truncate text-[11px] text-fg-3"
+                                  className="mt-0.5 max-w-[340px] truncate text-[11px] text-fg-3"
                                   title={m.description}
                                 >
                                   {m.description}
@@ -885,22 +1678,26 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                                   </div>
                                   <div className="mt-0.5 flex items-center justify-end gap-1.5 font-sans text-[10.5px] text-fg-3">
                                     <span>输入 / 输出 · 每 1M</span>
-                                    {groupFilter === "全部" &&
-                                      effectivePrice.ratio !== 1 && (
-                                        <span
-                                          title={
-                                            effectivePrice.appliedGroupName
-                                              ? `按「${effectivePrice.appliedGroupName}」分组倍率折算`
-                                              : undefined
-                                          }
-                                          className="rounded bg-subtle px-1 py-px font-mono text-[10px] font-medium text-fg-2"
-                                        >
-                                          按{" "}
-                                          {formatRatioShort(
-                                            effectivePrice.ratio,
-                                          )}
-                                        </span>
-                                      )}
+                                    {(groupFilter === "全部" &&
+                                      effectivePrice.ratio !== 1) ||
+                                    hasUserDiscount ? (
+                                      <span
+                                        title={
+                                          effectivePrice.appliedGroupName
+                                            ? `按「${effectivePrice.appliedGroupName}」${hasUserDiscount ? "专属折后倍率" : "分组倍率"}折算`
+                                            : undefined
+                                        }
+                                        className={cn(
+                                          "rounded px-1 py-px font-mono text-[10px] font-medium",
+                                          hasUserDiscount
+                                            ? "bg-success-soft text-success-text"
+                                            : "bg-subtle text-fg-2",
+                                        )}
+                                      >
+                                        {hasUserDiscount ? "专属 " : "按 "}
+                                        {formatRatioShort(effectivePrice.ratio)}
+                                      </span>
+                                    ) : null}
                                   </div>
                                   {effectivePrice.cacheReadPrice != null &&
                                     effectivePrice.cacheReadPrice > 0 && (

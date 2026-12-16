@@ -8,14 +8,31 @@ import {
   Clock,
   Coins,
   Cpu,
+  ExternalLink,
   KeyRound,
+  Layers,
   Loader2,
   ReceiptText,
   RefreshCw,
   Search,
 } from "lucide-react";
-import { formatCny, type ZhudongLogItem } from "@/lib/api/zhudong";
-import { useZhudongLogs, useZhudongSession } from "@/hooks/useZhudong";
+import { settingsApi } from "@/lib/api/settings";
+import {
+  formatCny,
+  isAccountAuthMode,
+  type ZhudongLogItem,
+} from "@/lib/api/zhudong";
+import {
+  buildZhudongSiteUrl,
+  ZHUDONG_SITE_ORIGIN,
+  ZHUDONG_SITE_PATHS,
+} from "@/config/zhudongCatalog";
+import {
+  useZhudongLogs,
+  useZhudongQuickKeyBilling,
+  useZhudongSession,
+  useZhudongUsageSnapshot,
+} from "@/hooks/useZhudong";
 import { subscribeWindowFocus } from "@/lib/windowActivity";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { SegmentedControl } from "@/components/ui/segmented-control";
@@ -34,6 +51,7 @@ type UsageSubTab = "site" | "local";
 type BillingRangeMode = "day" | "3d" | "7d";
 
 const MAX_DAY_OFFSET = 6;
+const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const WEEKDAY_LABELS = [
   "周日",
   "周一",
@@ -46,6 +64,7 @@ const WEEKDAY_LABELS = [
 
 interface LocalDayOption {
   offset: number;
+  dateStr: string;
   monthDay: string;
   fullDate: string;
   chipLabel: string;
@@ -94,11 +113,13 @@ function getLocalDayOption(
     59,
     0,
   );
+  const dateStr = formatLocalDateKey(start);
   const monthDay = formatMonthDay(start);
   const weekday = WEEKDAY_LABELS[start.getDay()];
-  const fullDate = `${start.getFullYear()}-${pad2(start.getMonth() + 1)}-${pad2(start.getDate())} ${weekday}`;
+  const fullDate = `${dateStr} ${weekday}`;
   return {
     offset,
+    dateStr,
     monthDay,
     fullDate,
     chipLabel:
@@ -122,6 +143,15 @@ function formatTimestamp(ts: number): string {
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+function formatDurationCell(log: ZhudongLogItem): string {
+  if (typeof log.durationMs === "number" && log.durationMs > 0) {
+    if (log.durationMs < 1000) return `${Math.round(log.durationMs)}ms`;
+    return `${(log.durationMs / 1000).toFixed(1)}s`;
+  }
+  if (log.useTime > 0) return `${log.useTime}s`;
+  return "—";
 }
 
 /** 格式化单次调用缓存命中率（0–1）；只有 100% 满命中才显示 100%，99.96% 不进成 100% */
@@ -281,6 +311,8 @@ export function UsageCenterView({
     if (rangeMode === "3d") {
       const startDay = dayChoices[2];
       return {
+        startDate: startDay.dateStr,
+        endDate: today.dateStr,
         startTimestamp: startDay.startTs,
         endTimestamp: today.endTs,
         rangePrefix: "近 3 天",
@@ -290,6 +322,8 @@ export function UsageCenterView({
     if (rangeMode === "7d") {
       const startDay = dayChoices[MAX_DAY_OFFSET];
       return {
+        startDate: startDay.dateStr,
+        endDate: today.dateStr,
         startTimestamp: startDay.startTs,
         endTimestamp: today.endTs,
         rangePrefix: "近 7 天",
@@ -308,6 +342,8 @@ export function UsageCenterView({
           ? "昨日"
           : targetDay.monthDay;
     return {
+      startDate: targetDay.dateStr,
+      endDate: targetDay.dateStr,
       startTimestamp: targetDay.startTs,
       endTimestamp: targetDay.endTs,
       rangePrefix: clampedOffset >= 2 ? `${rangeLabel} ` : rangeLabel,
@@ -315,23 +351,49 @@ export function UsageCenterView({
     };
   }, [dayChoices, rangeMode, selectedDayOffset]);
 
+  const isAuthenticated = Boolean(session?.authenticated);
   const isAccountLoggedIn =
-    Boolean(session?.authenticated) &&
-    (session?.authMode === "web_session" ||
-      session?.authMode === "access_token");
-  const isApiKeyMode =
-    Boolean(session?.authenticated) && session?.authMode === "api_key";
+    isAuthenticated && isAccountAuthMode(session?.authMode);
+  const isApiKeyMode = isAuthenticated && session?.authMode === "api_key";
+  const canQuerySiteUsage = isAccountLoggedIn || isApiKeyMode;
 
+  const activeBaseUrl = (session?.baseUrl || ZHUDONG_SITE_ORIGIN).replace(
+    /\/+$/,
+    "",
+  );
+  const usageConsoleUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    isApiKeyMode ? ZHUDONG_SITE_PATHS.keyUsage : ZHUDONG_SITE_PATHS.usage,
+  );
+
+  // Primary dashboard aggregate via single cached /api/v1/usage/dashboard/snapshot-v2 (45s cache)
+  const snapshotQuery = useZhudongUsageSnapshot(
+    {
+      startDate: activeWindow.startDate,
+      endDate: activeWindow.endDate,
+      timezone: DEFAULT_TIMEZONE,
+    },
+    subTab === "site" && isAccountLoggedIn,
+  );
+
+  // Paginated usage logs via /api/v1/usage (or /v1/account/usage in sk- mode)
   const logsQuery = useZhudongLogs(
     {
       page,
       pageSize: 20,
       modelName: appliedModel || undefined,
       tokenName: appliedToken || undefined,
+      startDate: activeWindow.startDate,
+      endDate: activeWindow.endDate,
+      timezone: DEFAULT_TIMEZONE,
       startTimestamp: activeWindow.startTimestamp,
       endTimestamp: activeWindow.endTimestamp,
     },
-    subTab === "site" && isAccountLoggedIn,
+    subTab === "site" && canQuerySiteUsage,
+  );
+
+  const quickKeyBillingQuery = useZhudongQuickKeyBilling(
+    subTab === "site" && isApiKeyMode,
   );
 
   const items = logsQuery.data?.items ?? [];
@@ -349,15 +411,42 @@ export function UsageCenterView({
     isPeriodAggregate: false,
   };
 
-  const isInitialLoading = logsQuery.isLoading && !logsQuery.data;
+  const hasTextFilter = Boolean(appliedModel || appliedToken);
+  const snapshot =
+    isAccountLoggedIn && !hasTextFilter ? snapshotQuery.data : undefined;
+  const snapshotStats = snapshot?.stats;
+
+  const isInitialLoading =
+    logsQuery.isLoading && !logsQuery.data && !snapshotStats;
   const isTransitioningRange =
-    logsQuery.isPlaceholderData && logsQuery.isFetching;
-  const hasPeriodCny = summary.periodCny != null;
-  const displayCny = summary.periodCny ?? summary.totalCny;
+    (logsQuery.isPlaceholderData && logsQuery.isFetching) ||
+    (snapshotQuery.isPlaceholderData && snapshotQuery.isFetching);
+
+  const displayCny =
+    snapshotStats != null
+      ? snapshotStats.actualCostCny
+      : (summary.periodCny ?? summary.totalCny);
+  const hasSnapshotAggregate = snapshotStats != null;
+  const hasPeriodCny = hasSnapshotAggregate || summary.periodCny != null;
+
+  const displayTotalRequests =
+    snapshotStats != null ? snapshotStats.totalRequests : total;
+
   const isSinglePagePeriod =
     (responsePage <= 1 && total <= items.length) || total === 0;
   const hasMultiPagePeriodTokens =
-    !isSinglePagePeriod && summary.periodTokens != null;
+    !hasSnapshotAggregate &&
+    !isSinglePagePeriod &&
+    summary.periodTokens != null;
+
+  const topModels = useMemo(() => {
+    if (!snapshot?.models || snapshot.models.length === 0) return [];
+    return [...snapshot.models]
+      .sort(
+        (a, b) => b.actualCostCny - a.actualCostCny || b.requests - a.requests,
+      )
+      .slice(0, 5);
+  }, [snapshot?.models]);
 
   useEffect(() => {
     if (!logsQuery.isPlaceholderData && logsQuery.data && page > totalPages) {
@@ -388,6 +477,11 @@ export function UsageCenterView({
       return;
     }
     void logsQuery.refetch();
+    if (isAccountLoggedIn) {
+      void snapshotQuery.refetch();
+    } else if (isApiKeyMode) {
+      void quickKeyBillingQuery.refetch();
+    }
   };
 
   const handleApplyFilter = (event: React.FormEvent) => {
@@ -404,6 +498,11 @@ export function UsageCenterView({
     }
   };
 
+  const isRefreshing =
+    logsQuery.isFetching ||
+    (isAccountLoggedIn && snapshotQuery.isFetching) ||
+    (isApiKeyMode && quickKeyBillingQuery.isFetching);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <AppPageHeader
@@ -412,16 +511,33 @@ export function UsageCenterView({
         }
         title="用量中心"
         actions={
-          <SegmentedControl<UsageSubTab>
-            size="sm"
-            aria-label="用量数据源切换"
-            value={subTab}
-            onValueChange={setSubTab}
-            items={[
-              { value: "site", label: "站内消费账单", icon: ReceiptText },
-              { value: "local", label: "本地代理统计", icon: BarChart3 },
-            ]}
-          />
+          <div className="flex items-center gap-2">
+            {canQuerySiteUsage && subTab === "site" && (
+              <Button
+                type="button"
+                variant="quiet"
+                size="compact"
+                onClick={() => {
+                  void settingsApi
+                    .openExternal(usageConsoleUrl)
+                    .catch(() => undefined);
+                }}
+              >
+                官网明细
+                <ExternalLink className="h-3 w-3" />
+              </Button>
+            )}
+            <SegmentedControl<UsageSubTab>
+              size="sm"
+              aria-label="用量数据源切换"
+              value={subTab}
+              onValueChange={setSubTab}
+              items={[
+                { value: "site", label: "站内消费账单", icon: ReceiptText },
+                { value: "local", label: "本地代理统计", icon: BarChart3 },
+              ]}
+            />
+          </div>
         }
       />
 
@@ -444,37 +560,27 @@ export function UsageCenterView({
           className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-5"
         >
           <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5">
-            {!isAccountLoggedIn ? (
+            {!canQuerySiteUsage ? (
               <div className="zd-card flex flex-col items-center justify-center gap-3 rounded-panel p-10 text-center">
                 <span className="flex h-12 w-12 items-center justify-center rounded-full bg-action-soft text-action-text">
                   <KeyRound className="h-5 w-5" />
                 </span>
                 <div className="space-y-1">
                   <h3 className="m-0 text-section text-fg-1">
-                    {isApiKeyMode
-                      ? "单 Key 极速模式暂不支持查看站内消费账单"
-                      : "登录后即可查看站内真实计费账单"}
+                    登录后即可查看站内真实人民币计费账单
                   </h3>
                   <p className="m-0 max-w-md text-caption text-fg-2">
-                    {isApiKeyMode ? (
-                      <>
-                        当前处于单 Key 极速模式，站内消费账单{" "}
-                        <span className="font-mono">/api/log/self</span>{" "}
-                        需使用完整诛冬账户（网页登录或 Access
-                        Token）认证后才可拉取；您也可以切换到右上角「本地代理统计」查看本机会话日志。
-                      </>
-                    ) : (
-                      <>
-                        站内消费账单直接同步{" "}
-                        <span className="font-mono">/api/log/self</span>{" "}
-                        精确扣费明细；未登录时您也可以切换到右上角「本地代理统计」查看本机会话日志。
-                      </>
-                    )}
+                    站内消费账单直接同步 Sub2API{" "}
+                    <span className="font-mono">/api/v1/usage</span> 1:1
+                    人民币实扣明细（也支持单 Key{" "}
+                    <span className="font-mono">sk-</span> 极速自查{" "}
+                    <span className="font-mono">/v1/account/usage</span>
+                    ）；未登录时您也可以切换到右上角「本地代理统计」查看本机会话日志。
                   </p>
                 </div>
                 <div className="flex items-center gap-2 pt-1">
                   <Button type="button" variant="solid" onClick={onOpenLogin}>
-                    {isApiKeyMode ? "切换为完整账户登录" : "立即登录账户"}
+                    立即登录 / 绑定密钥
                   </Button>
                   <Button
                     type="button"
@@ -487,6 +593,38 @@ export function UsageCenterView({
               </div>
             ) : (
               <>
+                {/* sk- Quick Mode Notice Banner */}
+                {isApiKeyMode && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-[var(--zd-brand-border)] bg-action-soft/60 px-4 py-2.5 text-[12.5px]">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-semibold text-fg-1">
+                        单 Key 极速模式用量自查（
+                        <span className="font-mono">
+                          {session?.quickApiKeyMasked || "sk-..."}
+                        </span>
+                        ）
+                      </div>
+                      <div className="text-caption text-fg-2">
+                        当前通过{" "}
+                        <span className="font-mono">/v1/account/usage</span>{" "}
+                        拉取该密钥实时消耗明细
+                        {quickKeyBillingQuery.data?.accountKey
+                          ? `；累计已用 ${formatCny(quickKeyBillingQuery.data.accountKey.quotaUsedCny, 2)}`
+                          : ""}
+                        。登录完整账户可查看全账户聚合快照与多密钥汇总。
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="neutral"
+                      size="compact"
+                      onClick={onOpenLogin}
+                    >
+                      切换完整账户登录
+                    </Button>
+                  </div>
+                )}
+
                 {/* Date Range & 7-Day Switcher */}
                 <div className="zd-card rounded-panel p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -548,7 +686,7 @@ export function UsageCenterView({
                       </div>
                     </div>
                     <span className="font-mono text-[11.5px] tabular-nums text-fg-3">
-                      {activeWindow.windowCaption}
+                      {activeWindow.windowCaption} ({DEFAULT_TIMEZONE})
                     </span>
                   </div>
 
@@ -586,12 +724,12 @@ export function UsageCenterView({
                   </div>
                 </div>
 
-                {/* Summary KPI row */}
+                {/* Summary KPI row (backed by single cached snapshot-v2 when unfiltered) */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="zd-card rounded-panel p-4">
                     <div className="flex items-center gap-1.5 text-caption text-fg-2">
                       <Coins className="h-3.5 w-3.5 text-action-text" />
-                      {activeWindow.rangePrefix}消耗金额
+                      {activeWindow.rangePrefix}实扣金额 (CNY)
                     </div>
                     <div
                       className={cn(
@@ -601,21 +739,30 @@ export function UsageCenterView({
                           "opacity-60",
                       )}
                     >
-                      {logsQuery.isError ? "—" : formatCny(displayCny, 4)}
+                      {logsQuery.isError && !hasSnapshotAggregate
+                        ? "—"
+                        : formatCny(displayCny, 4)}
                     </div>
                     <div
                       className={cn(
                         "mt-1 text-[11px]",
-                        logsQuery.isError ? "text-danger-text" : "text-fg-3",
+                        logsQuery.isError && !hasSnapshotAggregate
+                          ? "text-danger-text"
+                          : "text-fg-3",
                       )}
                     >
-                      {logsQuery.isError
+                      {logsQuery.isError && !hasSnapshotAggregate
                         ? "拉取失败"
                         : isInitialLoading
                           ? "统计加载中..."
-                          : hasPeriodCny
-                            ? "全区间汇总"
-                            : "当前页合计"}
+                          : hasSnapshotAggregate
+                            ? snapshotStats.totalCostCny >
+                              snapshotStats.actualCostCny + 0.0001
+                              ? `快照聚合 · 原价 ${formatCny(snapshotStats.totalCostCny, 4)}`
+                              : "全区间聚合快照（1:1 实扣）"
+                            : hasPeriodCny
+                              ? "全区间汇总"
+                              : "当前页合计"}
                     </div>
                   </div>
                   <div className="zd-card rounded-panel p-4">
@@ -623,13 +770,31 @@ export function UsageCenterView({
                       <Cpu className="h-3.5 w-3.5 text-action-text" />
                       {activeWindow.rangePrefix}总 Token
                     </div>
-                    {logsQuery.isError ? (
+                    {logsQuery.isError && !hasSnapshotAggregate ? (
                       <>
                         <div className="mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1">
                           —
                         </div>
                         <div className="mt-1 text-[11px] text-danger-text">
                           拉取失败
+                        </div>
+                      </>
+                    ) : hasSnapshotAggregate ? (
+                      <>
+                        <div
+                          className={cn(
+                            "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
+                            isTransitioningRange && "opacity-60",
+                          )}
+                        >
+                          {snapshotStats.totalTokens.toLocaleString()}
+                        </div>
+                        <div className="mt-1 text-[11px] tabular-nums text-fg-3">
+                          入 {snapshotStats.inputTokens.toLocaleString()} / 出{" "}
+                          {snapshotStats.outputTokens.toLocaleString()}
+                          {snapshotStats.cacheReadTokens > 0
+                            ? ` / 缓存读 ${snapshotStats.cacheReadTokens.toLocaleString()}`
+                            : ""}
                         </div>
                       </>
                     ) : hasMultiPagePeriodTokens ? (
@@ -674,7 +839,7 @@ export function UsageCenterView({
                   <div className="zd-card rounded-panel p-4">
                     <div className="flex items-center gap-1.5 text-caption text-fg-2">
                       <Clock className="h-3.5 w-3.5 text-action-text" />
-                      {activeWindow.rangePrefix}账单记录
+                      {activeWindow.rangePrefix}调用次数
                     </div>
                     <div
                       className={cn(
@@ -684,22 +849,65 @@ export function UsageCenterView({
                           "opacity-60",
                       )}
                     >
-                      {logsQuery.isError ? "—" : total.toLocaleString()}
+                      {logsQuery.isError && !hasSnapshotAggregate
+                        ? "—"
+                        : displayTotalRequests.toLocaleString()}
                     </div>
                     <div
                       className={cn(
                         "mt-1 text-[11px] tabular-nums",
-                        logsQuery.isError
+                        logsQuery.isError && !hasSnapshotAggregate
                           ? "text-danger-text"
                           : "font-mono text-fg-3",
                       )}
                     >
-                      {logsQuery.isError
+                      {logsQuery.isError && !hasSnapshotAggregate
                         ? "拉取失败"
-                        : activeWindow.windowCaption}
+                        : snapshotStats && snapshotStats.avgDurationMs > 0
+                          ? `平均耗时 ${(snapshotStats.avgDurationMs / 1000).toFixed(2)}s`
+                          : activeWindow.windowCaption}
                     </div>
                   </div>
                 </div>
+
+                {/* Top Models Snapshot Breakdown (from cached snapshot-v2) */}
+                {topModels.length > 0 && (
+                  <div className="zd-card space-y-2 rounded-panel p-3.5">
+                    <div className="flex items-center justify-between text-caption">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-fg-1">
+                        <Layers className="h-3.5 w-3.5 text-action-text" />
+                        {activeWindow.rangePrefix}热门模型实扣分布
+                      </span>
+                      <span className="text-[11px] text-fg-3">
+                        点击模型可快速筛选下方明细
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {topModels.map((m) => (
+                        <button
+                          key={m.model}
+                          type="button"
+                          onClick={() => {
+                            setModelInput(m.model);
+                            setAppliedModel(m.model);
+                            setPage(1);
+                          }}
+                          className="inline-flex items-center gap-2 rounded-control border border-border bg-surface px-2.5 py-1.5 text-[12px] transition-colors hover:border-[var(--zd-brand-border)] hover:bg-action-soft/40"
+                        >
+                          <span className="font-mono font-medium text-fg-1">
+                            {m.model}
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums text-fg-3">
+                            {m.requests.toLocaleString()} 次
+                          </span>
+                          <span className="font-mono text-[11.5px] font-semibold tabular-nums text-action-text">
+                            {formatCny(m.actualCostCny, 4)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Filter Bar */}
                 <form
@@ -715,26 +923,44 @@ export function UsageCenterView({
                       className="ps-8 font-mono text-[12.5px]"
                     />
                   </div>
-                  <Input
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value)}
-                    placeholder="按密钥名称筛选"
-                    className="w-[180px] text-[12.5px]"
-                  />
+                  {isAccountLoggedIn && (
+                    <Input
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                      placeholder="按密钥名称筛选"
+                      className="w-[180px] text-[12.5px]"
+                    />
+                  )}
                   <Button type="submit" variant="solid" size="compact">
                     筛选
                   </Button>
+                  {hasTextFilter && (
+                    <Button
+                      type="button"
+                      variant="quiet"
+                      size="compact"
+                      onClick={() => {
+                        setModelInput("");
+                        setTokenInput("");
+                        setAppliedModel("");
+                        setAppliedToken("");
+                        setPage(1);
+                      }}
+                    >
+                      清空筛选
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     variant="neutral"
                     size="compact"
-                    disabled={logsQuery.isFetching}
+                    disabled={isRefreshing}
                     onClick={handleRefresh}
                   >
                     <RefreshCw
                       className={cn(
                         "h-3.5 w-3.5",
-                        logsQuery.isFetching && "animate-spin",
+                        isRefreshing && "animate-spin",
                       )}
                     />
                     刷新
@@ -798,13 +1024,13 @@ export function UsageCenterView({
                                     type="button"
                                     variant="neutral"
                                     size="compact"
-                                    disabled={logsQuery.isFetching}
+                                    disabled={isRefreshing}
                                     onClick={handleRefresh}
                                   >
                                     <RefreshCw
                                       className={cn(
                                         "h-3.5 w-3.5",
-                                        logsQuery.isFetching && "animate-spin",
+                                        isRefreshing && "animate-spin",
                                       )}
                                     />
                                     重试
@@ -853,6 +1079,15 @@ export function UsageCenterView({
                                   ? trimmedContent
                                   : ""
                                 : "—";
+                            const actualCny =
+                              typeof log.actualCostCny === "number" &&
+                              Number.isFinite(log.actualCostCny)
+                                ? log.actualCostCny
+                                : log.costCny;
+                            const durationTooltip =
+                              log.firstTokenMs != null && log.firstTokenMs > 0
+                                ? `首字延迟 TTFT: ${Math.round(log.firstTokenMs)}ms`
+                                : undefined;
                             return (
                               <tr
                                 key={log.id}
@@ -930,8 +1165,11 @@ export function UsageCenterView({
                                     {formatLogCacheHitRate(log.cacheHitRate)}
                                   </span>
                                 </td>
-                                <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-2">
-                                  {log.useTime > 0 ? `${log.useTime}s` : "—"}
+                                <td
+                                  className="whitespace-nowrap px-4 py-2.5 text-right font-mono tabular-nums text-fg-2"
+                                  title={durationTooltip}
+                                >
+                                  {formatDurationCell(log)}
                                 </td>
                                 <td
                                   className={cn(
@@ -944,11 +1182,11 @@ export function UsageCenterView({
                                   )}
                                 >
                                   {log.logType === 1
-                                    ? `+${formatCny(Math.abs(log.costCny), 4)}`
+                                    ? `+${formatCny(Math.abs(actualCny), 4)}`
                                     : log.logType === 2
-                                      ? formatCny(log.costCny, 4)
-                                      : log.costCny > 0
-                                        ? formatCny(log.costCny, 4)
+                                      ? formatCny(actualCny, 4)
+                                      : actualCny > 0
+                                        ? formatCny(actualCny, 4)
                                         : "—"}
                                 </td>
                               </tr>

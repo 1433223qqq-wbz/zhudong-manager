@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getVersion } from "@tauri-apps/api/app";
 import {
+  Activity,
   CheckCircle2,
   ChevronRight,
   Copy,
@@ -10,6 +11,7 @@ import {
   Github,
   Globe,
   Info,
+  KeyRound,
   Loader2,
   LogOut,
   MessageCircle,
@@ -18,6 +20,7 @@ import {
   Palette,
   PlayCircle,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   UserCheck,
@@ -26,6 +29,7 @@ import {
 import { toast } from "@/lib/toast";
 import { providersApi } from "@/lib/api/providers";
 import { settingsApi } from "@/lib/api/settings";
+import { getAuthModeLabel } from "@/lib/api/zhudong";
 import { useTheme } from "@/components/theme-provider";
 import { useUpdate } from "@/contexts/UpdateContext";
 import { useSettings, type SettingsFormState } from "@/hooks/useSettings";
@@ -35,10 +39,12 @@ import {
   useZhudongSiteStatus,
 } from "@/hooks/useZhudong";
 import {
+  buildZhudongSiteUrl,
   ZHUDONG_DOCS_URL,
   ZHUDONG_QQ_GROUP,
   ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
+  ZHUDONG_SITE_PATHS,
 } from "@/config/zhudongCatalog";
 import { LANGUAGES, type Language } from "@/i18n/languages";
 import { isLinux, isMac } from "@/lib/platform";
@@ -83,7 +89,7 @@ interface ZhudongSettingsViewProps {
   onSwitchToExpert: () => void;
 }
 
-const DEFAULT_APP_VERSION = "0.1.0";
+const DEFAULT_APP_VERSION = "0.2.0";
 const UPSTREAM_GITHUB_URL = "https://github.com/farion1231/cc-switch";
 
 let cachedZhudongVersion: string | null = null;
@@ -300,8 +306,39 @@ export function ZhudongSettingsView({
       return ZHUDONG_SITE_HOST;
     }
   })();
-  const docsUrl = siteStatus?.status?.docsLink?.trim() || ZHUDONG_DOCS_URL;
+  const docsUrl =
+    siteStatus?.status?.publicSettings?.docUrl?.trim() ||
+    siteStatus?.status?.docsLink?.trim() ||
+    ZHUDONG_DOCS_URL;
   const qqGroup = siteStatus?.status?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
+  const profileUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.profile,
+  );
+  const keysUrl = buildZhudongSiteUrl(activeBaseUrl, ZHUDONG_SITE_PATHS.keys);
+  const monitorUrl = buildZhudongSiteUrl(
+    activeBaseUrl,
+    ZHUDONG_SITE_PATHS.monitor,
+  );
+
+  const authSummaryText = (() => {
+    if (!session?.authenticated) {
+      return `${activeBaseUrl} · 当前未登录`;
+    }
+    const modeLabel = getAuthModeLabel(session.authMode);
+    if (session.authMode === "api_key") {
+      return `${activeBaseUrl} · ${modeLabel} (${session.quickApiKeyMasked || "sk-..."})`;
+    }
+    const identity =
+      session.user?.username || session.user?.email || "已登录账户";
+    const extra =
+      session.authMode === "personal_api_key"
+        ? session.allowApiKeyWrite
+          ? " · 已授权写密钥"
+          : " · 只读"
+        : "";
+    return `${activeBaseUrl} · ${identity}（${modeLabel}${extra}）`;
+  })();
 
   const gatewayStatusBadge = siteStatusQuery.isLoading ? (
     <span className="text-fg-3">检测网关中...</span>
@@ -444,15 +481,7 @@ export function ZhudongSettingsView({
                 }
                 description={
                   <span className="inline-flex flex-wrap items-center gap-1.5">
-                    <span>
-                      {session?.authenticated
-                        ? `${activeBaseUrl} · ${
-                            session.user?.username
-                              ? `已登录：${session.user.username}`
-                              : `单 Key 模式 (${session.quickApiKeyMasked || "sk-..."})`
-                          }`
-                        : `${activeBaseUrl} · 当前未登录`}
-                    </span>
+                    <span>{authSummaryText}</span>
                     {gatewayStatusBadge && (
                       <>
                         <span>·</span>
@@ -681,7 +710,7 @@ export function ZhudongSettingsView({
             </>
           )}
 
-          {/* 3. Dedicated Zhudong About Card (no upstream CC Switch tour / homepage links) */}
+          {/* 3. Dedicated Zhudong About Card */}
           <SettingsBlock title="关于诛冬AI管家">
             <div className="zd-card divide-y divide-border overflow-hidden rounded-panel">
               <div className="flex flex-wrap items-center gap-4 px-5 py-4">
@@ -705,7 +734,7 @@ export function ZhudongSettingsView({
                     )}
                   </div>
                   <p className="m-0 mt-0.5 text-caption text-fg-2">
-                    诛冬API 官方桌面客户端 · 一键接入 12+ AI
+                    诛冬API（Sub2API）官方桌面客户端 · 一键接入 12+ AI
                     编程工具与跨协议本地反代引擎
                   </p>
                 </div>
@@ -826,6 +855,42 @@ export function ZhudongSettingsView({
                 >
                   <Globe className="h-3.5 w-3.5 text-action-text" />
                   诛冬官网 ({activeHost})
+                  <ExternalLink className="h-3 w-3 opacity-70" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  onClick={() =>
+                    void handleOpenExternal(profileUrl, "个人安全设置")
+                  }
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-action-text" />
+                  个人安全与 uak_
+                  <ExternalLink className="h-3 w-3 opacity-70" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  onClick={() =>
+                    void handleOpenExternal(keysUrl, "官网密钥管理")
+                  }
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-action-text" />
+                  密钥管理
+                  <ExternalLink className="h-3 w-3 opacity-70" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="neutral"
+                  size="compact"
+                  onClick={() =>
+                    void handleOpenExternal(monitorUrl, "渠道监控大盘")
+                  }
+                >
+                  <Activity className="h-3.5 w-3.5 text-action-text" />
+                  渠道监控
                   <ExternalLink className="h-3 w-3 opacity-70" />
                 </Button>
                 <Button

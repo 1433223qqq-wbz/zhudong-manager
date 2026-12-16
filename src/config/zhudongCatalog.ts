@@ -6,8 +6,61 @@ export const ZHUDONG_SITE_HOST = "zdai.xyz";
 export const ZHUDONG_SITE_ORIGIN = "https://zdai.xyz";
 export const ZHUDONG_OPENAI_BASE = `${ZHUDONG_SITE_ORIGIN}/v1`;
 export const ZHUDONG_DOCS_URL = `${ZHUDONG_SITE_ORIGIN}/docs`;
-export const ZHUDONG_CONSOLE_URL = `${ZHUDONG_SITE_ORIGIN}/console`;
-export const ZHUDONG_TOKEN_URL = `${ZHUDONG_SITE_ORIGIN}/console/token`;
+
+export const ZHUDONG_SITE_PATHS = {
+  login: "/login",
+  register: "/register",
+  forgotPassword: "/forgot-password",
+  purchase: "/purchase",
+  keys: "/keys",
+  profile: "/profile",
+  subscriptions: "/subscriptions",
+  usage: "/usage",
+  modelPlaza: "/model-plaza",
+  monitor: "/monitor",
+  affiliate: "/affiliate",
+  keyUsage: "/key-usage",
+  docs: "/docs",
+} as const;
+
+export const ZHUDONG_LOGIN_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.login}`;
+export const ZHUDONG_REGISTER_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.register}`;
+export const ZHUDONG_FORGOT_PASSWORD_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.forgotPassword}`;
+export const ZHUDONG_PURCHASE_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.purchase}`;
+export const ZHUDONG_KEYS_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.keys}`;
+export const ZHUDONG_PROFILE_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.profile}`;
+export const ZHUDONG_SUBSCRIPTIONS_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.subscriptions}`;
+export const ZHUDONG_USAGE_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.usage}`;
+export const ZHUDONG_MODEL_PLAZA_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.modelPlaza}`;
+export const ZHUDONG_MONITOR_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.monitor}`;
+export const ZHUDONG_AFFILIATE_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.affiliate}`;
+export const ZHUDONG_KEY_USAGE_URL = `${ZHUDONG_SITE_ORIGIN}${ZHUDONG_SITE_PATHS.keyUsage}`;
+
+export const ZHUDONG_SITE_URLS = {
+  login: ZHUDONG_LOGIN_URL,
+  register: ZHUDONG_REGISTER_URL,
+  forgotPassword: ZHUDONG_FORGOT_PASSWORD_URL,
+  purchase: ZHUDONG_PURCHASE_URL,
+  keys: ZHUDONG_KEYS_URL,
+  profile: ZHUDONG_PROFILE_URL,
+  subscriptions: ZHUDONG_SUBSCRIPTIONS_URL,
+  usage: ZHUDONG_USAGE_URL,
+  modelPlaza: ZHUDONG_MODEL_PLAZA_URL,
+  monitor: ZHUDONG_MONITOR_URL,
+  affiliate: ZHUDONG_AFFILIATE_URL,
+  keyUsage: ZHUDONG_KEY_USAGE_URL,
+  docs: ZHUDONG_DOCS_URL,
+} as const;
+
+export function buildZhudongSiteUrl(
+  baseUrl: string | null | undefined,
+  path: string,
+): string {
+  const origin = (baseUrl?.trim() || ZHUDONG_SITE_ORIGIN).replace(/\/+$/, "");
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${origin}${normalizedPath}`;
+}
+
 export const ZHUDONG_TUTORIAL_VIDEO_URL = `${ZHUDONG_SITE_ORIGIN}/client/tutorial.mp4`;
 export const ZHUDONG_TUTORIAL_PAGE_URL = `${ZHUDONG_SITE_ORIGIN}/client/#tutorial`;
 export const ZHUDONG_QQ_GROUP = "685293105";
@@ -83,9 +136,9 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "ChatGPT【企业】pro",
       "deepseek",
       "deepseek科研",
-      "0审查deepseek",
+      "无审查国模",
       "GLM",
-      "MiniMax官key无限制",
+      "MiniMax科研分组",
       "Claude Code官方纯血max-可外接",
       "诛冬重型科研",
     ],
@@ -95,6 +148,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek-v4.1-flash",
       "deepseek-v4-pro",
       "deepseek-v4.1-flash-abliterated",
+      "glm-5.4",
       "glm-5.3",
       "MiniMax-M4",
       "claude-sonnet-5-5",
@@ -121,7 +175,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek",
       "deepseek科研",
       "deepseek官key",
-      "0审查deepseek",
+      "无审查国模",
       "诛冬重型科研",
       "deepseek不限量科研卡专属",
       "deepseek不限量卡专属",
@@ -159,7 +213,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "deepseek",
       "deepseek科研",
       "deepseek官key",
-      "0审查deepseek",
+      "无审查国模",
       "诛冬重型科研",
       "deepseek不限量科研卡专属",
       "deepseek不限量卡专属",
@@ -195,7 +249,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "Claude Code官方纯血max-可外接",
       "ChatGPT【企业】pro",
       "deepseek",
-      "MiniMax官key无限制",
+      "MiniMax科研分组",
     ],
     defaultModel: "claude-sonnet-5-5",
     suggestedModels: [
@@ -307,7 +361,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "ChatGPT【企业】pro",
       "deepseek",
       "deepseek科研",
-      "MiniMax官key无限制",
+      "MiniMax科研分组",
     ],
     defaultModel: "gpt-6.2-sol",
     suggestedModels: [
@@ -454,21 +508,35 @@ interface GroupModelCandidate {
 interface TokenModelLimitsLike {
   modelLimitsEnabled?: boolean;
   modelLimits?: string | null;
+  modelLimitsList?: readonly string[] | null;
 }
 
 function parseTokenModelLimits(
   token?: TokenModelLimitsLike | null,
 ): string[] | null {
   if (!token?.modelLimitsEnabled) return null;
-  const raw = token.modelLimits?.trim();
-  if (!raw) return null;
   const parsed: string[] = [];
   const seen = new Set<string>();
-  for (const part of raw.split(/[,，\s]+/)) {
+  const push = (part: string) => {
     const id = part.trim();
     if (id && !seen.has(id)) {
       seen.add(id);
       parsed.push(id);
+    }
+  };
+  if (
+    Array.isArray(token.modelLimitsList) &&
+    token.modelLimitsList.length > 0
+  ) {
+    for (const part of token.modelLimitsList) {
+      push(part);
+    }
+  } else {
+    const raw = token.modelLimits?.trim();
+    if (raw) {
+      for (const part of raw.split(/[,，\s]+/)) {
+        push(part);
+      }
     }
   }
   return parsed.length > 0 ? parsed : null;
@@ -685,6 +753,7 @@ export function resolveGroupModelOptions(params: {
 }
 
 export interface FallbackGroupCatalogItem {
+  groupId?: number;
   name: string;
   ratioText: string;
   numericRatio: number;
@@ -695,6 +764,7 @@ export interface FallbackGroupCatalogItem {
 
 export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
   {
+    groupId: 7,
     name: "Claude Code官方纯血max-可外接",
     ratioText: "1.38x",
     numericRatio: 1.38,
@@ -703,6 +773,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "Claude",
   },
   {
+    groupId: 6,
     name: "Claude Kiro 正价满智商",
     ratioText: "0.32x",
     numericRatio: 0.32,
@@ -711,6 +782,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "Claude",
   },
   {
+    groupId: 16,
     name: "Claude Kiro 科研",
     ratioText: "0.66x",
     numericRatio: 0.66,
@@ -719,6 +791,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "Claude",
   },
   {
+    groupId: 4,
     name: "GPT Ultra Fast",
     ratioText: "0.22x",
     numericRatio: 0.22,
@@ -727,6 +800,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "OpenAI",
   },
   {
+    groupId: 3,
     name: "ChatGPT【企业】pro",
     ratioText: "0.20x",
     numericRatio: 0.2,
@@ -735,6 +809,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "OpenAI",
   },
   {
+    groupId: 5,
     name: "ChatGPTpro",
     ratioText: "0.16x",
     numericRatio: 0.16,
@@ -743,6 +818,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "OpenAI",
   },
   {
+    groupId: 11,
     name: "GPT生图",
     ratioText: "按次计费",
     numericRatio: 1.0,
@@ -751,6 +827,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "绘画",
   },
   {
+    groupId: 2,
     name: "deepseek",
     ratioText: "0.12x",
     numericRatio: 0.12,
@@ -759,6 +836,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "DeepSeek",
   },
   {
+    groupId: 14,
     name: "deepseek科研",
     ratioText: "0.18x",
     numericRatio: 0.18,
@@ -767,6 +845,7 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "DeepSeek",
   },
   {
+    groupId: 12,
     name: "deepseek官key",
     ratioText: "0.70x 高峰 / 0.35x 低谷",
     numericRatio: 0.7,
@@ -775,22 +854,25 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "DeepSeek",
   },
   {
-    name: "0审查deepseek",
+    groupId: 17,
+    name: "无审查国模",
     ratioText: "1.00x",
     numericRatio: 1.0,
-    note: "无审查 DeepSeek 专线，可以回答任意问题 0 拒绝",
+    note: "FP8 无审查模型，支持 ds/glm/qwen/kimi 无审查专线",
     highlight: false,
-    category: "DeepSeek",
+    category: "国产模型",
   },
   {
-    name: "MiniMax官key无限制",
-    ratioText: "0.60x",
-    numericRatio: 0.6,
-    note: "官方直连无限制 MiniMax-M4 自带科研",
+    groupId: 13,
+    name: "MiniMax科研分组",
+    ratioText: "0.18x",
+    numericRatio: 0.18,
+    note: "MiniMax-M4 自带科研，低倍率高性价比",
     highlight: true,
     category: "国产模型",
   },
   {
+    groupId: 8,
     name: "高稳kimi-k3",
     ratioText: "0.12x",
     numericRatio: 0.12,
@@ -799,14 +881,16 @@ export const ZHUDONG_FALLBACK_GROUPS: readonly FallbackGroupCatalogItem[] = [
     category: "国产模型",
   },
   {
+    groupId: 9,
     name: "GLM",
     ratioText: "0.12x",
     numericRatio: 0.12,
-    note: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash，正常缓存",
+    note: "支持 glm-5.4 / glm-5.3 / glm-5.2 / glm-5.3-flash，正常缓存",
     highlight: false,
     category: "国产模型",
   },
   {
+    groupId: 15,
     name: "诛冬重型科研",
     ratioText: "按次 ¥0.005",
     numericRatio: 1.0,
@@ -857,6 +941,7 @@ export interface FallbackModelCatalogItem {
     | "智谱 GLM"
     | "Moonshot Kimi"
     | "MiniMax"
+    | "通义千问"
     | "诛冬";
   protocol: string;
   groups: readonly string[];
@@ -1269,14 +1354,25 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     id: "deepseek-v4.1-flash-abliterated",
     vendor: "DeepSeek",
     protocol: "OpenAI Chat",
-    groups: ["0审查deepseek", "default"],
+    groups: ["无审查国模", "default"],
     billing: "token",
     inPrice: 1.32,
     outPrice: 5.4,
     cacheReadPrice: 0.72,
     tag: "无审查",
   },
-  // 智谱 GLM (3)
+  // 智谱 GLM (5)
+  {
+    id: "glm-5.4",
+    vendor: "智谱 GLM",
+    protocol: "OpenAI Chat",
+    groups: ["GLM", "default"],
+    billing: "token",
+    inPrice: 8,
+    outPrice: 28,
+    cacheReadPrice: 2,
+    tag: "最新",
+  },
   {
     id: "glm-5.3",
     vendor: "智谱 GLM",
@@ -1287,6 +1383,17 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     outPrice: 28,
     cacheReadPrice: 2,
     tag: "国模",
+  },
+  {
+    id: "glm-5.3-abliterated",
+    vendor: "智谱 GLM",
+    protocol: "OpenAI Chat",
+    groups: ["无审查国模", "default"],
+    billing: "token",
+    inPrice: 2,
+    outPrice: 8,
+    cacheReadPrice: 0.5,
+    tag: "无审查",
   },
   {
     id: "glm-5.2",
@@ -1310,7 +1417,7 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     cacheReadPrice: 0.23,
     tag: "超值",
   },
-  // Moonshot Kimi (2)
+  // Moonshot Kimi (3)
   {
     id: "kimi-k3.1-pro",
     vendor: "Moonshot Kimi",
@@ -1323,6 +1430,17 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     tag: "新",
   },
   {
+    id: "kimi-k3.1-pro-abliterated",
+    vendor: "Moonshot Kimi",
+    protocol: "OpenAI Chat",
+    groups: ["无审查国模", "default"],
+    billing: "token",
+    inPrice: 3,
+    outPrice: 12,
+    cacheReadPrice: 0.6,
+    tag: "无审查",
+  },
+  {
     id: "kimi-k3",
     vendor: "Moonshot Kimi",
     protocol: "OpenAI Chat",
@@ -1333,27 +1451,29 @@ export const ZHUDONG_FALLBACK_MODELS: readonly FallbackModelCatalogItem[] = [
     cacheReadPrice: 2,
     tag: "高稳",
   },
-  // MiniMax (2)
+  // 通义千问 (1)
+  {
+    id: "qwen4-35b-abliterated",
+    vendor: "通义千问",
+    protocol: "OpenAI Chat",
+    groups: ["无审查国模", "default"],
+    billing: "token",
+    inPrice: 1,
+    outPrice: 4,
+    cacheReadPrice: 0.2,
+    tag: "无审查",
+  },
+  // MiniMax (1)
   {
     id: "MiniMax-M4",
     vendor: "MiniMax",
     protocol: "OpenAI / Anthropic",
-    groups: ["MiniMax官key无限制", "default"],
+    groups: ["MiniMax科研分组", "default"],
     billing: "token",
     inPrice: 5,
     outPrice: 20,
     cacheReadPrice: 0.3,
     tag: "科研",
-  },
-  {
-    id: "sn-minimax-m4",
-    vendor: "MiniMax",
-    protocol: "OpenAI / Anthropic",
-    groups: ["MiniMax官key无限制", "default"],
-    billing: "token",
-    inPrice: 5,
-    outPrice: 20,
-    tag: "",
   },
   // 诛冬 (1)
   {

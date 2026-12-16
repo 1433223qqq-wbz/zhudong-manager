@@ -10,8 +10,10 @@ import {
   type ReactNode,
 } from "react";
 import {
+  AlertTriangle,
   BarChart3,
   Download,
+  ExternalLink,
   Gauge,
   LayoutGrid,
   Loader2,
@@ -25,6 +27,7 @@ import {
   Sun,
   Wallet,
   Wrench,
+  X,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
 import { settingsApi } from "@/lib/api/settings";
@@ -35,7 +38,9 @@ import {
   type ZhudongDesktopInstallerAppId,
 } from "@/lib/api/zhudong";
 import {
+  buildZhudongSiteUrl,
   ZHUDONG_APP_MAP,
+  ZHUDONG_SITE_PATHS,
   type ZhudongManagedAppId,
 } from "@/config/zhudongCatalog";
 import { useUpdate } from "@/contexts/UpdateContext";
@@ -60,7 +65,7 @@ import { DRAG_REGION_ATTR, DRAG_REGION_STYLE, isMac } from "@/lib/platform";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { cn } from "@/lib/utils";
 import { ZhudongBrandLogo } from "./ZhudongBrandLogo";
-import { ZhudongLoginGate } from "./ZhudongLoginGate";
+import { ZhudongLoginGate, type ZhudongLoginTab } from "./ZhudongLoginGate";
 import { ZhudongTutorialModal } from "./ZhudongTutorialModal";
 import { MyAiAppsView } from "./MyAiAppsView";
 import { WalletAndBillingView } from "./WalletAndBillingView";
@@ -262,7 +267,7 @@ const NAV_ITEMS: readonly {
 }[] = [
   { id: "my-apps", label: "我的 AI 应用", icon: Sparkles },
   { id: "tools", label: "客户端安装中心", icon: LayoutGrid },
-  { id: "wallet", label: "充值与兑换", icon: Wallet },
+  { id: "wallet", label: "充值与套餐", icon: Wallet },
   { id: "usage", label: "用量中心", icon: BarChart3 },
   { id: "models", label: "模型与线路", icon: Gauge },
   { id: "routing", label: "本地路由", icon: Route },
@@ -301,12 +306,24 @@ export function ZhudongShell({
     nonce: number;
   } | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [loginInitialTab, setLoginInitialTab] =
+    useState<ZhudongLoginTab>("password");
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [firstCheckDone, setFirstCheckDone] = useState(false);
   const [navBlocked, setNavBlocked] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
   const [isPortable, setIsPortable] = useState(false);
   const [currentVersion, setCurrentVersion] = useState("");
+  const [legacyPatBannerDismissed, setLegacyPatBannerDismissed] =
+    useState(false);
+
+  const openLoginModal = useCallback(
+    (initialTab: ZhudongLoginTab = "password") => {
+      setLoginInitialTab(initialTab);
+      setLoginOpen(true);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (page !== "mcp" && page !== "skills") {
@@ -428,6 +445,19 @@ export function ZhudongShell({
     updateInfo?.availableVersion,
   ]);
 
+  const handleOpenExternalSitePath = useCallback(
+    async (baseUrl: string | null | undefined, path: string, label: string) => {
+      try {
+        await settingsApi.openExternal(buildZhudongSiteUrl(baseUrl, path));
+      } catch (error) {
+        toast.error(`打开${label}失败`, {
+          description: extractErrorMessage(error) || undefined,
+        });
+      }
+    },
+    [],
+  );
+
   const lastHandledNonceRef = useRef<number | null>(null);
   const localFocusNonceRef = useRef(0);
   const onExternalNavHandledRef = useRef(onExternalNavHandled);
@@ -445,23 +475,44 @@ export function ZhudongShell({
 
   const session = sessionQuery.data;
   useZhudongAutoSync(session);
+
+  // Reset per-session dismissal when switching out of legacy PAT mode
+  useEffect(() => {
+    if (!session?.legacyPatDeprecated) {
+      setLegacyPatBannerDismissed(false);
+    }
+  }, [session?.legacyPatDeprecated]);
+
   const isApiKeyMode =
     Boolean(session?.authenticated) && session?.authMode === "api_key";
   const quickKeyBillingQuery = useZhudongQuickKeyBilling(isApiKeyMode);
   const quickKeyBilling = isApiKeyMode ? quickKeyBillingQuery.data : undefined;
-  const quickKeyInvalid =
+  const quickAccountKey = quickKeyBilling?.accountKey ?? null;
+  const quickKeyUnusable =
     isApiKeyMode &&
     !quickKeyBillingQuery.isLoading &&
-    Boolean(quickKeyBilling) &&
-    quickKeyBilling?.valid === false &&
-    !quickKeyBilling.networkError;
+    ((Boolean(quickKeyBilling) &&
+      quickKeyBilling?.valid === false &&
+      !quickKeyBilling.networkError) ||
+      quickAccountKey?.isUsable === false);
   const quickKeyBillingOffline =
     isApiKeyMode &&
     !quickKeyBillingQuery.isLoading &&
-    !quickKeyInvalid &&
+    !quickKeyUnusable &&
     (quickKeyBillingQuery.isError ||
       !quickKeyBilling ||
       Boolean(quickKeyBilling.networkError));
+  const quickKeyUnlimited = Boolean(
+    quickKeyBilling?.unlimitedQuota ||
+      (quickAccountKey && !quickAccountKey.quotaLimited) ||
+      (quickKeyBilling?.billingAvailable &&
+        quickKeyBilling.hardLimitUsd >= 100_000_000),
+  );
+  const quickKeyRemainingCny =
+    quickAccountKey && quickAccountKey.quotaLimited
+      ? quickAccountKey.quotaRemainingCny
+      : quickKeyBilling?.remainingUsd;
+
   const balanceCny = getSessionBalanceCny(session);
   const sidebarBalanceText =
     balanceCny !== null
@@ -469,24 +520,29 @@ export function ZhudongShell({
       : isApiKeyMode
         ? quickKeyBillingQuery.isLoading
           ? "检测中..."
-          : quickKeyInvalid
-            ? "密钥已失效"
+          : quickKeyUnusable
+            ? quickAccountKey?.unusableCause === "expired" ||
+              quickKeyBilling?.errorReason === "API_KEY_EXPIRED"
+              ? "密钥已过期"
+              : quickAccountKey?.unusableCause === "quota_exhausted" ||
+                  quickKeyBilling?.httpStatus === 402
+                ? "额度已耗尽"
+                : "密钥不可用"
             : quickKeyBillingOffline
               ? "离线/待探测"
-              : quickKeyBilling?.billingAvailable === false
-                ? "待联网检测"
-                : quickKeyBilling &&
-                    quickKeyBilling.billingAvailable &&
-                    quickKeyBilling.hardLimitUsd >= 100_000_000
-                  ? "无限额度"
-                  : quickKeyBilling
-                    ? formatCny(quickKeyBilling.remainingUsd, 2)
+              : quickKeyUnlimited
+                ? "无限额度"
+                : quickKeyBilling?.billingAvailable === false &&
+                    !quickAccountKey
+                  ? "待联网检测"
+                  : typeof quickKeyRemainingCny === "number"
+                    ? formatCny(quickKeyRemainingCny, 2)
                     : "离线/待探测"
         : "—";
   const sidebarBalanceTitle =
-    quickKeyInvalid ||
+    quickKeyUnusable ||
     quickKeyBillingOffline ||
-    quickKeyBilling?.billingAvailable === false
+    (quickKeyBilling?.billingAvailable === false && !quickAccountKey)
       ? quickKeyBilling?.message || "暂未获取到密钥实时额度，点击右上角刷新重试"
       : undefined;
 
@@ -531,13 +587,18 @@ export function ZhudongShell({
     if (!session?.authenticated) {
       try {
         if (localStorage.getItem(LOGIN_GATE_DISMISSED_KEY) !== "1") {
-          setLoginOpen(true);
+          openLoginModal("password");
         }
       } catch {
-        setLoginOpen(true);
+        openLoginModal("password");
       }
     }
-  }, [firstCheckDone, sessionQuery.isLoading, session?.authenticated]);
+  }, [
+    firstCheckDone,
+    openLoginModal,
+    sessionQuery.isLoading,
+    session?.authenticated,
+  ]);
 
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined"
@@ -624,7 +685,7 @@ export function ZhudongShell({
     session?.user?.displayName ||
     session?.user?.username ||
     (session?.authMode === "api_key"
-      ? session.quickKeyLabel || "单 Key 极速模式"
+      ? quickAccountKey?.name || session.quickKeyLabel || "单 Key 极速模式"
       : "未登录账户");
 
   const avatarChar =
@@ -633,11 +694,19 @@ export function ZhudongShell({
 
   const authModeBadge = !session?.authenticated
     ? "点击登录"
-    : session.authMode === "web_session"
-      ? "官方会话"
-      : session.authMode === "access_token"
-        ? "访问令牌"
-        : "极速模式";
+    : session.authMode === "password_jwt"
+      ? "账密会话"
+      : session.authMode === "personal_api_key"
+        ? session.allowApiKeyWrite
+          ? "个人密钥 · 可写"
+          : "个人密钥 · 只读"
+        : session.authMode === "legacy_pat"
+          ? "旧版令牌"
+          : "API Key 极速";
+
+  const showLegacyPatBanner =
+    Boolean(session?.authenticated && session?.legacyPatDeprecated) &&
+    !legacyPatBannerDismissed;
 
   return (
     <div className="flex h-screen overflow-hidden bg-app text-fg-1 selection:bg-primary/25">
@@ -677,15 +746,20 @@ export function ZhudongShell({
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      session?.authenticated ? "bg-success" : "bg-control-off",
+                      !session?.authenticated
+                        ? "bg-control-off"
+                        : session.legacyPatDeprecated ||
+                            session.authMode === "legacy_pat"
+                          ? "bg-warning"
+                          : "bg-success",
                     )}
                   />
                   {session?.authenticated ? (
-                    <span>{authModeBadge}</span>
+                    <span className="truncate">{authModeBadge}</span>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setLoginOpen(true)}
+                      onClick={() => openLoginModal("password")}
                       className="text-left font-medium text-action-text hover:underline"
                     >
                       {authModeBadge}
@@ -713,33 +787,79 @@ export function ZhudongShell({
             </div>
 
             {session?.authenticated ? (
-              <div className="flex items-baseline justify-between border-t border-border pt-2">
-                <div>
-                  <div className="text-[10.5px] text-fg-3">
-                    {isApiKeyMode ? "密钥额度" : "可用余额"}
+              <div className="space-y-2 border-t border-border pt-2">
+                <div className="flex items-baseline justify-between">
+                  <div>
+                    <div className="text-[10.5px] text-fg-3">
+                      {isApiKeyMode ? "密钥额度" : "可用余额"}
+                    </div>
+                    <div
+                      className={cn(
+                        "font-mono text-[15px] font-bold tabular-nums",
+                        quickKeyUnusable ? "text-danger-text" : "text-fg-1",
+                      )}
+                      title={sidebarBalanceTitle}
+                    >
+                      {sidebarBalanceText}
+                    </div>
                   </div>
-                  <div
-                    className={cn(
-                      "font-mono text-[15px] font-bold tabular-nums",
-                      quickKeyInvalid ? "text-danger-text" : "text-fg-1",
-                    )}
-                    title={sidebarBalanceTitle}
+                  <button
+                    type="button"
+                    onClick={() => openLoginModal("password")}
+                    className="text-[11px] font-medium text-action-text hover:underline"
                   >
-                    {sidebarBalanceText}
-                  </div>
+                    切换账号
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setLoginOpen(true)}
-                  className="text-[11px] font-medium text-action-text hover:underline"
-                >
-                  切换账号
-                </button>
+
+                {/* Quick Sub2API web console links */}
+                <div className="grid grid-cols-4 gap-1 border-t border-border/70 pt-1.5 text-[10.5px]">
+                  {(
+                    [
+                      {
+                        label: "充值",
+                        path: ZHUDONG_SITE_PATHS.purchase,
+                        title: "打开官网充值与套餐页 (/purchase)",
+                      },
+                      {
+                        label: "密钥",
+                        path: ZHUDONG_SITE_PATHS.keys,
+                        title: "打开官网密钥管理 (/keys)",
+                      },
+                      {
+                        label: "监控",
+                        path: ZHUDONG_SITE_PATHS.monitor,
+                        title: "打开渠道健康监控 (/monitor)",
+                      },
+                      {
+                        label: "安全",
+                        path: ZHUDONG_SITE_PATHS.profile,
+                        title: "打开个人安全与 uak_ 设置 (/profile)",
+                      },
+                    ] as const
+                  ).map((link) => (
+                    <button
+                      key={link.path}
+                      type="button"
+                      title={link.title}
+                      onClick={() =>
+                        void handleOpenExternalSitePath(
+                          session.baseUrl,
+                          link.path,
+                          link.label,
+                        )
+                      }
+                      className="rounded px-1 py-0.5 text-center text-fg-2 transition-colors hover:bg-subtle hover:text-action-text"
+                    >
+                      {link.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               <button
                 type="button"
-                onClick={() => setLoginOpen(true)}
+                onClick={() => openLoginModal("password")}
                 className="flex w-full items-center justify-center gap-1.5 rounded-control bg-action px-2.5 py-1.5 text-[12px] font-semibold text-action-fg transition-colors hover:bg-action-hover"
               >
                 <LogIn className="h-3.5 w-3.5" />
@@ -897,12 +1017,61 @@ export function ZhudongShell({
         className="relative isolate flex min-w-0 flex-1 flex-col overflow-hidden bg-app"
       >
         {envBanner}
+
+        {/* Legacy PAT Deprecation Upgrade Banner (dismissible per session) */}
+        {showLegacyPatBanner && (
+          <div
+            role="status"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning/35 bg-warning-soft/75 px-4 py-2 text-[12px] text-fg-1"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-warning-text" />
+              <span className="leading-snug">
+                当前正使用旧版只读访问令牌，写操作已受限。请升级为原生账密登录或{" "}
+                <span className="font-mono font-semibold">uak_</span>{" "}
+                个人接口密钥以解锁完整功能。
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openLoginModal("password")}
+                className="rounded-control bg-action px-2.5 py-1 text-[11.5px] font-semibold text-action-fg transition-colors hover:bg-action-hover"
+              >
+                立即升级登录
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleOpenExternalSitePath(
+                    session?.baseUrl,
+                    ZHUDONG_SITE_PATHS.profile,
+                    "个人安全设置",
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-control border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg-1 transition-colors hover:bg-subtle"
+              >
+                去生成 uak_
+                <ExternalLink className="h-3 w-3 opacity-75" />
+              </button>
+              <button
+                type="button"
+                aria-label="本次会话隐藏旧版令牌提醒"
+                onClick={() => setLegacyPatBannerDismissed(true)}
+                className="flex h-6 w-6 items-center justify-center rounded text-fg-2 transition-colors hover:bg-subtle hover:text-fg-1"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div key={page} className="zd-page-enter flex min-h-0 flex-1 flex-col">
           {page === "my-apps" && (
             <MyAiAppsView
               focusRequest={focusRequest}
               onFocusHandled={handleFocusHandled}
-              onOpenLogin={() => setLoginOpen(true)}
+              onOpenLogin={() => openLoginModal("password")}
               onOpenTutorial={() => setTutorialOpen(true)}
               onNavigateWallet={() => handleNavigate("wallet")}
               onNavigateTools={() => handleNavigate("tools")}
@@ -916,11 +1085,13 @@ export function ZhudongShell({
             </Suspense>
           )}
           {page === "wallet" && (
-            <WalletAndBillingView onOpenLogin={() => setLoginOpen(true)} />
+            <WalletAndBillingView
+              onOpenLogin={() => openLoginModal("password")}
+            />
           )}
           {page === "usage" && (
             <UsageCenterView
-              onOpenLogin={() => setLoginOpen(true)}
+              onOpenLogin={() => openLoginModal("password")}
               onOpenRouting={() => handleNavigate("routing")}
             />
           )}
@@ -946,7 +1117,7 @@ export function ZhudongShell({
           {page === "settings" && (
             <ZhudongSettingsView
               onOpenApps={() => handleNavigate("tools")}
-              onOpenLogin={() => setLoginOpen(true)}
+              onOpenLogin={() => openLoginModal("password")}
               onOpenTutorial={() => setTutorialOpen(true)}
               onSwitchToExpert={() => handleSwitchToExpert()}
             />
@@ -974,6 +1145,7 @@ export function ZhudongShell({
       <ZhudongLoginGate
         open={loginOpen}
         onOpenChange={setLoginOpen}
+        initialTab={loginInitialTab}
         isAuthenticated={Boolean(session?.authenticated)}
         onOpenTutorial={() => setTutorialOpen(true)}
         onAuthenticated={() => {

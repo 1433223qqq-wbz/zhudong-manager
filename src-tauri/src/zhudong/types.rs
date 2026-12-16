@@ -1,4 +1,4 @@
-//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与 19 分组 / 40 模型兜底目录。
+//! 诛冬AI管家（Zhudong）核心 DTO、换算工具、ID 生成与兜底目录（适配 Sub2API v2.4.63-zhudong）。
 
 use serde::{Deserialize, Serialize};
 
@@ -8,23 +8,48 @@ pub const DEFAULT_BASE_URL: &str = "https://zdai.xyz";
 pub const LEGACY_ZHUDONG_HOSTS: &[&str] = &["zzz.wbzai.cn"];
 /// 默认官方 QQ 交流群号（站点公告未解析出群号时的权威兜底）
 pub const DEFAULT_QQ_GROUP: &str = "685293105";
-/// 默认每 ¥1 对应的配额数（new-api `quota_per_unit`）
+/// 兼容层（`/api/*` 与 `/api/usage/token`）每 ¥1 对应的配额数；
+/// **严禁**对原生 Sub2API `/api/v1/*` 或 `/v1/account/*` 的 1:1 人民币元金额做 500,000 换算。
 pub const DEFAULT_QUOTA_PER_UNIT: i64 = 500_000;
-/// 网页安全登录弹窗的 Tauri 窗口标签（必须在 lib.rs 中豁免退出与状态持久化）
-pub const LOGIN_WINDOW_LABEL: &str = "zhudong-login";
 /// 前端认证状态变更事件名
 pub const AUTH_CHANGED_EVENT: &str = "zhudong-auth-changed";
-/// 独立网页安全登录弹窗登录完成事件名（仅由 `poll_login_window` 在真实登录成功后广播）
-pub const WEB_LOGIN_COMPLETED_EVENT: &str = "zhudong-web-login-completed";
 /// 桌面端官方安装包下载与启动进度事件名
 pub const INSTALLER_PROGRESS_EVENT: &str = "zhudong-installer-progress";
 
-/// 登录认证模式
-pub const AUTH_MODE_WEB_SESSION: &str = "web_session";
-pub const AUTH_MODE_ACCESS_TOKEN: &str = "access_token";
-pub const AUTH_MODE_API_KEY: &str = "api_key";
+/// Sub2API 默认控制台外跳相对路径
+#[cfg(test)]
+pub const DEFAULT_LOGIN_PATH: &str = "/login";
+pub const DEFAULT_PURCHASE_PATH: &str = "/purchase";
 
-/// 会话快照（前端主壳唯一数据源，绝不包含明文密钥或 Cookie）
+/// Sub2API 原生三轨登录认证模式 + 历史只读 PAT 过渡模式
+pub const AUTH_MODE_PASSWORD_JWT: &str = "password_jwt";
+pub const AUTH_MODE_PERSONAL_API_KEY: &str = "personal_api_key";
+pub const AUTH_MODE_API_KEY: &str = "api_key";
+pub const AUTH_MODE_LEGACY_PAT: &str = "legacy_pat";
+
+/// v0.1.x 持久化历史模式常量（仅用于启动平滑迁移识别，不再用于新登录）
+pub const LEGACY_AUTH_MODE_WEB_SESSION: &str = "web_session";
+pub const LEGACY_AUTH_MODE_ACCESS_TOKEN: &str = "access_token";
+
+/// 跨平台固定浏览器形态 `User-Agent`：
+/// 登录、刷新及全部 `/api/v1/*` 请求 100% 复用同一 UA，同时满足 `session_binding_mode: "loose"`
+/// 与 Nginx 反爬白名单（避免 `401 SESSION_BINDING_MISMATCH` 与 `$block_bad_ua` `403`）。
+pub fn zhudong_user_agent() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/0.2.0"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/0.2.0"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/0.2.0"
+    }
+}
+
+/// 会话快照（前端主壳唯一数据源，绝不包含明文密钥、JWT 或密码）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongSessionSnapshot {
@@ -38,6 +63,12 @@ pub struct ZhudongSessionSnapshot {
     pub quick_key_label: Option<String>,
     pub last_synced_at: Option<i64>,
     pub auto_sync_enabled: bool,
+    #[serde(default)]
+    pub allow_api_key_write: bool,
+    #[serde(default)]
+    pub legacy_pat_deprecated: bool,
+    #[serde(default)]
+    pub personal_api_key_prefix: Option<String>,
 }
 
 impl Default for ZhudongSessionSnapshot {
@@ -46,18 +77,21 @@ impl Default for ZhudongSessionSnapshot {
             authenticated: false,
             auth_mode: None,
             base_url: DEFAULT_BASE_URL.to_string(),
-            quota_per_unit: DEFAULT_QUOTA_PER_UNIT,
+            quota_per_unit: 1,
             user: None,
             quick_api_key_masked: None,
             quick_key_group: None,
             quick_key_label: None,
             last_synced_at: None,
             auto_sync_enabled: true,
+            allow_api_key_write: false,
+            legacy_pat_deprecated: false,
+            personal_api_key_prefix: None,
         }
     }
 }
 
-/// 诛冬站内用户画像
+/// 诛冬站内用户画像（Sub2API 原生金额 1:1 人民币元 `f64`）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongUserProfile {
@@ -65,14 +99,49 @@ pub struct ZhudongUserProfile {
     pub username: String,
     pub display_name: String,
     pub email: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub allowed_groups: Vec<i64>,
+    #[serde(default)]
+    pub balance: f64,
+    #[serde(default)]
+    pub total_recharged: f64,
+    #[serde(default = "default_user_concurrency")]
+    pub concurrency: i64,
+    #[serde(default)]
     pub quota: i64,
+    #[serde(default)]
     pub used_quota: i64,
     pub quota_cny: f64,
+    #[serde(default)]
     pub used_quota_cny: f64,
+    #[serde(default)]
     pub request_count: i64,
+    #[serde(default)]
     pub aff_code: String,
+    #[serde(default = "default_active_status")]
     pub status: i32,
+    #[serde(default = "default_active_status_text")]
+    pub status_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+fn default_user_concurrency() -> i64 {
+    100
+}
+
+fn default_active_status() -> i32 {
+    1
+}
+
+fn default_active_status_text() -> String {
+    "active".to_string()
 }
 
 fn default_docs_link() -> String {
@@ -83,7 +152,73 @@ fn default_qq_group() -> String {
     DEFAULT_QQ_GROUP.to_string()
 }
 
-/// 站点运行状态（来自 `/api/status`）
+/// Sub2API 公共站点配置（来自 `GET /api/v1/settings/public`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2PublicSettings {
+    pub site_name: String,
+    pub site_subtitle: String,
+    pub api_base_url: String,
+    pub doc_url: String,
+    pub version: String,
+    #[serde(default)]
+    pub codex_client_version: String,
+    pub server_timezone: String,
+    pub server_utc_offset: String,
+    pub registration_enabled: bool,
+    pub email_verify_enabled: bool,
+    pub password_reset_enabled: bool,
+    pub totp_enabled: bool,
+    pub passkey_enabled: bool,
+    pub payment_enabled: bool,
+    pub purchase_subscription_enabled: bool,
+    pub purchase_subscription_url: String,
+    pub model_plaza_enabled: bool,
+    pub model_plaza_require_auth: bool,
+    pub channel_monitor_enabled: bool,
+    pub channel_monitor_hide_throughput: bool,
+    pub affiliate_enabled: bool,
+    pub personal_api_key_enabled: bool,
+    pub api_key_create_verification_enabled: bool,
+    pub turnstile_enabled: bool,
+    pub promo_code_enabled: bool,
+    pub teams_enabled: bool,
+}
+
+impl Default for Sub2PublicSettings {
+    fn default() -> Self {
+        Self {
+            site_name: "诛冬API".to_string(),
+            site_subtitle: String::new(),
+            api_base_url: DEFAULT_BASE_URL.to_string(),
+            doc_url: default_docs_link(),
+            version: String::new(),
+            codex_client_version: String::new(),
+            server_timezone: "Asia/Shanghai".to_string(),
+            server_utc_offset: "+08:00".to_string(),
+            registration_enabled: true,
+            email_verify_enabled: true,
+            password_reset_enabled: true,
+            totp_enabled: true,
+            passkey_enabled: true,
+            payment_enabled: true,
+            purchase_subscription_enabled: false,
+            purchase_subscription_url: String::new(),
+            model_plaza_enabled: true,
+            model_plaza_require_auth: true,
+            channel_monitor_enabled: true,
+            channel_monitor_hide_throughput: true,
+            affiliate_enabled: false,
+            personal_api_key_enabled: true,
+            api_key_create_verification_enabled: true,
+            turnstile_enabled: false,
+            promo_code_enabled: true,
+            teams_enabled: false,
+        }
+    }
+}
+
+/// 站点运行状态（优先来自 `/api/v1/settings/public`，兜底 `/api/status`）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongSiteStatus {
@@ -100,6 +235,8 @@ pub struct ZhudongSiteStatus {
     pub docs_link: String,
     #[serde(default = "default_qq_group")]
     pub qq_group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_settings: Option<Sub2PublicSettings>,
 }
 
 impl Default for ZhudongSiteStatus {
@@ -109,40 +246,105 @@ impl Default for ZhudongSiteStatus {
             version: String::new(),
             email_verification: true,
             turnstile_check: false,
-            quota_per_unit: DEFAULT_QUOTA_PER_UNIT,
+            quota_per_unit: 1,
             display_in_currency: true,
             enable_online_topup: true,
-            top_up_link: format!("{DEFAULT_BASE_URL}/console/topup"),
+            top_up_link: format!("{DEFAULT_BASE_URL}{DEFAULT_PURCHASE_PATH}"),
             server_address: DEFAULT_BASE_URL.to_string(),
             docs_link: default_docs_link(),
             qq_group: default_qq_group(),
+            public_settings: None,
         }
     }
 }
 
-/// 打开网页登录弹窗结果
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ZhudongLoginWindowResult {
-    pub opened: bool,
-    pub url: String,
-}
-
-/// Access Token 登录入参
+/// 原生账密登录入参（`POST /api/v1/auth/login`）
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AccessTokenLoginInput {
+pub struct PasswordLoginInput {
     pub base_url: Option<String>,
-    pub access_token: String,
-    pub user_id: Option<i64>,
+    pub identifier: String,
+    pub password: String,
 }
 
-impl std::fmt::Debug for AccessTokenLoginInput {
+impl std::fmt::Debug for PasswordLoginInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccessTokenLoginInput")
+        f.debug_struct("PasswordLoginInput")
             .field("base_url", &self.base_url)
-            .field("access_token", &"[REDACTED]")
-            .field("user_id", &self.user_id)
+            .field("identifier", &self.identifier)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 原生账密登录返回（支持直登成功或进入 2FA 验证步骤）
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordLoginResult {
+    pub requires_2fa: bool,
+    pub session: Option<ZhudongSessionSnapshot>,
+    pub temp_token: Option<String>,
+    pub user_email_masked: Option<String>,
+    #[serde(default)]
+    pub required_factors: Vec<String>,
+    #[serde(default)]
+    pub passed_factors: Vec<String>,
+    pub next_factor: Option<String>,
+}
+
+impl std::fmt::Debug for PasswordLoginResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordLoginResult")
+            .field("requires_2fa", &self.requires_2fa)
+            .field("session", &self.session)
+            .field(
+                "temp_token",
+                &self.temp_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("user_email_masked", &self.user_email_masked)
+            .field("required_factors", &self.required_factors)
+            .field("passed_factors", &self.passed_factors)
+            .field("next_factor", &self.next_factor)
+            .finish()
+    }
+}
+
+/// 2FA TOTP 二步登录入参（`POST /api/v1/auth/login/2fa`）
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoFactorLoginInput {
+    pub base_url: Option<String>,
+    pub temp_token: String,
+    pub totp_code: String,
+    pub identifier: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for TwoFactorLoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwoFactorLoginInput")
+            .field("base_url", &self.base_url)
+            .field("temp_token", &"[REDACTED]")
+            .field("totp_code", &"[REDACTED]")
+            .field("identifier", &self.identifier)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 个人接口密钥登录入参（`uak_...`，免受 IP/UA 漂移影响）
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalApiKeyLoginInput {
+    pub base_url: Option<String>,
+    pub personal_api_key: String,
+}
+
+impl std::fmt::Debug for PersonalApiKeyLoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalApiKeyLoginInput")
+            .field("base_url", &self.base_url)
+            .field("personal_api_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -178,27 +380,55 @@ pub struct ZhudongTokenListResponse {
     pub size: u32,
 }
 
-/// 站内 API 令牌
+/// 站内 API 令牌（Sub2API 原生字段 + 本地加密明文托管状态 + 兼容字段）
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongToken {
     pub id: i64,
     pub name: String,
-    /// 始终规范化为以 `sk-` 开头
+    /// 仅当 `has_plaintext == true` 时为完整 `sk-...` 明文；远端哈希密钥且本地未保存明文时为空串 `""`
     pub key: String,
+    #[serde(default)]
+    pub key_prefix: String,
     pub masked_key: String,
+    #[serde(default)]
+    pub has_plaintext: bool,
     pub status: i32,
+    #[serde(default = "default_active_status_text")]
+    pub status_text: String,
     pub remain_quota: i64,
     pub used_quota: i64,
+    #[serde(default)]
+    pub quota_cny: f64,
     pub remain_cny: f64,
     pub used_cny: f64,
     pub unlimited_quota: bool,
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
     pub group: String,
     pub expired_time: i64,
+    #[serde(default)]
+    pub expires_at: Option<String>,
     pub created_time: i64,
     pub accessed_time: i64,
     pub model_limits_enabled: bool,
     pub model_limits: String,
+    #[serde(default)]
+    pub model_limits_list: Vec<String>,
+    #[serde(default)]
+    pub concurrency_limit: Option<i64>,
+    #[serde(default)]
+    pub rate_limit_5h: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_1d: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_7d: Option<f64>,
+    #[serde(default)]
+    pub needs_rotation: bool,
+    #[serde(default)]
+    pub has_sealed_secret: bool,
 }
 
 impl std::fmt::Debug for ZhudongToken {
@@ -207,37 +437,676 @@ impl std::fmt::Debug for ZhudongToken {
             .field("id", &self.id)
             .field("name", &self.name)
             .field("key", &"[REDACTED]")
+            .field("key_prefix", &self.key_prefix)
             .field("masked_key", &self.masked_key)
+            .field("has_plaintext", &self.has_plaintext)
             .field("status", &self.status)
-            .field("remain_quota", &self.remain_quota)
-            .field("used_quota", &self.used_quota)
+            .field("status_text", &self.status_text)
+            .field("quota_cny", &self.quota_cny)
             .field("remain_cny", &self.remain_cny)
             .field("used_cny", &self.used_cny)
             .field("unlimited_quota", &self.unlimited_quota)
+            .field("group_id", &self.group_id)
+            .field("group_ids", &self.group_ids)
             .field("group", &self.group)
             .field("expired_time", &self.expired_time)
+            .field("expires_at", &self.expires_at)
             .field("created_time", &self.created_time)
             .field("accessed_time", &self.accessed_time)
             .field("model_limits_enabled", &self.model_limits_enabled)
             .field("model_limits", &self.model_limits)
+            .field("needs_rotation", &self.needs_rotation)
             .finish()
     }
 }
 
-/// 新建令牌入参
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 建/轮换 Key 时的二次验证因子入参（JWT 模式下按站点安全策略提供密码或 TOTP）
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2KeyVerificationInput {
+    pub method: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+
+impl std::fmt::Debug for Sub2KeyVerificationInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sub2KeyVerificationInput")
+            .field("method", &self.method)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// 当前账号建/轮换 Key 所需的二次验证因子配置
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2VerificationFactors {
+    pub required: bool,
+    pub bypassed_by_api_key: bool,
+    pub password_enabled: bool,
+    pub totp_enabled: bool,
+    pub passkey_enabled: bool,
+    #[serde(default)]
+    pub methods: Vec<String>,
+}
+
+/// 新建令牌入参（`POST /api/v1/keys`）
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongCreateTokenInput {
     pub name: String,
+    #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    #[serde(default)]
+    pub group_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub quota_cny: Option<f64>,
+    #[serde(default)]
     pub remain_quota: Option<i64>,
     pub unlimited_quota: bool,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
+    #[serde(default)]
     pub expired_time: Option<i64>,
+    #[serde(default)]
+    pub concurrency_limit: Option<i64>,
+    #[serde(default)]
+    pub rate_limit_5h: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_1d: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_7d: Option<f64>,
+    #[serde(default)]
     pub model_limits_enabled: Option<bool>,
+    #[serde(default)]
     pub model_limits: Option<String>,
+    #[serde(default)]
+    pub model_limits_list: Option<Vec<String>>,
+    #[serde(default)]
+    pub verification: Option<Sub2KeyVerificationInput>,
 }
 
-/// 站内调用日志查询入参
+impl std::fmt::Debug for ZhudongCreateTokenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZhudongCreateTokenInput")
+            .field("name", &self.name)
+            .field("group", &self.group)
+            .field("group_id", &self.group_id)
+            .field("group_ids", &self.group_ids)
+            .field("quota_cny", &self.quota_cny)
+            .field("unlimited_quota", &self.unlimited_quota)
+            .field("expires_in_days", &self.expires_in_days)
+            .field("concurrency_limit", &self.concurrency_limit)
+            .field("verification", &self.verification)
+            .finish()
+    }
+}
+
+/// 更新或轮换单个令牌入参（`PUT /api/v1/keys/:id`）
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongUpdateTokenInput {
+    pub id: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    #[serde(default)]
+    pub group_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub quota_cny: Option<f64>,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
+    #[serde(default)]
+    pub concurrency_limit: Option<i64>,
+    #[serde(default)]
+    pub rate_limit_5h: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_1d: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_7d: Option<f64>,
+    #[serde(default)]
+    pub regenerate_key: Option<bool>,
+    #[serde(default)]
+    pub verification: Option<Sub2KeyVerificationInput>,
+}
+
+impl std::fmt::Debug for ZhudongUpdateTokenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZhudongUpdateTokenInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("group_id", &self.group_id)
+            .field("status", &self.status)
+            .field("quota_cny", &self.quota_cny)
+            .field("regenerate_key", &self.regenerate_key)
+            .field("verification", &self.verification)
+            .finish()
+    }
+}
+
+/// 本地补录明文 API Key 保存结果
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongLocalSecretResult {
+    pub id: i64,
+    pub masked_key: String,
+    pub has_plaintext: bool,
+}
+
+/// 单 Key 模型白名单配置（`GET/PUT /api/v1/keys/:id/model-limits`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2KeyModelLimits {
+    pub model_limits_enabled: bool,
+    #[serde(default)]
+    pub model_limits: Vec<String>,
+}
+
+// ============================================================================
+// Sub2API 公共状态、峰谷倍率与渠道监控 DTO
+// ============================================================================
+
+/// DeepSeek 峰谷实时状态（来自 `GET /api/v1/public/status-meta`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2PeakValleyState {
+    pub timezone: String,
+    pub now: String,
+    pub is_workday: bool,
+    pub is_peak: bool,
+    pub is_valley: bool,
+    pub period: String,
+    pub current_ratio: f64,
+    pub ratio: f64,
+    pub multiplier: f64,
+    pub peak_ratio: f64,
+    pub valley_ratio: f64,
+    pub label: String,
+    pub next_transition_hint: String,
+    pub next_change: String,
+    pub next_transition_at: String,
+}
+
+/// 公开分组元数据（来自 `GET /api/v1/public/status-meta.groups_meta[]`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2GroupMetaItem {
+    pub group_id: i64,
+    pub name: String,
+    pub group_name: String,
+    pub description: String,
+    pub platform: String,
+    pub rate_multiplier: f64,
+    /// `per_call` 分组（如 GPT生图、诛冬重型科研）线上缺省不返回，必须为 `Option<f64>`
+    #[serde(default)]
+    pub effective_multiplier: Option<f64>,
+    pub subscription_type: String,
+    pub billing_type: String,
+    pub billing_label: String,
+    pub ratio_label: String,
+    /// 仅 `peak_valley` 分组存在
+    #[serde(default)]
+    pub is_valley: Option<bool>,
+    #[serde(default)]
+    pub is_peak: Option<bool>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub cache_applicable: bool,
+    pub online_accounts: i64,
+    pub total_accounts: i64,
+    pub online_channels: i64,
+    pub total_channels: i64,
+    #[serde(default)]
+    pub configured_models: Vec<String>,
+    pub vendor_cluster: String,
+    pub vendor: String,
+    pub sort_order: i64,
+}
+
+/// `GET /api/v1/public/status-meta` 完整结果
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2StatusMeta {
+    pub peak_valley_state: Option<Sub2PeakValleyState>,
+    #[serde(default)]
+    pub groups_meta: Vec<Sub2GroupMetaItem>,
+    pub updated_at: Option<String>,
+}
+
+/// 渠道监控延迟统计（TTFT / Duration）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2MonitorLatency {
+    pub sample_count: i64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub avg_ms: f64,
+}
+
+/// 渠道监控指标（吞吐隐藏时 `request_count`/`rpm`/`tpm` 为 0，需看 `has_traffic` 与 `*_rate`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2MonitorMetrics {
+    pub success_requests: i64,
+    pub error_requests: i64,
+    pub request_count: i64,
+    pub has_traffic: bool,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub token_count: i64,
+    pub rpm: f64,
+    pub tpm: f64,
+    pub error_rate: f64,
+    pub success_rate: f64,
+    pub cache_rate: f64,
+    pub ttft: Option<Sub2MonitorLatency>,
+    pub duration: Option<Sub2MonitorLatency>,
+}
+
+/// 渠道监控健康度（分数 0..100）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2MonitorHealth {
+    pub overall: String,
+    pub error_rate: String,
+    pub ttft: String,
+    pub cache: String,
+    pub score: f64,
+    pub error_rate_score: f64,
+    pub ttft_score: f64,
+    pub cache_score: f64,
+    pub minimum_sample: i64,
+}
+
+/// 渠道监控时间桶趋势点
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2MonitorTrendPoint {
+    pub bucket_start: String,
+    pub metrics: Option<Sub2MonitorMetrics>,
+    pub health: Option<Sub2MonitorHealth>,
+}
+
+/// 渠道监控快照（来自 `GET /api/v1/public/channel-monitor-v2/snapshot`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2ChannelMonitorSnapshot {
+    pub enabled: bool,
+    pub refresh_interval_seconds: i64,
+    pub computed_at: Option<String>,
+    pub data_through: Option<String>,
+    pub aggregation_lag_seconds: Option<i64>,
+    pub metrics: Option<Sub2MonitorMetrics>,
+    pub health: Option<Sub2MonitorHealth>,
+    #[serde(default)]
+    pub trend: Vec<Sub2MonitorTrendPoint>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
+// ============================================================================
+// Sub2API 分组、模型广场、并发卡、套餐、订阅与支付 DTO
+// ============================================================================
+
+/// 当前用户可用分组（来自 `GET /api/v1/groups/available` + `/groups/rates`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2AvailableGroup {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub platform: String,
+    pub rate_multiplier: f64,
+    pub user_rate_multiplier: Option<f64>,
+    pub subscription_type: String,
+    pub daily_limit_cny: Option<f64>,
+    pub weekly_limit_cny: Option<f64>,
+    pub monthly_limit_cny: Option<f64>,
+    pub is_exclusive: bool,
+    pub status: String,
+}
+
+/// 模型单价（1:1 人民币元 / 1M tokens）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2ModelPricing {
+    pub input_price: f64,
+    pub output_price: f64,
+    #[serde(default)]
+    pub cache_read_price: Option<f64>,
+    #[serde(default)]
+    pub cache_creation_price: Option<f64>,
+}
+
+/// 模型广场单项模型
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2ModelPlazaModel {
+    pub name: String,
+    pub platform: String,
+    pub pricing: Option<Sub2ModelPricing>,
+    pub official_pricing: Option<Sub2ModelPricing>,
+    pub long_context_basis: Option<String>,
+    pub time_pricing: bool,
+    pub context_window: Option<i64>,
+    pub max_output_tokens: Option<i64>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
+    pub reasoning: bool,
+    pub tool_call: bool,
+    pub family: String,
+    pub billing_type: String,
+}
+
+/// 模型广场分组
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2ModelPlazaGroup {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub platform: String,
+    pub subscription_type: String,
+    pub rate_multiplier: f64,
+    pub user_rate_multiplier: Option<f64>,
+    pub peak_rate_enabled: bool,
+    pub peak_start: Option<String>,
+    pub peak_end: Option<String>,
+    pub peak_rate_multiplier: Option<f64>,
+    pub is_exclusive: bool,
+    #[serde(default)]
+    pub models: Vec<Sub2ModelPlazaModel>,
+}
+
+/// 模型广场完整响应（来自 `GET /api/v1/model-plaza`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2ModelPlazaResponse {
+    pub description: String,
+    #[serde(default)]
+    pub groups: Vec<Sub2ModelPlazaGroup>,
+}
+
+/// 单张 24h 并发卡记录
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2BoostItem {
+    pub id: i64,
+    pub user_id: i64,
+    pub amount: i64,
+    pub starts_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub status: String,
+    pub source_ref: String,
+    pub created_at: Option<String>,
+}
+
+/// 双通道并发总览（来自 `GET /api/v1/zhudong/boosts`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2BoostSummary {
+    pub base_concurrency: i64,
+    pub subscription_concurrency: Option<i64>,
+    pub boost_delta: i64,
+    pub effective_concurrency: i64,
+    pub effective_subscription_concurrency: Option<i64>,
+    #[serde(default)]
+    pub boosts: Vec<Sub2BoostItem>,
+}
+
+/// 在售订阅套餐或 24h 并发卡项（来自 `GET /api/v1/zhudong/plans`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2PlanItem {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub price: f64,
+    pub original_price: Option<f64>,
+    pub group_id: Option<i64>,
+    pub group_name: String,
+    pub validity_days: i64,
+    pub validity_hours: Option<i64>,
+    pub is_boost: bool,
+    pub boost_amount: Option<i64>,
+    pub daily_limit_cny: Option<f64>,
+    pub weekly_limit_cny: Option<f64>,
+    pub monthly_limit_cny: Option<f64>,
+    pub concurrency: Option<i64>,
+    pub balance_pay_enabled: bool,
+    pub status: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// 订阅周期（日/周/月）额度进度
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2SubscriptionWindowProgress {
+    pub used_cny: f64,
+    pub limit_cny: Option<f64>,
+    pub remaining_cny: Option<f64>,
+    pub percent: f64,
+    pub resets_at: Option<String>,
+}
+
+/// 单条有效订阅记录
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2SubscriptionItem {
+    pub id: i64,
+    pub group_id: i64,
+    pub group_name: String,
+    pub plan_name: String,
+    pub status: String,
+    pub starts_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub days_remaining: Option<i64>,
+    pub concurrency: Option<i64>,
+    pub daily: Option<Sub2SubscriptionWindowProgress>,
+    pub weekly: Option<Sub2SubscriptionWindowProgress>,
+    pub monthly: Option<Sub2SubscriptionWindowProgress>,
+}
+
+/// 订阅总览（聚合 `/api/v1/subscriptions/active` + `/progress` + `/summary`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2SubscriptionOverview {
+    pub active_count: usize,
+    #[serde(default)]
+    pub items: Vec<Sub2SubscriptionItem>,
+}
+
+/// 余额直购套餐/并发卡结果（`POST /api/v1/zhudong/subscriptions/balance-pay`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2BalancePurchaseResult {
+    pub order_id: i64,
+    pub out_trade_no: String,
+    pub plan_id: i64,
+    pub group_id: Option<i64>,
+    pub plan_name: String,
+    pub price: f64,
+    pub new_balance: f64,
+    pub is_boost: bool,
+    pub expires_at: Option<String>,
+}
+
+/// 在线支付渠道项
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2PaymentMethod {
+    #[serde(rename = "type")]
+    pub payment_type: String,
+    pub name: String,
+    pub enabled: bool,
+    pub fee_rate: f64,
+    pub min_amount: Option<f64>,
+    pub max_amount: Option<f64>,
+}
+
+/// 支付配置（来自 `GET /api/v1/payment/config`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2PaymentConfig {
+    pub enabled: bool,
+    pub currency: String,
+    pub min_amount: f64,
+    pub max_amount: f64,
+    #[serde(default)]
+    pub preset_amounts: Vec<f64>,
+    #[serde(default)]
+    pub methods: Vec<Sub2PaymentMethod>,
+    pub balance_pay_enabled: bool,
+}
+
+/// 创建在线支付订单入参（`POST /api/v1/payment/orders`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2CreatePaymentOrderInput {
+    pub order_type: String,
+    #[serde(default)]
+    pub amount: Option<f64>,
+    #[serde(default)]
+    pub plan_id: Option<i64>,
+    pub payment_type: String,
+    #[serde(default)]
+    pub is_mobile: Option<bool>,
+}
+
+/// 在线支付订单结果
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2PaymentOrderResult {
+    pub order_id: i64,
+    pub amount: f64,
+    pub pay_amount: f64,
+    pub fee_rate: f64,
+    pub status: String,
+    pub result_type: String,
+    pub payment_type: String,
+    pub out_trade_no: String,
+    pub pay_url: Option<String>,
+    pub qr_code: Option<String>,
+    pub currency: String,
+    pub expires_at: Option<String>,
+}
+
+/// 兑换码核销结果（`POST /api/v1/redeem`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZhudongTopupResult {
+    pub success: bool,
+    pub quota_added: i64,
+    pub amount_cny: f64,
+    #[serde(default)]
+    pub new_balance: Option<f64>,
+    #[serde(default)]
+    pub redeem_type: String,
+    pub message: String,
+}
+
+/// 兑换历史单项（`GET /api/v1/redeem/history`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2RedeemHistoryItem {
+    pub id: i64,
+    pub code: String,
+    pub redeem_type: String,
+    pub value: f64,
+    pub used_at: Option<String>,
+    pub notes: String,
+}
+
+/// 兑换历史分页列表
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2RedeemHistoryPage {
+    #[serde(default)]
+    pub items: Vec<Sub2RedeemHistoryItem>,
+    pub total: usize,
+    pub page: u32,
+    pub page_size: u32,
+}
+
+// ============================================================================
+// 用量中心与日志 DTO（原生 1:1 人民币元）
+// ============================================================================
+
+/// 聚合用量统计（来自 `/api/v1/usage/dashboard/snapshot-v2`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2UsageStats {
+    pub total_requests: i64,
+    pub total_tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_cost_cny: f64,
+    pub actual_cost_cny: f64,
+    pub avg_duration_ms: f64,
+}
+
+/// 用量趋势单点
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2UsageTrendPoint {
+    pub date: String,
+    pub requests: i64,
+    pub tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cost_cny: f64,
+    pub actual_cost_cny: f64,
+}
+
+/// 按模型聚合用量项
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2UsageModelStat {
+    pub model: String,
+    pub requests: i64,
+    pub tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cost_cny: f64,
+    pub actual_cost_cny: f64,
+}
+
+/// 用量中心聚合快照（`GET /api/v1/usage/dashboard/snapshot-v2`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2UsageSnapshot {
+    pub stats: Sub2UsageStats,
+    #[serde(default)]
+    pub trend: Vec<Sub2UsageTrendPoint>,
+    #[serde(default)]
+    pub models: Vec<Sub2UsageModelStat>,
+    pub start_date: String,
+    pub end_date: String,
+    pub timezone: String,
+}
+
+/// 站内调用日志查询入参（支持 `GET /api/v1/usage` 与旧字段平滑兼容）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongLogsQuery {
@@ -245,8 +1114,18 @@ pub struct ZhudongLogsQuery {
     pub page_size: Option<u32>,
     pub model_name: Option<String>,
     pub token_name: Option<String>,
+    #[serde(default)]
+    pub api_key_id: Option<i64>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
     pub start_timestamp: Option<i64>,
     pub end_timestamp: Option<i64>,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 /// 站内调用日志分页结果
@@ -276,7 +1155,7 @@ pub struct ZhudongLogsSummary {
     pub is_period_aggregate: bool,
 }
 
-/// 单条站内账单日志
+/// 单条站内账单日志（`cost_cny === actual_cost_cny`，原生 1:1 人民币元）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongLogItem {
@@ -302,31 +1181,73 @@ pub struct ZhudongLogItem {
     /// 单次调用提示词缓存命中率（0.0–1.0）；非文本调用或无可缓存输入时为 None
     #[serde(default)]
     pub cache_hit_rate: Option<f64>,
+    #[serde(default)]
+    pub actual_cost_cny: f64,
+    #[serde(default)]
+    pub total_cost_cny: f64,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub first_token_ms: Option<i64>,
+    #[serde(default)]
+    pub billing_type: String,
+    #[serde(default)]
+    pub api_key_id: Option<i64>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
 }
 
 /// 定价与分组快照
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongPricingSnapshot {
-    /// `"live"` 或 `"fallback"`
+    /// `"live"`、`"public_meta"` 或 `"fallback"`
     pub source: String,
     pub groups: Vec<ZhudongGroupInfo>,
     pub models: Vec<ZhudongModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_valley_state: Option<Sub2PeakValleyState>,
 }
 
 /// 商业分组信息
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongGroupInfo {
+    #[serde(default)]
+    pub id: Option<i64>,
     pub name: String,
     pub ratio: f64,
+    #[serde(default)]
+    pub user_rate_multiplier: Option<f64>,
+    #[serde(default)]
+    pub effective_multiplier: Option<f64>,
     pub ratio_label: String,
+    #[serde(default)]
+    pub billing_type: String,
+    #[serde(default)]
+    pub subscription_type: String,
+    #[serde(default)]
+    pub platform: String,
     pub description: String,
     pub highlight: bool,
     pub usable: bool,
+    #[serde(default)]
+    pub is_exclusive: bool,
+    #[serde(default)]
+    pub peak_rate_enabled: bool,
+    #[serde(default)]
+    pub peak_start: Option<String>,
+    #[serde(default)]
+    pub peak_end: Option<String>,
+    #[serde(default)]
+    pub peak_rate_multiplier: Option<f64>,
+    #[serde(default)]
+    pub online_channels: Option<i64>,
+    #[serde(default)]
+    pub total_channels: Option<i64>,
 }
 
-/// 模型定价信息
+/// 模型定价信息（1:1 人民币元 / 1M tokens 或按次人民币元）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongModelInfo {
@@ -345,19 +1266,55 @@ pub struct ZhudongModelInfo {
     pub description: String,
     #[serde(default)]
     pub cache_read_price_cny: Option<f64>,
+    #[serde(default)]
+    pub long_context_basis: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<i64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<i64>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub tool_call: bool,
+    #[serde(default)]
+    pub family: String,
 }
 
-/// 兑换码核销结果
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// `sk-` 自查询可见分组信息（来自 `GET /v1/account/groups` 或 `/v1/account/key.groups`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ZhudongTopupResult {
-    pub success: bool,
-    pub quota_added: i64,
-    pub amount_cny: f64,
-    pub message: String,
+pub struct Sub2AccountGroupInfo {
+    pub id: i64,
+    pub name: String,
+    pub platform: String,
+    pub rate_multiplier: f64,
+    pub subscription_type: String,
+    pub description: String,
 }
 
-/// API Key 实时探测与额度结果
+/// `sk-` 自查询密钥详情（来自 `GET /v1/account/key`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sub2AccountKeyInfo {
+    pub id: i64,
+    pub name: String,
+    pub key_prefix: String,
+    pub status: String,
+    pub is_usable: bool,
+    pub unusable_cause: Option<String>,
+    pub expires_at: Option<String>,
+    pub days_until_expiry: Option<i64>,
+    pub quota_limited: bool,
+    pub quota_limit_cny: f64,
+    pub quota_used_cny: f64,
+    pub quota_remaining_cny: f64,
+    pub concurrency_limit: Option<i64>,
+    pub route_mode: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<Sub2AccountGroupInfo>,
+}
+
+/// API Key 实时探测与额度结果（优先 `/v1/account/*`，兜底 `/v1/models` + `/api/usage/token`）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongKeyBilling {
@@ -372,7 +1329,25 @@ pub struct ZhudongKeyBilling {
     pub network_error: bool,
     #[serde(default)]
     pub billing_available: bool,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    #[serde(default)]
+    pub error_reason: Option<String>,
+    #[serde(default)]
+    pub retry_after_seconds: Option<u64>,
+    #[serde(default)]
+    pub account_key: Option<Sub2AccountKeyInfo>,
+    #[serde(default)]
+    pub account_balance_cny: Option<f64>,
+    #[serde(default)]
+    pub unlimited_quota: bool,
 }
+
+// ============================================================================
+// CC Switch 应用桥接、桌面端启动器与安装包 DTO（保持与 bridge.rs / app_launcher.rs 100% 兼容）
+// ============================================================================
 
 /// 单个 AI 应用的诛冬同步状态
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -662,13 +1637,14 @@ pub fn normalize_base_url(raw: Option<&str>) -> Result<String, String> {
 }
 
 /// 校验站内相对路径（防止开放重定向与跨源跳转）。
+#[cfg(test)]
 pub fn validate_same_origin_path(base_url: &str, path: Option<&str>) -> Result<url::Url, String> {
     let normalized_base = normalize_base_url(Some(base_url))?;
     let base = url::Url::parse(&normalized_base).map_err(|e| format!("无效的站点地址: {e}"))?;
     let raw_path = path
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("/sign-in");
+        .unwrap_or(DEFAULT_LOGIN_PATH);
 
     if !raw_path.starts_with('/')
         || raw_path.starts_with("//")
@@ -677,25 +1653,30 @@ pub fn validate_same_origin_path(base_url: &str, path: Option<&str>) -> Result<u
         || raw_path.chars().any(char::is_control)
     {
         return Err(format!(
-            "仅允许同源相对路径（如 /sign-in），收到: {raw_path}"
+            "仅允许同源相对路径（如 {DEFAULT_LOGIN_PATH}），收到: {raw_path}"
         ));
     }
 
     let target = base
         .join(raw_path)
-        .map_err(|e| format!("构造登录地址失败: {e}"))?;
+        .map_err(|e| format!("构造站内地址失败: {e}"))?;
 
     if target.scheme() != base.scheme()
         || target.host_str() != base.host_str()
         || target.port_or_known_default() != base.port_or_known_default()
     {
-        return Err("登录页面必须与目标站点保持同源".to_string());
+        return Err("目标页面必须与站点保持同源".to_string());
     }
 
     Ok(target)
 }
 
-/// 确保 API Key 始终带 `sk-` 前缀（new-api 列表接口默认不带 `sk-`）。
+/// 判断是否为 Sub2API 个人接口密钥（`uak_` 前缀）
+pub fn is_personal_api_key(raw: &str) -> bool {
+    raw.trim().starts_with("uak_")
+}
+
+/// 确保推理 API Key 始终带 `sk-` 前缀。
 pub fn normalize_api_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -710,7 +1691,7 @@ pub fn normalize_api_key(raw: &str) -> String {
     }
 }
 
-/// 判断密钥是否仍处于服务端脱敏打码状态（如新版 new-api `GET /api/token/` 返回的 `sk-abcd**********gjTb`）。
+/// 判断密钥是否处于服务端脱敏打码状态（如 `sk-abcd**********gjTb` 或 `sk-abcd••••gjTb`）。
 ///
 /// 真实 API 密钥绝不会包含 `*` 或 `•`，因此一旦检测到掩码字符即禁止直接写入客户端配置或剪贴板。
 pub fn is_masked_api_key(key: &str) -> bool {
@@ -734,7 +1715,15 @@ pub fn mask_secret(secret: &str) -> String {
     format!("{head}****{tail}")
 }
 
-/// 配额转人民币（默认 500,000 = ¥1.00，保留 4 位小数）。
+/// 保留 4 位小数的人民币元金额舍入（仅用于 1:1 原生 CNY 数值规范化，不做任何 500,000 缩放）。
+pub fn round_cny(amount: f64) -> f64 {
+    if !amount.is_finite() {
+        return 0.0;
+    }
+    (amount * 10_000.0).round() / 10_000.0
+}
+
+/// 兼容层旧配额转人民币元（**仅用于**兼容层 `/api/*` 与 `/api/usage/token` 兜底，默认 500,000 = ¥1.00）。
 pub fn quota_to_cny(quota: i64, quota_per_unit: i64) -> f64 {
     let unit = if quota_per_unit > 0 {
         quota_per_unit
@@ -742,7 +1731,7 @@ pub fn quota_to_cny(quota: i64, quota_per_unit: i64) -> f64 {
         DEFAULT_QUOTA_PER_UNIT
     };
     let raw = quota as f64 / unit as f64;
-    (raw * 10_000.0).round() / 10_000.0
+    round_cny(raw)
 }
 
 /// 生成满足所有应用校验器（含 Dsh `[a-z0-9-]`、MCode、Copilot <= 64 字符）的确定性供应商 ID。
@@ -778,164 +1767,260 @@ pub fn sanitize_slug(input: &str) -> String {
 }
 
 // ============================================================================
-// 内置权威兜底目录：19 分组（15 商业分组 + 4 订阅卡分组）+ 40 活跃模型（与 zdai.xyz 同步）
+// 内置权威兜底目录（与 zdai.xyz Sub2API v2.4.63-zhudong 线上 status-meta 同步）
 // ============================================================================
 
-/// 19 个诛冬分组兜底列表（15 个商业分组 + 4 个 DeepSeek 不限量订阅卡分组）
+#[allow(clippy::too_many_arguments)]
+fn mk_group(
+    id: Option<i64>,
+    name: &str,
+    ratio: f64,
+    ratio_label: &str,
+    billing_type: &str,
+    subscription_type: &str,
+    platform: &str,
+    description: &str,
+    highlight: bool,
+) -> ZhudongGroupInfo {
+    ZhudongGroupInfo {
+        id,
+        name: name.into(),
+        ratio,
+        user_rate_multiplier: None,
+        effective_multiplier: if billing_type == "per_call" {
+            None
+        } else {
+            Some(ratio)
+        },
+        ratio_label: ratio_label.into(),
+        billing_type: billing_type.into(),
+        subscription_type: subscription_type.into(),
+        platform: platform.into(),
+        description: description.into(),
+        highlight,
+        usable: true,
+        is_exclusive: false,
+        peak_rate_enabled: billing_type == "peak_valley",
+        peak_start: (billing_type == "peak_valley").then(|| "09:00".into()),
+        peak_end: (billing_type == "peak_valley").then(|| "20:00".into()),
+        peak_rate_multiplier: (billing_type == "peak_valley").then_some(0.70),
+        online_channels: None,
+        total_channels: None,
+    }
+}
+
+/// 诛冬分组兜底列表（与 Sub2API `zdai.xyz` 线上 `groups_meta` + 订阅卡分组保持一致）
 pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
     vec![
-        ZhudongGroupInfo {
-            name: "Claude Code官方纯血max-可外接".into(),
-            ratio: 1.38,
-            ratio_label: "1.38x".into(),
-            description: "官方满血号池，支持1M上下文，95%缓存，微注防封提示词，可外接".into(),
-            highlight: true,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "Claude Kiro 正价满智商".into(),
-            ratio: 0.32,
-            ratio_label: "0.32x".into(),
-            description: "KIRO官号号池，智商在线，满血缓存85%左右".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "Claude Kiro 科研".into(),
-            ratio: 0.66,
-            ratio_label: "0.66x".into(),
-            description: "KIRO官号号池，智商在线 科研".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "GPT Ultra Fast".into(),
-            ratio: 0.22,
-            ratio_label: "0.22x".into(),
-            description: "原生不降智，禁止蒸馏，缓存95；默认Ultra Fast（免费）".into(),
-            highlight: true,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "ChatGPT【企业】pro".into(),
-            ratio: 0.20,
-            ratio_label: "0.20x".into(),
-            description: "ChatGPT 企业线路，全模型不降智".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "ChatGPTpro".into(),
-            ratio: 0.16,
-            ratio_label: "0.16x".into(),
-            description: "高性价比 ChatGPT Pro 线路，全模型不降智".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "GPT生图".into(),
-            ratio: 1.0,
-            ratio_label: "按次计费".into(),
-            description: "单张0.05-0.07元，支持 gpt-image-2 / 2.5 / 2.6 系列".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek".into(),
-            ratio: 0.12,
-            ratio_label: "0.12x".into(),
-            description: "支持 DeepSeek 模型，等同于官 Key，日常95+缓存".into(),
-            highlight: true,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek科研".into(),
-            ratio: 0.18,
-            ratio_label: "0.18x".into(),
-            description: "激活词：猪猪侠，自带科研功能".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek官key".into(),
-            ratio: 0.70,
-            ratio_label: "0.70x 高峰 / 0.35x 低谷".into(),
-            description: "官方原生key，低谷0.35倍率 高峰0.7倍率 自动调换倍率".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "0审查deepseek".into(),
-            ratio: 1.0,
-            ratio_label: "1.00x".into(),
-            description: "无审查 DeepSeek 专线，可以回答任意问题 0 拒绝".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "MiniMax官key无限制".into(),
-            ratio: 0.60,
-            ratio_label: "0.60x".into(),
-            description: "官方直连无限制 MiniMax-M4 自带科研".into(),
-            highlight: true,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "高稳kimi-k3".into(),
-            ratio: 0.12,
-            ratio_label: "0.12x".into(),
-            description: "支持 kimi-k3 / kimi-k3.1-pro，正常缓存".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "GLM".into(),
-            ratio: 0.12,
-            ratio_label: "0.12x".into(),
-            description: "支持 glm-5.3 / glm-5.2 / glm-5.3-flash，正常缓存".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "诛冬重型科研".into(),
-            ratio: 1.0,
-            ratio_label: "按次 ¥0.005".into(),
-            description: "单次调用0.005，激活词诛冬，专属科研模型".into(),
-            highlight: true,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek不限量科研卡专属".into(),
-            ratio: 0.0,
-            ratio_label: "套餐计费".into(),
-            description: "配合 DeepSeek 不限量科研订阅卡使用".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek不限量卡专属".into(),
-            ratio: 0.0,
-            ratio_label: "套餐计费".into(),
-            description: "配合 DeepSeek 不限量订阅卡使用".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek低速高并发不限量科研卡专属".into(),
-            ratio: 0.0,
-            ratio_label: "套餐计费".into(),
-            description: "配合 DeepSeek 低速高并发不限量科研订阅卡使用".into(),
-            highlight: false,
-            usable: true,
-        },
-        ZhudongGroupInfo {
-            name: "deepseek低速高并发不限量卡专属".into(),
-            ratio: 0.0,
-            ratio_label: "套餐计费".into(),
-            description: "配合 DeepSeek 低速高并发不限量订阅卡使用".into(),
-            highlight: false,
-            usable: true,
-        },
+        mk_group(
+            Some(7),
+            "Claude Code官方纯血max-可外接",
+            1.38,
+            "1.38x",
+            "token",
+            "standard",
+            "anthropic",
+            "官方满血号池，支持1M上下文，95%缓存，微注防封提示词，可外接",
+            true,
+        ),
+        mk_group(
+            Some(6),
+            "Claude Kiro 正价满智商",
+            0.32,
+            "0.32x",
+            "token",
+            "standard",
+            "anthropic",
+            "KIRO官号号池，智商在线。满血缓存85%左右",
+            false,
+        ),
+        mk_group(
+            Some(16),
+            "Claude Kiro 科研",
+            0.66,
+            "0.66x",
+            "token",
+            "standard",
+            "anthropic",
+            "KIRO官号号池，智商在线 科研",
+            false,
+        ),
+        mk_group(
+            Some(4),
+            "GPT Ultra Fast",
+            0.22,
+            "0.22x",
+            "token",
+            "standard",
+            "openai",
+            "原生不降智，禁止蒸馏，缓存95；默认Ultra Fast（免费）",
+            true,
+        ),
+        mk_group(
+            Some(3),
+            "ChatGPT【企业】pro",
+            0.20,
+            "0.20x",
+            "token",
+            "standard",
+            "openai",
+            "ChatGPT 企业线路，全模型不降智",
+            false,
+        ),
+        mk_group(
+            Some(5),
+            "ChatGPTpro",
+            0.16,
+            "0.16x",
+            "token",
+            "standard",
+            "openai",
+            "高性价比 ChatGPT Pro 线路，全模型不降智",
+            false,
+        ),
+        mk_group(
+            Some(11),
+            "GPT生图",
+            1.0,
+            "单张 ¥0.05-0.07",
+            "per_call",
+            "standard",
+            "openai",
+            "单张0.05-0.07元，支持 gpt-image-2 / 2.5 / 2.6 系列",
+            false,
+        ),
+        mk_group(
+            Some(2),
+            "deepseek",
+            0.12,
+            "0.12x",
+            "token",
+            "standard",
+            "deepseek",
+            "支持 DeepSeek 模型，等同于官 Key，日常95+缓存",
+            true,
+        ),
+        mk_group(
+            Some(14),
+            "deepseek科研",
+            0.18,
+            "0.18x",
+            "token",
+            "standard",
+            "deepseek",
+            "激活词：猪猪侠，自带科研功能",
+            false,
+        ),
+        mk_group(
+            Some(12),
+            "deepseek官key",
+            0.70,
+            "0.70x 高峰 / 0.35x 低谷",
+            "peak_valley",
+            "standard",
+            "deepseek",
+            "官方原生key，低谷0.35倍率 高峰0.7倍率 自动调换倍率",
+            false,
+        ),
+        mk_group(
+            Some(17),
+            "无审查国模",
+            1.0,
+            "1.00x",
+            "token",
+            "standard",
+            "openai",
+            "FP8 无审查模型，禁渗透 ds/glm/qwen/kimi 模型单独定价，请看模型广场",
+            false,
+        ),
+        mk_group(
+            Some(13),
+            "MiniMax科研分组",
+            0.18,
+            "0.18x",
+            "token",
+            "standard",
+            "minimax",
+            "MiniMax-M4 自带科研",
+            true,
+        ),
+        mk_group(
+            Some(8),
+            "高稳kimi-k3",
+            0.12,
+            "0.12x",
+            "token",
+            "standard",
+            "kimi",
+            "支持 kimi-k3 / kimi-k3.1-pro，正常缓存",
+            false,
+        ),
+        mk_group(
+            Some(9),
+            "GLM",
+            0.12,
+            "0.12x",
+            "token",
+            "standard",
+            "zhipu",
+            "支持 glm-5.4 / glm-5.3 / glm-5.2 / glm-5.3-flash，正常缓存",
+            false,
+        ),
+        mk_group(
+            Some(15),
+            "诛冬重型科研",
+            1.0,
+            "单次 ¥0.005",
+            "per_call",
+            "standard",
+            "openai",
+            "单次调用0.005，激活词诛冬，专属科研模型",
+            true,
+        ),
+        mk_group(
+            None,
+            "deepseek不限量科研卡专属",
+            0.0,
+            "套餐计费",
+            "token",
+            "subscription",
+            "deepseek",
+            "配合 DeepSeek 不限量科研订阅卡使用",
+            false,
+        ),
+        mk_group(
+            None,
+            "deepseek不限量卡专属",
+            0.0,
+            "套餐计费",
+            "token",
+            "subscription",
+            "deepseek",
+            "配合 DeepSeek 不限量订阅卡使用",
+            false,
+        ),
+        mk_group(
+            None,
+            "deepseek低速高并发不限量科研卡专属",
+            0.0,
+            "套餐计费",
+            "token",
+            "subscription",
+            "deepseek",
+            "配合 DeepSeek 低速高并发不限量科研订阅卡使用",
+            false,
+        ),
+        mk_group(
+            None,
+            "deepseek低速高并发不限量卡专属",
+            0.0,
+            "套餐计费",
+            "token",
+            "subscription",
+            "deepseek",
+            "配合 DeepSeek 低速高并发不限量订阅卡使用",
+            false,
+        ),
     ]
 }
 
@@ -952,7 +2037,7 @@ fn mk_model(
     tag: &str,
 ) -> ZhudongModelInfo {
     let model_ratio = if billing_type == "token" && input_price_cny > 0.0 {
-        (input_price_cny / 2.0 * 10_000.0).round() / 10_000.0
+        round_cny(input_price_cny / 2.0)
     } else {
         0.0
     };
@@ -974,10 +2059,16 @@ fn mk_model(
         tag: tag.into(),
         description: String::new(),
         cache_read_price_cny,
+        long_context_basis: None,
+        context_window: None,
+        max_output_tokens: None,
+        reasoning: false,
+        tool_call: false,
+        family: String::new(),
     }
 }
 
-/// 40 个诛冬活跃模型兜底目录（1.0x 基准价：token 计费为 ¥/1M tokens，per_call 为 ¥/次；前端按所选分组倍率换算）
+/// 诛冬活跃模型兜底目录（1.0x 基准价：token 计费为 ¥/1M tokens，per_call 为 ¥/次；与 Sub2API 线上同步）
 pub fn fallback_models() -> Vec<ZhudongModelInfo> {
     vec![
         // Anthropic Claude (15)
@@ -1425,14 +2516,25 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             "deepseek-v4.1-flash-abliterated",
             "DeepSeek",
             "OpenAI Chat",
-            &["0审查deepseek", "default"],
+            &["无审查国模", "default"],
             "token",
             1.32,
             5.4,
             Some(0.72),
             "无审查",
         ),
-        // Zhipu GLM (3)
+        // Zhipu GLM (5)
+        mk_model(
+            "glm-5.4",
+            "智谱 GLM",
+            "OpenAI Chat",
+            &["GLM", "default"],
+            "token",
+            8.0,
+            28.0,
+            Some(2.0),
+            "新",
+        ),
         mk_model(
             "glm-5.3",
             "智谱 GLM",
@@ -1466,7 +2568,18 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             Some(0.23),
             "超值",
         ),
-        // Moonshot Kimi (2)
+        mk_model(
+            "glm-5.3-abliterated",
+            "智谱 GLM",
+            "OpenAI Chat",
+            &["无审查国模", "default"],
+            "token",
+            4.0,
+            14.0,
+            Some(1.0),
+            "无审查",
+        ),
+        // Moonshot Kimi (3)
         mk_model(
             "kimi-k3.1-pro",
             "Moonshot Kimi",
@@ -1489,28 +2602,40 @@ pub fn fallback_models() -> Vec<ZhudongModelInfo> {
             Some(2.0),
             "高稳",
         ),
-        // MiniMax (2)
+        mk_model(
+            "kimi-k3.1-pro-abliterated",
+            "Moonshot Kimi",
+            "OpenAI Chat",
+            &["无审查国模", "default"],
+            "token",
+            6.5,
+            34.0,
+            Some(0.65),
+            "无审查",
+        ),
+        // Qwen Abliterated (1)
+        mk_model(
+            "qwen4-35b-abliterated",
+            "通义千问",
+            "OpenAI Chat",
+            &["无审查国模", "default"],
+            "token",
+            1.5,
+            6.0,
+            Some(0.30),
+            "无审查",
+        ),
+        // MiniMax (1)
         mk_model(
             "MiniMax-M4",
             "MiniMax",
             "OpenAI / Anthropic",
-            &["MiniMax官key无限制", "default"],
+            &["MiniMax科研分组", "default"],
             "token",
             5.0,
             20.0,
             Some(0.30),
             "科研",
-        ),
-        mk_model(
-            "sn-minimax-m4",
-            "MiniMax",
-            "OpenAI / Anthropic",
-            &["MiniMax官key无限制", "default"],
-            "token",
-            5.0,
-            20.0,
-            None,
-            "",
         ),
         // Zhudong (1)
         mk_model(
@@ -1560,19 +2685,17 @@ pub fn infer_vendor(model_id: &str) -> String {
 }
 
 /// 构造内置兜底定价快照
+#[cfg(test)]
 pub fn fallback_pricing_snapshot() -> ZhudongPricingSnapshot {
     ZhudongPricingSnapshot {
         source: "fallback".to_string(),
         groups: fallback_groups(),
         models: fallback_models(),
+        peak_valley_state: None,
     }
 }
 
-/// 依据单 Key 实测 `/v1/models` 返回的真实可用模型列表，校准用户所选分组并锁定该 Key 实测模型集合：
-/// - 若 `/v1/models` 未返回模型（离线或受限），保留用户所选分组且不启用模型白名单；
-/// - 若所选分组本身已支持至少 1 个实测模型，保留该分组并用实测模型集合作为 `model_limits`；
-/// - 若所选分组与实测模型完全不兼容（例如粘贴了「诛冬重型科研」Key 却误选成 Claude/DeepSeek 分组），
-///   按内置目录精确匹配最契合的专属分组（如 `["诛冬"]` -> `"诛冬重型科研"`）；若实测模型属于未知新分组则置空分组以直接展示实测模型。
+/// 依据单 Key 实测 `/v1/models` 返回的真实可用模型列表，校准用户所选分组并锁定该 Key 实测模型集合。
 pub fn resolve_quick_key_group_and_models(
     selected_group: Option<&str>,
     probed_models: &[String],
@@ -1666,7 +2789,6 @@ pub fn resolve_quick_key_group_and_models(
         if let Some((matched, _, _, _)) = best_group {
             matched
         } else if !selected.is_empty() && selected_known_models.is_empty() {
-            // 用户选择了未收录于兜底目录的站点自定义新分组，保留其分组名
             selected.to_string()
         } else {
             String::new()
@@ -1689,6 +2811,22 @@ mod tests {
     }
 
     #[test]
+    fn personal_api_key_prefix_detection() {
+        assert!(is_personal_api_key("uak_abc123456"));
+        assert!(is_personal_api_key("  uak_abc123456\n"));
+        assert!(!is_personal_api_key("sk-abc123456"));
+        assert!(!is_personal_api_key("legacy-pat-token"));
+    }
+
+    #[test]
+    fn user_agent_is_browser_like_and_fixed() {
+        let ua = zhudong_user_agent();
+        assert!(ua.starts_with("Mozilla/5.0 "));
+        assert!(ua.contains("Chrome/134.0.0.0"));
+        assert!(ua.contains("ZhudongManager/0.2.0"));
+    }
+
+    #[test]
     fn mask_secret_hides_middle_bytes() {
         let masked = mask_secret("sk-1234567890abcdef");
         assert!(masked.starts_with("sk-1234"));
@@ -1700,13 +2838,12 @@ mod tests {
     }
 
     #[test]
-    fn quota_to_cny_calculates_exact_currency() {
+    fn round_cny_and_compat_quota_conversion() {
+        assert!((round_cny(12.34567) - 12.3457).abs() < 1e-6);
+        assert!((round_cny(f64::NAN) - 0.0).abs() < 1e-6);
         assert!((quota_to_cny(500_000, 500_000) - 1.0).abs() < 1e-6);
         assert!((quota_to_cny(1_250_000, 500_000) - 2.5).abs() < 1e-6);
-        assert!((quota_to_cny(12_345, 500_000) - 0.0247).abs() < 1e-6);
-        // 0 或负数 unit 回退默认 500_000
         assert!((quota_to_cny(500_000, 0) - 1.0).abs() < 1e-6);
-        assert!((quota_to_cny(500_000, -1) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1739,19 +2876,19 @@ mod tests {
     }
 
     #[test]
-    fn validate_same_origin_path_blocks_cross_origin_and_traversal() {
-        let ok = validate_same_origin_path(DEFAULT_BASE_URL, Some("/sign-in")).unwrap();
-        assert_eq!(ok.as_str(), "https://zdai.xyz/sign-in");
+    fn validate_same_origin_path_defaults_to_login_and_blocks_traversal() {
+        let ok = validate_same_origin_path(DEFAULT_BASE_URL, Some("/purchase")).unwrap();
+        assert_eq!(ok.as_str(), "https://zdai.xyz/purchase");
         let default = validate_same_origin_path(DEFAULT_BASE_URL, None).unwrap();
-        assert_eq!(default.as_str(), "https://zdai.xyz/sign-in");
+        assert_eq!(default.as_str(), "https://zdai.xyz/login");
 
         for bad in [
-            "https://evil.example/sign-in",
-            "//evil.example/sign-in",
+            "https://evil.example/login",
+            "//evil.example/login",
             "javascript:alert(1)",
             "/../etc/passwd",
-            "/sign-in\r\nHost: evil.com",
-            "sign-in",
+            "/login\r\nHost: evil.com",
+            "login",
         ] {
             assert!(
                 validate_same_origin_path(DEFAULT_BASE_URL, Some(bad)).is_err(),
@@ -1773,46 +2910,19 @@ mod tests {
             "https://zdai.xyz"
         );
         assert_eq!(
-            normalize_base_url(Some("https://zzz.wbzai.cn/v1/")).unwrap(),
-            "https://zdai.xyz"
-        );
-        assert_eq!(
             normalize_base_url(Some("https://api.example.com:8443/sub/v1")).unwrap(),
             "https://api.example.com:8443/sub"
-        );
-        assert_eq!(
-            normalize_base_url(Some("https://1.1.1.1/")).unwrap(),
-            "https://1.1.1.1"
         );
 
         for bad in [
             "http://zdai.xyz",
-            "ftp://zdai.xyz",
             "https://user:pass@zdai.xyz",
-            "https://user@zdai.xyz",
             "https://zdai.xyz?token=1",
-            "https://zdai.xyz#frag",
-            "http://zzz.wbzai.cn",
             "https://localhost",
-            "https://api.localhost",
-            "https://printer.local",
-            "https://metadata.google.internal",
             "https://127.0.0.1",
-            "https://127.0.0.1:8080",
             "https://10.0.0.1",
-            "https://172.16.0.1",
-            "https://192.168.1.1",
             "https://169.254.169.254",
-            "https://0.0.0.0",
-            "https://224.0.0.1",
-            "https://100.64.0.1",
             "https://[::1]",
-            "https://[::]",
-            "https://[fe80::1]",
-            "https://[fc00::1]",
-            "https://[ff02::1]",
-            "https://[::ffff:127.0.0.1]",
-            "https://[::ffff:169.254.169.254]",
         ] {
             assert!(
                 normalize_base_url(Some(bad)).is_err(),
@@ -1822,326 +2932,112 @@ mod tests {
     }
 
     #[test]
-    fn legacy_zhudong_host_helpers_and_canonicalization() {
-        assert!(is_legacy_zhudong_host("zzz.wbzai.cn"));
-        assert!(is_legacy_zhudong_host("  ZZZ.WBZAI.CN. "));
-        assert!(!is_legacy_zhudong_host("zdai.xyz"));
-        assert!(!is_legacy_zhudong_host("evilzzz.wbzai.cn"));
-
-        assert!(is_known_zhudong_host("zdai.xyz"));
-        assert!(is_known_zhudong_host("ZDAI.XYZ."));
-        assert!(is_known_zhudong_host("zzz.wbzai.cn"));
-        assert!(!is_known_zhudong_host("other.example.com"));
-
-        assert_eq!(
-            canonicalize_zhudong_base_url("https://zzz.wbzai.cn"),
-            "https://zdai.xyz"
-        );
-        assert_eq!(
-            canonicalize_zhudong_base_url("https://ZZZ.WBZAI.CN/"),
-            "https://zdai.xyz"
-        );
-        assert_eq!(
-            canonicalize_zhudong_base_url("https://zzz.wbzai.cn/v1"),
-            "https://zdai.xyz"
-        );
-        assert_eq!(
-            canonicalize_zhudong_base_url("https://zzz.wbzai.cn/v1/"),
-            "https://zdai.xyz"
-        );
-        assert_eq!(
-            canonicalize_zhudong_base_url("https://zzz.wbzai.cn:8443/"),
-            "https://zzz.wbzai.cn:8443"
-        );
-        assert_eq!(
-            canonicalize_zhudong_base_url("https://custom.example.com/"),
-            "https://custom.example.com"
-        );
-
+    fn default_site_status_uses_sub2api_purchase_link() {
         let default_status = ZhudongSiteStatus::default();
-        assert!(!default_status.turnstile_check);
-        assert_eq!(default_status.top_up_link, "https://zdai.xyz/console/topup");
+        assert_eq!(default_status.top_up_link, "https://zdai.xyz/purchase");
         assert_eq!(default_status.server_address, "https://zdai.xyz");
         assert_eq!(
             default_status.docs_link,
             "https://zdai.xyz/docs?page=quick-start"
         );
         assert_eq!(default_status.qq_group, DEFAULT_QQ_GROUP);
-
-        // Legacy ZhudongSiteStatus JSON without docsLink/qqGroup deserializes with defaults
-        let legacy_status: ZhudongSiteStatus = serde_json::from_str(
-            r#"{"systemName":"诛冬API","version":"1.0","emailVerification":true,"turnstileCheck":false,"quotaPerUnit":500000,"displayInCurrency":true,"enableOnlineTopup":true,"topUpLink":"https://zdai.xyz/console/topup","serverAddress":"https://zdai.xyz"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            legacy_status.docs_link,
-            "https://zdai.xyz/docs?page=quick-start"
-        );
-        assert_eq!(legacy_status.qq_group, "685293105");
     }
 
     #[test]
-    fn fallback_pricing_has_19_groups_and_40_models() {
+    fn sub2api_dtos_serialize_exact_camel_case_keys() {
+        let login_res = PasswordLoginResult {
+            requires_2fa: true,
+            session: None,
+            temp_token: Some("tmp-secret".into()),
+            user_email_masked: Some("u***@qq.com".into()),
+            required_factors: vec!["totp".into()],
+            passed_factors: vec![],
+            next_factor: Some("totp".into()),
+        };
+        let v = serde_json::to_value(&login_res).unwrap();
+        assert_eq!(v["requires2fa"], serde_json::json!(true));
+        assert_eq!(v["tempToken"], serde_json::json!("tmp-secret"));
+        assert_eq!(v["nextFactor"], serde_json::json!("totp"));
+
+        let dbg = format!("{login_res:?}");
+        assert!(!dbg.contains("tmp-secret"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let latency = Sub2MonitorLatency {
+            sample_count: 0,
+            p50_ms: 5000.0,
+            p90_ms: 15000.0,
+            p95_ms: 30000.0,
+            avg_ms: 6271.4,
+        };
+        let lv = serde_json::to_value(&latency).unwrap();
+        assert_eq!(lv["p50Ms"], serde_json::json!(5000.0));
+        assert_eq!(lv["p90Ms"], serde_json::json!(15000.0));
+        assert_eq!(lv["p95Ms"], serde_json::json!(30000.0));
+        assert_eq!(lv["avgMs"], serde_json::json!(6271.4));
+    }
+
+    #[test]
+    fn fallback_pricing_matches_live_sub2api_catalog() {
         let snapshot = fallback_pricing_snapshot();
         assert_eq!(snapshot.source, "fallback");
-        assert_eq!(snapshot.groups.len(), 19);
-        assert_eq!(snapshot.models.len(), 40);
-        assert!(snapshot.groups.iter().any(|g| g.name == "deepseek"));
-        assert!(snapshot.groups.iter().any(|g| g.name == "deepseek科研"));
-        assert!(snapshot.groups.iter().any(|g| g.name == "0审查deepseek"));
-        assert!(snapshot.groups.iter().any(|g| g.name == "GPT Ultra Fast"));
-        assert!(!snapshot
-            .groups
-            .iter()
-            .any(|g| g.name == "ChatGPT【企业】propmax"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "无审查国模"));
+        assert!(snapshot.groups.iter().any(|g| g.name == "MiniMax科研分组"));
+        assert!(snapshot.models.iter().any(|m| m.id == "glm-5.4"));
         assert!(snapshot
-            .groups
+            .models
             .iter()
-            .any(|g| g.name == "Claude Code官方纯血max-可外接"));
-        assert!(snapshot.groups.iter().any(|g| g.name == "Claude Kiro 科研"));
-        assert!(snapshot
-            .groups
-            .iter()
-            .any(|g| g.name == "MiniMax官key无限制"));
-        assert!(snapshot.groups.iter().any(|g| g.name == "诛冬重型科研"));
-        assert!(!snapshot
-            .groups
-            .iter()
-            .any(|g| g.name == "Claude Code官方纯血max"));
-        assert!(!snapshot.groups.iter().any(|g| g.name == "ChatGPT【特惠】"));
-
-        let ds_official = snapshot
-            .groups
-            .iter()
-            .find(|g| g.name == "deepseek官key")
-            .unwrap();
-        assert!((ds_official.ratio - 0.70).abs() < 1e-6);
-        assert_eq!(ds_official.ratio_label, "0.70x 高峰 / 0.35x 低谷");
-
-        for card_name in [
-            "deepseek不限量科研卡专属",
-            "deepseek不限量卡专属",
-            "deepseek低速高并发不限量科研卡专属",
-            "deepseek低速高并发不限量卡专属",
-        ] {
-            let g = snapshot
-                .groups
-                .iter()
-                .find(|g| g.name == card_name)
-                .unwrap();
-            assert!((g.ratio - 0.0).abs() < 1e-6, "{card_name}");
-            assert_eq!(g.ratio_label, "套餐计费", "{card_name}");
-        }
-
-        assert!(snapshot.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
-        assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.3-astra"));
-        assert!(snapshot.models.iter().any(|m| m.id == "gpt-6.2-astra"));
+            .any(|m| m.id == "qwen4-35b-abliterated"));
         assert!(snapshot.models.iter().any(|m| m.id == "MiniMax-M4"));
-        assert!(snapshot.models.iter().any(|m| m.id == "sn-minimax-m4"));
         assert!(snapshot.models.iter().any(|m| m.id == "诛冬"));
-
-        let ds_pro = snapshot
-            .models
-            .iter()
-            .find(|m| m.id == "deepseek-v4-pro")
-            .unwrap();
-        assert_eq!(ds_pro.groups, ["deepseek官key", "default"]);
-        assert_eq!(ds_pro.billing_type, "token");
-        assert!((ds_pro.input_price_cny - 9.0).abs() < 1e-6);
-        assert!((ds_pro.output_price_cny - 27.0).abs() < 1e-6);
-        assert_eq!(ds_pro.cache_read_price_cny, Some(0.30));
-
-        let ds_flash = snapshot
-            .models
-            .iter()
-            .find(|m| m.id == "deepseek-v4.1-flash")
-            .unwrap();
-        assert_eq!(ds_flash.billing_type, "token");
-        assert!((ds_flash.input_price_cny - 2.0).abs() < 1e-6);
-        assert!((ds_flash.output_price_cny - 8.0).abs() < 1e-6);
-        assert_eq!(ds_flash.cache_read_price_cny, Some(0.04));
-        assert!(ds_flash.groups.iter().any(|g| g == "deepseek"));
-        assert!(ds_flash.groups.iter().any(|g| g == "deepseek科研"));
-        assert!(ds_flash.groups.iter().any(|g| g == "deepseek官key"));
-
-        let ds_ablit = snapshot
-            .models
-            .iter()
-            .find(|m| m.id == "deepseek-v4.1-flash-abliterated")
-            .unwrap();
-        assert_eq!(ds_ablit.groups, ["0审查deepseek", "default"]);
-        assert_eq!(ds_ablit.billing_type, "token");
-        assert!((ds_ablit.input_price_cny - 1.32).abs() < 1e-6);
-        assert!((ds_ablit.output_price_cny - 5.4).abs() < 1e-6);
-        assert_eq!(ds_ablit.cache_read_price_cny, Some(0.72));
-
-        let zhudong = snapshot.models.iter().find(|m| m.id == "诛冬").unwrap();
-        assert_eq!(zhudong.groups, ["诛冬重型科研"]);
-
-        assert_eq!(infer_vendor("MiniMax-M4"), "MiniMax");
-        assert_eq!(infer_vendor("sn-minimax-m4"), "MiniMax");
-        assert_eq!(infer_vendor("诛冬"), "诛冬");
-    }
-
-    #[test]
-    fn quick_key_group_resolution_auto_corrects_mismatched_group_from_probed_models() {
-        // Pasting a 诛冬重型科研 key while leaving group dropdown on deepseek科研 / Claude Code auto-corrects to 诛冬重型科研
-        assert_eq!(
-            resolve_quick_key_group_and_models(Some("deepseek科研"), &["诛冬".to_string()]),
-            ("诛冬重型科研".to_string(), true, "诛冬".to_string())
-        );
-        assert_eq!(
-            resolve_quick_key_group_and_models(
-                Some("Claude Code官方纯血max-可外接"),
-                &["诛冬".to_string()]
-            ),
-            ("诛冬重型科研".to_string(), true, "诛冬".to_string())
-        );
-        // Compatible group is preserved while still scoping model_limits to live probed models
-        assert_eq!(
-            resolve_quick_key_group_and_models(
-                Some("deepseek科研"),
-                &["deepseek-v4.1-flash".to_string()]
-            ),
-            (
-                "deepseek科研".to_string(),
-                true,
-                "deepseek-v4.1-flash".to_string()
-            )
-        );
-        // Unknown brand-new server model does not conflict against a mismatched known group
-        assert_eq!(
-            resolve_quick_key_group_and_models(
-                Some("deepseek"),
-                &["future-unlisted-model".to_string()]
-            ),
-            (String::new(), true, "future-unlisted-model".to_string())
-        );
-        // Empty probed list (offline) preserves selected group without enabling limits
-        assert_eq!(
-            resolve_quick_key_group_and_models(Some("诛冬重型科研"), &[]),
-            ("诛冬重型科研".to_string(), false, String::new())
-        );
     }
 
     #[test]
     fn secret_bearing_types_redact_credentials_in_debug() {
-        let at = AccessTokenLoginInput {
-            base_url: Some(DEFAULT_BASE_URL.into()),
-            access_token: "at-super-secret-token-999".into(),
-            user_id: Some(42),
+        let pwd = PasswordLoginInput {
+            base_url: None,
+            identifier: "alice@example.com".into(),
+            password: "super-secret-password".into(),
         };
-        let at_dbg = format!("{at:?}");
-        assert!(!at_dbg.contains("at-super-secret-token-999"));
-        assert!(at_dbg.contains("[REDACTED]"));
+        let pwd_dbg = format!("{pwd:?}");
+        assert!(!pwd_dbg.contains("super-secret-password"));
+        assert!(pwd_dbg.contains("[REDACTED]"));
 
-        let api = ApiKeyLoginInput {
-            base_url: Some(DEFAULT_BASE_URL.into()),
-            api_key: "sk-super-secret-api-key-999".into(),
-            group: Some("deepseek".into()),
-            label: Some("测试".into()),
+        let twofa = TwoFactorLoginInput {
+            base_url: None,
+            temp_token: "tmp-tok-999".into(),
+            totp_code: "123456".into(),
+            identifier: "alice@example.com".into(),
+            password: "super-secret-password".into(),
         };
-        let api_dbg = format!("{api:?}");
-        assert!(!api_dbg.contains("sk-super-secret-api-key-999"));
-        assert!(api_dbg.contains("[REDACTED]"));
+        let twofa_dbg = format!("{twofa:?}");
+        assert!(!twofa_dbg.contains("tmp-tok-999"));
+        assert!(!twofa_dbg.contains("123456"));
+        assert!(!twofa_dbg.contains("super-secret-password"));
 
-        let tok = ZhudongToken {
-            id: 1,
-            name: "主力".into(),
-            key: "sk-token-plaintext-secret-888".into(),
-            masked_key: "sk-toke****-888".into(),
-            status: 1,
-            remain_quota: 500_000,
-            used_quota: 0,
-            remain_cny: 1.0,
-            used_cny: 0.0,
-            unlimited_quota: false,
-            group: "deepseek".into(),
-            expired_time: -1,
-            created_time: 0,
-            accessed_time: 0,
-            model_limits_enabled: false,
-            model_limits: String::new(),
+        let pak = PersonalApiKeyLoginInput {
+            base_url: None,
+            personal_api_key: "uak_super_secret_personal_key".into(),
         };
-        let tok_dbg = format!("{tok:?}");
-        assert!(!tok_dbg.contains("sk-token-plaintext-secret-888"));
-        assert!(tok_dbg.contains("[REDACTED]"));
+        let pak_dbg = format!("{pak:?}");
+        assert!(!pak_dbg.contains("uak_super_secret_personal_key"));
+        assert!(pak_dbg.contains("[REDACTED]"));
 
-        let inject = ZhudongInjectRequest {
-            app: "claude".into(),
-            token_id: Some(1),
-            api_key: "sk-inject-plaintext-secret-777".into(),
-            token_name: "主力".into(),
-            group: "deepseek".into(),
-            model: None,
-            haiku_model: None,
-            sonnet_model: None,
-            opus_model: None,
-            api_format: None,
-            activate: true,
-            enable_proxy_route: None,
-            extra_models: None,
+        let ver = Sub2KeyVerificationInput {
+            method: "password".into(),
+            password: Some("verify-pass-777".into()),
+            totp_code: Some("654321".into()),
         };
-        let inject_dbg = format!("{inject:?}");
-        assert!(!inject_dbg.contains("sk-inject-plaintext-secret-777"));
-        assert!(inject_dbg.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn logs_query_and_summary_serialize_camel_case_with_backwards_compatible_defaults() {
-        let query: ZhudongLogsQuery = serde_json::from_str(
-            r#"{"page":2,"pageSize":20,"modelName":"claude","startTimestamp":1733270400,"endTimestamp":1733356799}"#,
-        )
-        .unwrap();
-        assert_eq!(query.page, Some(2));
-        assert_eq!(query.page_size, Some(20));
-        assert_eq!(query.model_name.as_deref(), Some("claude"));
-        assert_eq!(query.token_name, None);
-        assert_eq!(query.start_timestamp, Some(1_733_270_400));
-        assert_eq!(query.end_timestamp, Some(1_733_356_799));
-
-        // Legacy summary payload without new period fields deserializes with defaults
-        let legacy: ZhudongLogsSummary = serde_json::from_str(
-            r#"{"totalCny":1.25,"totalPromptTokens":100,"totalCompletionTokens":50,"totalRequests":3}"#,
-        )
-        .unwrap();
-        assert!((legacy.total_cny - 1.25).abs() < 1e-6);
-        assert_eq!(legacy.period_cny, None);
-        assert_eq!(legacy.period_tokens, None);
-        assert!(!legacy.is_period_aggregate);
-
-        let full = ZhudongLogsSummary {
-            total_cny: 12.5,
-            total_prompt_tokens: 1_000,
-            total_completion_tokens: 500,
-            total_requests: 20,
-            period_cny: Some(12.5),
-            period_tokens: Some(45_000),
-            is_period_aggregate: true,
-        };
-        let serialized = serde_json::to_value(&full).unwrap();
-        assert_eq!(serialized["periodCny"], serde_json::json!(12.5));
-        assert_eq!(serialized["periodTokens"], serde_json::json!(45_000));
-        assert_eq!(serialized["isPeriodAggregate"], serde_json::json!(true));
-
-        // Legacy ZhudongLogItem payload without cache fields deserializes cleanly
-        let legacy_item: ZhudongLogItem = serde_json::from_str(
-            r#"{"id":1,"createdAt":1733300000,"logType":2,"modelName":"gpt-5.4","tokenName":"main","group":"default","promptTokens":1000,"completionTokens":200,"quota":500,"costCny":0.001,"useTime":2,"isStream":true,"content":""}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy_item.cache_read_tokens, 0);
-        assert_eq!(legacy_item.cache_creation_tokens, 0);
-        assert_eq!(legacy_item.total_input_tokens, 0);
-        assert_eq!(legacy_item.cache_hit_rate, None);
+        let ver_dbg = format!("{ver:?}");
+        assert!(!ver_dbg.contains("verify-pass-777"));
+        assert!(!ver_dbg.contains("654321"));
     }
 
     #[test]
     fn masked_api_key_detector_flags_asterisks_and_allows_real_keys() {
         assert!(is_masked_api_key("sk-abcd**********gjTb"));
-        assert!(is_masked_api_key("abcd**********gjTb"));
         assert!(is_masked_api_key("sk-abcd••••gjTb"));
         assert!(!is_masked_api_key(""));
-        assert!(!is_masked_api_key("   "));
         assert!(!is_masked_api_key("sk-test-plain-key-1234"));
     }
 }

@@ -1,12 +1,12 @@
-//! 诛冬AI管家（Zhudong）独立后端模块。
+//! 诛冬AI管家（Zhudong）独立后端模块（适配 Sub2API v2.4.63-zhudong）。
 //!
 //! 零侵入 CC Switch 上游核心与 `cc-switch.db` Schema：
-//! - 设备级会话与 OS 凭据管理（`store`）
-//! - 诛冬 new-api 站内客户端（`client`）
-//! - 安全网页登录接力 / Access Token / 免登 API Key（`auth`）
+//! - 设备级会话、OS 凭据管理与本地 AES-256-GCM 明文 API Key 库（`store`）
+//! - 诛冬 Sub2API 原生 `/api/v1/*` 与 `/v1/account/*` HTTP 客户端（`client`）
+//! - 三轨认证体系：账密 JWT+2FA 单飞刷新 / `uak_` 个人接口密钥 / `sk-` 免登自查询（`auth`）
 //! - CC Switch 18 应用配置桥接与官方还原（`bridge`）
 //! - 桌面端/CLI 应用重启启动、官方安装包下载与 Windows 快捷方式（`app_launcher`）
-//! - 25 个 Tauri IPC 命令（`commands`）
+//! - Tauri IPC 命令入口（`commands`）
 
 pub mod app_launcher;
 pub mod auth;
@@ -23,58 +23,46 @@ use std::sync::{Arc, Mutex};
 
 use crate::sync_utils::MutexExt;
 
-pub use types::LOGIN_WINDOW_LABEL;
-
-/// 网页登录态的内存短期 Bearer JWT 缓存（仅驻留进程内存，重启后由持久化刷新 Cookie 自动换取）
+/// 原生账密登录态的内存短期 Bearer JWT 缓存（与持久化 Refresh Token 协同，减少重复磁盘/钥匙串读取）
 #[derive(Default, Clone)]
-pub struct WebAccessTokenCache {
+pub struct JwtTokenCache {
     pub session_generation: u64,
     pub access_token: Option<String>,
     pub expires_at: Option<i64>,
-    pub session_sid: Option<String>,
-    /// 服务端不支持 `/api/user/auth/refresh`（如返回 404/405）时置为 `true`，回退旧版纯 Cookie 鉴权
-    pub bearer_refresh_unsupported: bool,
 }
 
-impl std::fmt::Debug for WebAccessTokenCache {
+impl std::fmt::Debug for JwtTokenCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebAccessTokenCache")
+        f.debug_struct("JwtTokenCache")
             .field("session_generation", &self.session_generation)
             .field(
                 "access_token",
                 &self.access_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("expires_at", &self.expires_at)
-            .field("has_session_sid", &self.session_sid.is_some())
-            .field(
-                "bearer_refresh_unsupported",
-                &self.bearer_refresh_unsupported,
-            )
             .finish()
     }
 }
 
 /// 注册到 Tauri 全局状态（`app.manage(...)`）的诛冬状态容器
+#[derive(Clone)]
 pub struct ZhudongState {
     pub store: Arc<store::ZhudongStore>,
-    /// 网页登录轮询代际号，避免重复打开登录窗时出现多个并发轮询器
-    pub login_poll_generation: Arc<AtomicU64>,
-    /// 会话代际号：每次登录或登出递增，防止并发请求回写已失效会话的刷新 Cookie
+    /// 会话代际号：每次登录或登出递增，防止并发刷新请求回写已失效会话
     pub session_generation: Arc<AtomicU64>,
-    /// 网页登录态的内存短期 Bearer JWT 缓存
-    pub web_token_cache: Arc<Mutex<WebAccessTokenCache>>,
-    /// 网页登录态 `/api/user/auth/refresh` 单飞串行锁，防止并发请求同时轮换 Refresh Cookie 触发 409/吊销
-    pub web_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// JWT 内存短期缓存
+    pub jwt_token_cache: Arc<Mutex<JwtTokenCache>>,
+    /// `POST /api/v1/auth/refresh` 单飞串行锁，防止并发刷新触发重放检测吊销整个会话家族
+    pub jwt_refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ZhudongState {
     pub fn new(app_config_dir: PathBuf) -> Self {
         Self {
             store: Arc::new(store::ZhudongStore::new(app_config_dir)),
-            login_poll_generation: Arc::new(AtomicU64::new(0)),
             session_generation: Arc::new(AtomicU64::new(0)),
-            web_token_cache: Arc::new(Mutex::new(WebAccessTokenCache::default())),
-            web_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            jwt_token_cache: Arc::new(Mutex::new(JwtTokenCache::default())),
+            jwt_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -83,7 +71,7 @@ impl ZhudongState {
             .session_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        self.clear_web_token_cache();
+        self.clear_jwt_token_cache();
         next
     }
 
@@ -91,44 +79,36 @@ impl ZhudongState {
         self.session_generation.load(Ordering::SeqCst)
     }
 
-    pub fn clear_web_token_cache(&self) {
-        let mut guard = self.web_token_cache.lock_recover();
-        *guard = WebAccessTokenCache::default();
+    pub fn clear_jwt_token_cache(&self) {
+        let mut guard = self.jwt_token_cache.lock_recover();
+        *guard = JwtTokenCache::default();
     }
 
-    pub fn get_web_token_cache(&self, expected_generation: u64) -> Option<WebAccessTokenCache> {
-        let guard = self.web_token_cache.lock_recover();
-        if guard.session_generation == expected_generation
-            && (guard.access_token.is_some() || guard.bearer_refresh_unsupported)
-        {
+    pub fn get_jwt_token_cache(&self, expected_generation: u64) -> Option<JwtTokenCache> {
+        let guard = self.jwt_token_cache.lock_recover();
+        if guard.session_generation == expected_generation && guard.access_token.is_some() {
             Some(guard.clone())
         } else {
             None
         }
     }
 
-    pub fn set_web_token_cache(
+    pub fn set_jwt_token_cache(
         &self,
         expected_generation: u64,
         access_token: Option<String>,
         expires_at: Option<i64>,
-        session_sid: Option<String>,
-        bearer_refresh_unsupported: bool,
     ) {
-        let mut guard = self.web_token_cache.lock_recover();
+        let mut guard = self.jwt_token_cache.lock_recover();
         if self.session_generation.load(Ordering::SeqCst) != expected_generation {
             return;
         }
-        *guard = WebAccessTokenCache {
+        *guard = JwtTokenCache {
             session_generation: expected_generation,
             access_token: access_token
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             expires_at,
-            session_sid: session_sid
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            bearer_refresh_unsupported,
         };
     }
 }

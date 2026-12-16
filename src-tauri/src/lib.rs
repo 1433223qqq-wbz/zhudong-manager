@@ -541,7 +541,7 @@ pub fn run() {
 
     let window_state = tauri_plugin_window_state::Builder::default()
         .with_state_flags(window_state_flags())
-        .with_denylist(&[tray_panel::PANEL_LABEL, zhudong::LOGIN_WINDOW_LABEL]);
+        .with_denylist(&[tray_panel::PANEL_LABEL]);
     #[cfg(target_os = "linux")]
     let window_state = window_state.skip_initial_state("main");
 
@@ -550,10 +550,8 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         // 拦截窗口关闭：根据设置决定是否最小化到托盘
         .on_window_event(|window, event| {
-            // 托盘面板自己处理关闭（只隐藏），登录弹窗直接关闭，均不走主窗口的「最小化到托盘 / 退出」
-            if window.label() == tray_panel::PANEL_LABEL
-                || window.label() == zhudong::LOGIN_WINDOW_LABEL
-            {
+            // 托盘面板自己处理关闭（只隐藏），不走主窗口的「最小化到托盘 / 退出」
+            if window.label() == tray_panel::PANEL_LABEL {
                 return;
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -2038,20 +2036,42 @@ pub fn run() {
             commands::delete_daily_memory_file,
             commands::search_daily_memory_files,
             commands::open_workspace_directory,
-            // 诛冬AI管家（Zhudong）
+            // 诛冬AI管家（Zhudong — Sub2API v2.4.63-zhudong）
             zhudong::commands::zhudong_get_session,
-            zhudong::commands::zhudong_get_site_status,
-            zhudong::commands::zhudong_open_login_window,
-            zhudong::commands::zhudong_login_with_access_token,
+            zhudong::commands::zhudong_login_with_password,
+            zhudong::commands::zhudong_login_with_2fa,
+            zhudong::commands::zhudong_login_with_personal_api_key,
             zhudong::commands::zhudong_login_with_api_key,
             zhudong::commands::zhudong_refresh_profile,
             zhudong::commands::zhudong_logout,
-            zhudong::commands::zhudong_list_tokens,
-            zhudong::commands::zhudong_create_token,
-            zhudong::commands::zhudong_delete_token,
-            zhudong::commands::zhudong_fetch_logs,
+            zhudong::commands::zhudong_get_site_status,
+            zhudong::commands::zhudong_get_status_meta,
+            zhudong::commands::zhudong_get_channel_monitor_snapshot,
+            zhudong::commands::zhudong_list_available_groups,
+            zhudong::commands::zhudong_fetch_model_plaza,
             zhudong::commands::zhudong_fetch_pricing,
+            zhudong::commands::zhudong_list_tokens,
+            zhudong::commands::zhudong_get_verification_factors,
+            zhudong::commands::zhudong_create_token,
+            zhudong::commands::zhudong_update_token,
+            zhudong::commands::zhudong_delete_token,
+            zhudong::commands::zhudong_save_local_token_secret,
+            zhudong::commands::zhudong_reveal_token_key,
+            zhudong::commands::zhudong_update_token_model_limits,
+            zhudong::commands::zhudong_clear_token_model_limits,
+            zhudong::commands::zhudong_get_boosts,
+            zhudong::commands::zhudong_list_plans,
+            zhudong::commands::zhudong_list_subscriptions,
+            zhudong::commands::zhudong_balance_pay_subscription,
+            zhudong::commands::zhudong_get_payment_config,
+            zhudong::commands::zhudong_create_payment_order,
+            zhudong::commands::zhudong_get_payment_order,
+            zhudong::commands::zhudong_verify_payment_order,
+            zhudong::commands::zhudong_cancel_payment_order,
             zhudong::commands::zhudong_redeem_code,
+            zhudong::commands::zhudong_get_redeem_history,
+            zhudong::commands::zhudong_fetch_usage_snapshot,
+            zhudong::commands::zhudong_fetch_logs,
             zhudong::commands::zhudong_probe_api_key,
             zhudong::commands::zhudong_get_apps_sync_status,
             zhudong::commands::zhudong_inject_provider,
@@ -2061,9 +2081,7 @@ pub fn run() {
             zhudong::commands::zhudong_restart_and_open_app,
             zhudong::commands::zhudong_download_and_launch_installer,
             zhudong::commands::zhudong_detect_desktop_clients,
-            zhudong::commands::zhudong_reveal_token_key,
             zhudong::commands::zhudong_migrate_legacy_providers,
-            zhudong::commands::zhudong_clear_token_model_limits,
         ]);
 
     let app = builder

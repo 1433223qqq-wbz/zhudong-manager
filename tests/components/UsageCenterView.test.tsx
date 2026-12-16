@@ -5,19 +5,33 @@ import {
   buildLogCacheTooltip,
   formatLogCacheHitRate,
 } from "@/components/zhudong/UsageCenterView";
-import type { ZhudongLogItem, ZhudongLogsPage } from "@/lib/api/zhudong";
+import type {
+  Sub2UsageSnapshot,
+  ZhudongLogItem,
+  ZhudongLogsPage,
+} from "@/lib/api/zhudong";
 
 const mockState = vi.hoisted(() => ({
   logsPage: null as ZhudongLogsPage | null,
+  usageSnapshot: null as Sub2UsageSnapshot | null,
 }));
 
 vi.mock("@/hooks/useZhudong", () => ({
   useZhudongSession: () => ({
     data: {
       authenticated: true,
-      authMode: "web_session",
-      user: { id: 1, username: "alice" },
+      authMode: "password_jwt",
+      baseUrl: "https://zdai.xyz",
+      user: { id: 1, username: "alice", balance: 120.5, quotaCny: 120.5 },
     },
+  }),
+  useZhudongUsageSnapshot: () => ({
+    data: mockState.usageSnapshot,
+    isLoading: false,
+    isFetching: false,
+    isError: false,
+    error: null,
+    refetch: vi.fn(),
   }),
   useZhudongLogs: () => ({
     data: mockState.logsPage,
@@ -28,11 +42,19 @@ vi.mock("@/hooks/useZhudong", () => ({
     error: null,
     refetch: vi.fn(),
   }),
+  useZhudongQuickKeyBilling: () => ({
+    data: undefined,
+    isLoading: false,
+    isFetching: false,
+    isError: false,
+    refetch: vi.fn(),
+  }),
 }));
 
 describe("UsageCenterView per-call cache hit rate", () => {
   beforeEach(() => {
     mockState.logsPage = null;
+    mockState.usageSnapshot = null;
   });
 
   it("formats cache hit rates without rounding 99.96% up to 100%", () => {

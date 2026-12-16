@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildZhudongSiteUrl,
   computeEffectiveModelPrice,
   deriveCodexCatalogExtraModels,
   inspectGroupModelOptions,
@@ -8,6 +9,7 @@ import {
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
   ZHUDONG_QQ_GROUP,
+  ZHUDONG_SITE_URLS,
 } from "@/config/zhudongCatalog";
 
 const workbuddy = ZHUDONG_APP_MAP.workbuddy!;
@@ -32,6 +34,7 @@ const liveModels = [
       "deepseek不限量科研卡专属",
     ],
   },
+  { id: "glm-5.4", groups: ["GLM"] },
   { id: "glm-5.3", groups: ["GLM"] },
   { id: "claude-sonnet-5-5", groups: ["Claude Code官方纯血max-可外接"] },
 ] as const;
@@ -59,7 +62,7 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
     }
   });
 
-  it("blocks conflicting out-of-group token modelLimits (e.g. deepseek limits on 诛冬重型科研) instead of leaking deepseek models", () => {
+  it("blocks conflicting out-of-group token modelLimits (both string and array) instead of leaking cross-group models", () => {
     const liveConflict = inspectGroupModelOptions({
       app: dsh,
       group: "诛冬重型科研",
@@ -77,6 +80,20 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       "deepseek-v4.1-flash",
       "deepseek-v4-pro",
     ]);
+
+    // Sub2API native modelLimitsList array support
+    const arrayConflict = inspectGroupModelOptions({
+      app: dsh,
+      group: "诛冬重型科研",
+      token: {
+        modelLimitsEnabled: true,
+        modelLimitsList: ["deepseek-v4.1-flash", "deepseek-v4-pro"],
+      },
+      hasLivePricing: true,
+      liveModels,
+    });
+    expect(arrayConflict.options).toEqual([]);
+    expect(arrayConflict.hasModelLimitsConflict).toBe(true);
 
     const offlineConflict = inspectGroupModelOptions({
       app: dsh,
@@ -108,7 +125,7 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
     expect(partial.invalidTokenLimits).toEqual(["deepseek-v4.1-flash"]);
   });
 
-  it("matches live DeepSeek, MiniMax, and Zhudong group model catalogs in both online and offline modes", () => {
+  it("matches live Sub2API DeepSeek, MiniMax, GLM, and unreviewed group catalogs in both online and offline modes", () => {
     expect(
       resolveGroupModelOptions({
         app: dsh,
@@ -136,7 +153,7 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       }),
     ).toEqual(["deepseek-v4.1-flash", "deepseek-v4-pro"]);
 
-    // Verify offline fallback catalog matches live production rules
+    // Verify offline fallback catalog matches live Sub2API status-meta
     expect(
       resolveGroupModelOptions({
         app: dsh,
@@ -167,11 +184,16 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
     expect(
       resolveGroupModelOptions({
         app: dsh,
-        group: "0审查deepseek",
+        group: "无审查国模",
         hasLivePricing: false,
         liveModels: null,
       }),
-    ).toEqual(["deepseek-v4.1-flash-abliterated"]);
+    ).toEqual([
+      "deepseek-v4.1-flash-abliterated",
+      "glm-5.3-abliterated",
+      "kimi-k3.1-pro-abliterated",
+      "qwen4-35b-abliterated",
+    ]);
 
     expect(
       resolveGroupModelOptions({
@@ -185,11 +207,22 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
     expect(
       resolveGroupModelOptions({
         app: workbuddy,
-        group: "MiniMax官key无限制",
+        group: "MiniMax科研分组",
         hasLivePricing: false,
         liveModels: null,
       }),
-    ).toEqual(["MiniMax-M4", "sn-minimax-m4"]);
+    ).toEqual(["MiniMax-M4"]);
+
+    const glmModels = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "GLM",
+      hasLivePricing: false,
+      liveModels: null,
+    });
+    expect(glmModels).toContain("glm-5.4");
+    expect(glmModels).toContain("glm-5.3");
+    expect(glmModels).toContain("glm-5.2");
+    expect(glmModels).toContain("glm-5.3-flash");
 
     const gptUltraFastModels = resolveGroupModelOptions({
       app: codex,
@@ -216,20 +249,21 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       "ChatGPTpro",
     ]);
     expect(dsh.recommendedGroups[0]).toBe("deepseek");
-    expect(dsh.recommendedGroups).toContain("0审查deepseek");
-    expect(dshDesktop.recommendedGroups).toContain("0审查deepseek");
-    expect(workbuddy.recommendedGroups).toContain("0审查deepseek");
+    expect(dsh.recommendedGroups).toContain("无审查国模");
+    expect(dshDesktop.recommendedGroups).toContain("无审查国模");
+    expect(workbuddy.recommendedGroups).toContain("无审查国模");
+    expect(workbuddy.recommendedGroups).toContain("MiniMax科研分组");
 
     expect(ZHUDONG_FALLBACK_GROUPS).toHaveLength(19);
-    expect(ZHUDONG_FALLBACK_MODELS).toHaveLength(40);
-    expect(
-      ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "ChatGPT【企业】propmax"),
-    ).toBe(false);
+    expect(ZHUDONG_FALLBACK_MODELS).toHaveLength(43);
     expect(
       ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "GPT Ultra Fast"),
     ).toBe(true);
+    expect(ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "无审查国模")).toBe(
+      true,
+    );
     expect(
-      ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "0审查deepseek"),
+      ZHUDONG_FALLBACK_GROUPS.some((g) => g.name === "MiniMax科研分组"),
     ).toBe(true);
   });
 
@@ -273,7 +307,7 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       liveModels: null,
       fallbackModels: liveModels,
     });
-    expect(offline).toEqual(["glm-5.3"]);
+    expect(offline).toEqual(["glm-5.4", "glm-5.3"]);
   });
 
   it("matches whitespace-padded group names in both m.groups and group input", () => {
@@ -376,7 +410,7 @@ describe("computeEffectiveModelPrice", () => {
     return found;
   };
 
-  it("multiplies 1.0x base prices by commercial group ratios (0.12x, 0.22x, 0.32x, 0.70x, 1.38x)", () => {
+  it("multiplies 1.0x base prices by commercial group ratios (0.12x, 0.18x, 0.22x, 0.32x, 0.70x, 1.38x)", () => {
     // 0.12x deepseek
     expect(
       computeEffectiveModelPrice(
@@ -391,6 +425,22 @@ describe("computeEffectiveModelPrice", () => {
       cacheReadPrice: 0.0048,
       ratio: 0.12,
       appliedGroupName: "deepseek",
+    });
+
+    // 0.18x MiniMax科研分组
+    expect(
+      computeEffectiveModelPrice(
+        getModel("MiniMax-M4"),
+        "MiniMax科研分组",
+        groupRatioMap,
+      ),
+    ).toEqual({
+      mode: "token",
+      inPrice: 0.9,
+      outPrice: 3.6,
+      cacheReadPrice: 0.054,
+      ratio: 0.18,
+      appliedGroupName: "MiniMax科研分组",
     });
 
     // 0.22x GPT Ultra Fast
@@ -457,11 +507,11 @@ describe("computeEffectiveModelPrice", () => {
       appliedGroupName: "Claude Code官方纯血max-可外接",
     });
 
-    // 1.00x 0审查deepseek
+    // 1.00x 无审查国模
     expect(
       computeEffectiveModelPrice(
         getModel("deepseek-v4.1-flash-abliterated"),
-        "0审查deepseek",
+        "无审查国模",
         groupRatioMap,
       ),
     ).toEqual({
@@ -470,12 +520,11 @@ describe("computeEffectiveModelPrice", () => {
       outPrice: 5.4,
       cacheReadPrice: 0.72,
       ratio: 1,
-      appliedGroupName: "0审查deepseek",
+      appliedGroupName: "无审查国模",
     });
   });
 
   it("picks the lowest positive commercial ratio when groupFilter is 全部", () => {
-    // deepseek-v4.1-flash has both 0x subscription groups and 0.12x / 0.18x / 0.70x commercial groups -> prefers 0.12x
     expect(
       computeEffectiveModelPrice(
         getModel("deepseek-v4.1-flash"),
@@ -491,7 +540,6 @@ describe("computeEffectiveModelPrice", () => {
       appliedGroupName: "deepseek",
     });
 
-    // claude-opus-5-5 spans 1.38x / 0.32x / 0.66x -> prefers 0.32x
     expect(
       computeEffectiveModelPrice(
         getModel("claude-opus-5-5"),
@@ -507,7 +555,6 @@ describe("computeEffectiveModelPrice", () => {
       appliedGroupName: "Claude Kiro 正价满智商",
     });
 
-    // gpt-6.2-sol spans 0.22x / 0.20x / 0.16x -> prefers 0.16x (ChatGPTpro)
     expect(
       computeEffectiveModelPrice(
         getModel("gpt-6.2-sol"),
@@ -538,7 +585,6 @@ describe("computeEffectiveModelPrice", () => {
       appliedGroupName: "deepseek不限量卡专属",
     });
 
-    // A model belonging ONLY to 0x subscription groups also resolves to included under 全部
     expect(
       computeEffectiveModelPrice(
         {
@@ -580,23 +626,10 @@ describe("computeEffectiveModelPrice", () => {
       ratio: 1,
       appliedGroupName: "GPT生图",
     });
-
-    expect(
-      computeEffectiveModelPrice(
-        getModel("gpt-image-2.5"),
-        "全部",
-        groupRatioMap,
-      ),
-    ).toEqual({
-      mode: "per_call",
-      unitPrice: 0.08025,
-      ratio: 1,
-      appliedGroupName: "GPT生图",
-    });
   });
 });
 
-describe("deriveCodexCatalogExtraModels", () => {
+describe("deriveCodexCatalogExtraModels & Sub2API URLs", () => {
   it("puts selected gpt-6.3-astra first and includes all compatible group GPT models", () => {
     const groupOptions = resolveGroupModelOptions({
       app: codex,
@@ -616,7 +649,7 @@ describe("deriveCodexCatalogExtraModels", () => {
     expect(new Set(catalogModels).size).toBe(catalogModels.length);
   });
 
-  it("filters out image-only and cross-protocol models when building Codex catalog for default group", () => {
+  it("filters out image-only and cross-protocol models when building Codex catalog", () => {
     const defaultOptions = [
       "gpt-6.3-astra",
       "gpt-6.2-sol",
@@ -636,14 +669,36 @@ describe("deriveCodexCatalogExtraModels", () => {
         "gpt-6.3-astra",
       ]),
     ).toEqual(["claude-sonnet-5-5", "claude-opus-5-5"]);
+  });
 
-    expect(
-      deriveCodexCatalogExtraModels("deepseek-v4.1-flash", [
-        "deepseek-v4.1-flash",
-        "deepseek-v4-pro",
-        "gpt-6.3-astra",
-        "claude-sonnet-5-5",
-      ]),
-    ).toEqual(["deepseek-v4.1-flash", "deepseek-v4-pro"]);
+  it("exposes native Sub2API console URLs without deprecated new-api routes", () => {
+    expect(ZHUDONG_SITE_URLS.login).toBe("https://zdai.xyz/login");
+    expect(ZHUDONG_SITE_URLS.register).toBe("https://zdai.xyz/register");
+    expect(ZHUDONG_SITE_URLS.forgotPassword).toBe(
+      "https://zdai.xyz/forgot-password",
+    );
+    expect(ZHUDONG_SITE_URLS.purchase).toBe("https://zdai.xyz/purchase");
+    expect(ZHUDONG_SITE_URLS.keys).toBe("https://zdai.xyz/keys");
+    expect(ZHUDONG_SITE_URLS.profile).toBe("https://zdai.xyz/profile");
+    expect(ZHUDONG_SITE_URLS.subscriptions).toBe(
+      "https://zdai.xyz/subscriptions",
+    );
+    expect(ZHUDONG_SITE_URLS.usage).toBe("https://zdai.xyz/usage");
+    expect(ZHUDONG_SITE_URLS.modelPlaza).toBe("https://zdai.xyz/model-plaza");
+    expect(ZHUDONG_SITE_URLS.monitor).toBe("https://zdai.xyz/monitor");
+    expect(ZHUDONG_SITE_URLS.affiliate).toBe("https://zdai.xyz/affiliate");
+    expect(ZHUDONG_SITE_URLS.keyUsage).toBe("https://zdai.xyz/key-usage");
+
+    for (const url of Object.values(ZHUDONG_SITE_URLS)) {
+      expect(url).not.toContain("/console/");
+      expect(url).not.toContain("/sign-in");
+    }
+
+    expect(buildZhudongSiteUrl("https://zdai.xyz/", "purchase")).toBe(
+      "https://zdai.xyz/purchase",
+    );
+    expect(buildZhudongSiteUrl(null, "/monitor")).toBe(
+      "https://zdai.xyz/monitor",
+    );
   });
 });

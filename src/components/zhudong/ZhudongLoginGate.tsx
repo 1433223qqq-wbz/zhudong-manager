@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   ExternalLink,
-  Globe,
+  Eye,
+  EyeOff,
   KeyRound,
   Layers,
   Loader2,
+  Lock,
   PlayCircle,
   RefreshCw,
   ShieldCheck,
@@ -28,30 +31,45 @@ import {
 } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { settingsApi } from "@/lib/api/settings";
-import { zhudongApi, type ZhudongSessionSnapshot } from "@/lib/api/zhudong";
+import { parseZhudongError } from "@/lib/api/zhudong";
 import {
-  useZhudongLoginWithAccessToken,
+  useZhudongLoginWith2fa,
   useZhudongLoginWithApiKey,
-  useZhudongOpenLoginWindow,
+  useZhudongLoginWithPassword,
+  useZhudongLoginWithPersonalApiKey,
   useZhudongPricing,
   useZhudongSiteStatus,
 } from "@/hooks/useZhudong";
 import {
-  ZHUDONG_CONSOLE_URL,
   ZHUDONG_FALLBACK_GROUPS,
+  ZHUDONG_FORGOT_PASSWORD_URL,
+  ZHUDONG_KEYS_URL,
+  ZHUDONG_LOGIN_URL,
+  ZHUDONG_PROFILE_URL,
+  ZHUDONG_REGISTER_URL,
   ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
-  ZHUDONG_TOKEN_URL,
 } from "@/config/zhudongCatalog";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { cn } from "@/lib/utils";
 import { ZhudongBrandLogo } from "./ZhudongBrandLogo";
 
-type LoginTab = "web" | "token" | "apikey";
+export type ZhudongLoginTab = "password" | "personal_key" | "apikey";
+
+interface PendingTwoFactorState {
+  tempToken: string;
+  userEmailMasked: string | null;
+  requiredFactors: string[];
+  passedFactors: string[];
+  nextFactor: string | null;
+  identifier: string;
+  password: string;
+}
 
 interface ZhudongLoginGateProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  initialTab?: ZhudongLoginTab;
   onAuthenticated?: () => void;
   onSkip?: () => void;
   onOpenTutorial?: () => void;
@@ -68,58 +86,81 @@ const HIGHLIGHTS = [
   {
     icon: ShieldCheck,
     title: "系统凭据库安全托管",
-    desc: "登录会话与令牌加密存于操作系统凭据管理器，绝不裸奔",
+    desc: "会话令牌与明文推理密钥加密存于操作系统凭据库，绝不裸奔",
   },
   {
     icon: Layers,
-    title: "完整融合 CC Switch 引擎",
-    desc: "本地反代路由、MCP 矩阵、Skill 仓库与专家模式无缝切换",
+    title: "Sub2API 原生体验",
+    desc: "1:1 人民币余额、双通道并发、套餐订阅、易支付与实时峰谷直连",
   },
 ];
+
+const LOGIN_SUBMIT_DEBOUNCE_MS = 1_200;
 
 export function ZhudongLoginGate({
   open,
   onOpenChange,
+  initialTab = "password",
   onAuthenticated,
   onSkip,
   onOpenTutorial,
   allowSkip = true,
   isAuthenticated = false,
 }: ZhudongLoginGateProps) {
-  const [tab, setTab] = useState<LoginTab>("web");
-  const [accessToken, setAccessToken] = useState("");
-  const [userIdInput, setUserIdInput] = useState("");
+  const [tab, setTab] = useState<ZhudongLoginTab>(initialTab);
+
+  // Tab 1: Native Password + 2FA
+  const [identifier, setIdentifier] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [twoFactorState, setTwoFactorState] =
+    useState<PendingTwoFactorState | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [authNotice, setAuthNotice] = useState<{
+    kind: "warning" | "info";
+    text: string;
+    action?: "switch_uak" | "open_login";
+  } | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+
+  // Tab 2: Personal API Key (uak_)
+  const [personalApiKey, setPersonalApiKey] = useState("");
+  const [showPersonalKey, setShowPersonalKey] = useState(false);
+
+  // Tab 3: Quick API Key (sk-)
   const [apiKey, setApiKey] = useState("");
   const [apiKeyGroup, setApiKeyGroup] = useState<string>(
     ZHUDONG_FALLBACK_GROUPS[0].name,
   );
   const [apiKeyLabel, setApiKeyLabel] = useState("诛冬极速密钥");
-  const [webHint, setWebHint] = useState<string | null>(null);
-  const [pendingWebPath, setPendingWebPath] = useState<
-    "/sign-in" | "/sign-up" | null
-  >(null);
 
   const siteStatusQuery = useZhudongSiteStatus(ZHUDONG_SITE_ORIGIN, open);
   const pricingQuery = useZhudongPricing(open);
-  const openLoginMutation = useZhudongOpenLoginWindow();
-  const accessTokenMutation = useZhudongLoginWithAccessToken();
+  const passwordMutation = useZhudongLoginWithPassword();
+  const twoFactorMutation = useZhudongLoginWith2fa();
+  const personalKeyMutation = useZhudongLoginWithPersonalApiKey();
   const apiKeyMutation = useZhudongLoginWithApiKey();
+
   const isAuthSubmitting =
-    openLoginMutation.isPending ||
-    accessTokenMutation.isPending ||
+    passwordMutation.isPending ||
+    twoFactorMutation.isPending ||
+    personalKeyMutation.isPending ||
     apiKeyMutation.isPending;
 
-  const onAuthenticatedRef = useRef(onAuthenticated);
-  onAuthenticatedRef.current = onAuthenticated;
-  const onOpenChangeRef = useRef(onOpenChange);
-  onOpenChangeRef.current = onOpenChange;
   const localSubmitRef = useRef(false);
+  const lastPasswordAttemptAtRef = useRef(0);
+  const totpInputRef = useRef<HTMLInputElement | null>(null);
   const siteStatusRefetchRef = useRef(siteStatusQuery.refetch);
   siteStatusRefetchRef.current = siteStatusQuery.refetch;
   const siteReachableRef = useRef(siteStatusQuery.data?.reachable);
   siteReachableRef.current = siteStatusQuery.data?.reachable;
   const siteFetchingRef = useRef(siteStatusQuery.isFetching);
   siteFetchingRef.current = siteStatusQuery.isFetching;
+
+  const publicSettings = siteStatusQuery.data?.status?.publicSettings;
+  const passkeyEnabled = publicSettings?.passkeyEnabled !== false;
+  const registrationEnabled = publicSettings?.registrationEnabled !== false;
+  const passwordResetEnabled = publicSettings?.passwordResetEnabled !== false;
 
   const hasLivePricing = pricingQuery.data?.source === "live";
   const hasLiveGroupFilter =
@@ -178,6 +219,13 @@ export function ZhudongLoginGate({
     }
   }, [apiKeyGroup, apiKeyGroupOptions]);
 
+  // Sync initialTab when opening modal
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+    }
+  }, [open, initialTab]);
+
   // Refetch site status when re-opening modal after an unreachable result
   useEffect(() => {
     if (
@@ -189,84 +237,41 @@ export function ZhudongLoginGate({
     }
   }, [open]);
 
-  // Clean up transient form state & hints whenever the modal closes
+  // Focus TOTP input when entering 2FA step
+  useEffect(() => {
+    if (twoFactorState) {
+      const timer = window.setTimeout(() => {
+        totpInputRef.current?.focus();
+      }, 60);
+      return () => window.clearTimeout(timer);
+    }
+  }, [twoFactorState]);
+
+  // Countdown timer for login rate-limit cooldown
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSeconds]);
+
+  // Clear all sensitive form inputs & transient state whenever the modal closes
   useEffect(() => {
     if (!open) {
-      setWebHint(null);
-      setPendingWebPath(null);
-      setAccessToken("");
-      setUserIdInput("");
+      setPassword("");
+      setShowPassword(false);
+      setTwoFactorState(null);
+      setTotpCode("");
+      setAuthNotice(null);
+      setPersonalApiKey("");
+      setShowPersonalKey(false);
       setApiKey("");
       localSubmitRef.current = false;
     }
   }, [open]);
 
-  // Auto-close LoginGate when web safe login finishes and emits zhudong-web-login-completed
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
-    let handled = false;
-    let unlisten: (() => void) | undefined;
-
-    const setup = async () => {
-      try {
-        const off = await zhudongApi.onWebLoginCompleted((payload) => {
-          if (!active || handled || localSubmitRef.current) {
-            return;
-          }
-          const snapshot = payload as
-            | Partial<ZhudongSessionSnapshot>
-            | null
-            | undefined;
-          if (
-            snapshot &&
-            typeof snapshot === "object" &&
-            "authenticated" in snapshot &&
-            snapshot.authenticated !== true
-          ) {
-            return;
-          }
-          handled = true;
-          onAuthenticatedRef.current?.();
-          toast.success("已完成网页安全登录");
-          onOpenChangeRef.current(false);
-        });
-        if (!active) {
-          off();
-        } else {
-          unlisten = off;
-        }
-      } catch (error) {
-        console.debug(
-          "[ZhudongLoginGate] Failed to listen web login completion",
-          error,
-        );
-      }
-    };
-
-    void setup();
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [open]);
-
-  const handleOpenBrowserTokenFallback = async () => {
-    const personalUrl = `${ZHUDONG_CONSOLE_URL}/personal`;
-    try {
-      await settingsApi.openExternal(personalUrl);
-      setTab("token");
-      toast.info(
-        "已在系统浏览器打开官网个人设置：登录后点击「生成系统访问令牌」并粘贴到下方即可完成登录",
-      );
-    } catch (error) {
-      toast.error("打开系统浏览器失败", {
-        description: extractErrorMessage(error) || undefined,
-      });
-    }
-  };
-
-  const handleOpenBrowserTokenPage = async (url: string, label: string) => {
+  const handleOpenExternal = async (url: string, label: string) => {
     try {
       await settingsApi.openExternal(url);
     } catch (error) {
@@ -276,86 +281,194 @@ export function ZhudongLoginGate({
     }
   };
 
-  const siteReachable = siteStatusQuery.data?.reachable;
-  const siteLatency = siteStatusQuery.data?.latencyMs;
-  const siteError = siteStatusQuery.data?.error;
-  const isSiteProbing = siteStatusQuery.isLoading || siteStatusQuery.isFetching;
-  const turnstileState: "enabled" | "disabled" | "unknown" =
-    siteReachable === true &&
-    typeof siteStatusQuery.data?.status?.turnstileCheck === "boolean"
-      ? siteStatusQuery.data.status.turnstileCheck
-        ? "enabled"
-        : "disabled"
-      : "unknown";
+  const applyRateLimitCooldown = (error: unknown) => {
+    const parsed = parseZhudongError(error);
+    if (parsed.code === "RATE_LIMITED") {
+      const waitSec = Math.max(
+        5,
+        Math.min(120, parsed.retryAfterSeconds ?? 15),
+      );
+      setCooldownSeconds(waitSec);
+      setAuthNotice({
+        kind: "warning",
+        text: `登录请求过于频繁（服务端限流 6 次/分钟），请等待 ${waitSec} 秒后再试，或改用「个人接口密钥 (uak_)」登录。`,
+        action: "switch_uak",
+      });
+      return parsed;
+    }
+    if (parsed.code === "CAPTCHA_REQUIRED") {
+      setAuthNotice({
+        kind: "warning",
+        text: "当前站点登录触发了人机验证：桌面端不重写验证码，请在系统浏览器完成网页登录并生成个人接口密钥 (uak_) 粘贴接入。",
+        action: "switch_uak",
+      });
+      return parsed;
+    }
+    return parsed;
+  };
 
-  const handleOpenWebLogin = async (path: "/sign-in" | "/sign-up") => {
-    if (isAuthSubmitting) return;
-    setPendingWebPath(path);
+  const handlePasswordLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (localSubmitRef.current || isAuthSubmitting || cooldownSeconds > 0) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastPasswordAttemptAtRef.current < LOGIN_SUBMIT_DEBOUNCE_MS) {
+      return;
+    }
+
+    const trimmedIdentifier = identifier.trim();
+    if (!trimmedIdentifier) {
+      toast.error("请输入邮箱或用户名");
+      return;
+    }
+    if (!password) {
+      toast.error("请输入登录密码");
+      return;
+    }
+
+    lastPasswordAttemptAtRef.current = now;
+    localSubmitRef.current = true;
+    setAuthNotice(null);
+
     try {
-      const result = await openLoginMutation.mutateAsync(path);
-      if (result.opened) {
-        setWebHint(
-          path === "/sign-up"
-            ? "已打开官网注册窗口：完成安全滑块、邮箱验证与注册后，页面会自动跳转至登录页，请使用新账号完成登录，登录成功后管家会自动同步账户并关闭窗口。"
-            : turnstileState === "enabled"
-              ? "已打开官方安全登录窗口：完成人机验证并登录后，管家会自动同步账户并关闭该窗口。"
-              : turnstileState === "disabled"
-                ? "已打开官方安全登录窗口：输入账号密码直接登录后，管家会自动同步账户并关闭该窗口。"
-                : "已打开官方安全登录窗口：完成登录后，管家会自动同步账户并关闭该窗口。",
-        );
-        toast.info(
-          path === "/sign-up"
-            ? "请在弹出窗口中完成注册并登录"
-            : "请在弹出的官方窗口中完成安全登录",
-        );
+      const result = await passwordMutation.mutateAsync({
+        baseUrl: ZHUDONG_SITE_ORIGIN,
+        identifier: trimmedIdentifier,
+        password,
+      });
+
+      if (result.requires2fa && result.tempToken) {
+        setTwoFactorState({
+          tempToken: result.tempToken,
+          userEmailMasked: result.userEmailMasked,
+          requiredFactors: result.requiredFactors ?? [],
+          passedFactors: result.passedFactors ?? [],
+          nextFactor: result.nextFactor,
+          identifier: trimmedIdentifier,
+          password,
+        });
+        setTotpCode("");
+        if (result.nextFactor?.toLowerCase() === "passkey") {
+          setAuthNotice({
+            kind: "info",
+            text: "您的账号下一步验证方式为 Passkey。桌面端暂不支持浏览器通行密钥，可切换至「个人接口密钥 (uak_)」直接登录。",
+            action: "switch_uak",
+          });
+        } else {
+          toast.info("需要两步验证，请输入 6 位动态验证码");
+        }
+        return;
       }
+
+      toast.success("已成功登录诛冬账户");
+      setPassword("");
+      setTwoFactorState(null);
+      setTotpCode("");
+      onAuthenticated?.();
+      onOpenChange(false);
     } catch (error) {
-      toast.error("打开安全登录窗口失败", {
-        description: extractErrorMessage(error) || undefined,
+      const parsed = applyRateLimitCooldown(error);
+      toast.error("账密登录失败", {
+        description: parsed.message || extractErrorMessage(error) || undefined,
       });
     } finally {
-      setPendingWebPath(null);
+      localSubmitRef.current = false;
     }
   };
 
-  const handleAccessTokenLogin = async (event: React.FormEvent) => {
+  const handleTwoFactorLogin = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (localSubmitRef.current || isAuthSubmitting) return;
-    const token = accessToken.trim();
-    if (!token) {
-      toast.error("请先输入系统访问令牌（Access Token）");
+    if (
+      !twoFactorState ||
+      localSubmitRef.current ||
+      isAuthSubmitting ||
+      cooldownSeconds > 0
+    ) {
       return;
     }
-    const rawUserId = userIdInput.trim();
-    let parsedUserId: number | undefined;
-    if (rawUserId) {
-      if (!/^\d+$/.test(rawUserId)) {
-        toast.error("User ID 必须是正整数");
-        return;
-      }
-      const parsed = Number.parseInt(rawUserId, 10);
-      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-        toast.error("User ID 必须是大于 0 的正整数");
-        return;
-      }
-      parsedUserId = parsed;
+    const now = Date.now();
+    if (now - lastPasswordAttemptAtRef.current < LOGIN_SUBMIT_DEBOUNCE_MS) {
+      return;
+    }
+
+    const cleanedCode = totpCode.replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(cleanedCode)) {
+      toast.error("请输入完整的 6 位数字 TOTP 动态验证码");
+      return;
+    }
+
+    lastPasswordAttemptAtRef.current = now;
+    localSubmitRef.current = true;
+    setAuthNotice(null);
+
+    try {
+      await twoFactorMutation.mutateAsync({
+        baseUrl: ZHUDONG_SITE_ORIGIN,
+        tempToken: twoFactorState.tempToken,
+        totpCode: cleanedCode,
+        identifier: twoFactorState.identifier,
+        password: twoFactorState.password,
+      });
+      toast.success("两步验证通过，已成功登录诛冬账户");
+      setPassword("");
+      setTwoFactorState(null);
+      setTotpCode("");
+      onAuthenticated?.();
+      onOpenChange(false);
+    } catch (error) {
+      const parsed = applyRateLimitCooldown(error);
+      toast.error("两步验证失败", {
+        description: parsed.message || extractErrorMessage(error) || undefined,
+      });
+    } finally {
+      localSubmitRef.current = false;
+    }
+  };
+
+  const handlePersonalApiKeyLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (localSubmitRef.current || isAuthSubmitting) return;
+    const cleaned = personalApiKey.trim();
+    if (!cleaned) {
+      toast.error("请先粘贴 uak_ 开头的个人接口密钥");
+      return;
+    }
+    if (cleaned.startsWith("sk-")) {
+      toast.error(
+        "这看起来是推理 API Key（sk-），请切换至「API Key 极速」标签接入",
+      );
+      setTab("apikey");
+      setApiKey(cleaned);
+      setPersonalApiKey("");
+      return;
+    }
+    if (!cleaned.startsWith("uak_")) {
+      toast.error("请使用 uak_ 开头的个人接口密钥", {
+        description:
+          "旧版访问令牌已停止推荐，请前往官网「个人设置」生成 uak_ 密钥。",
+      });
+      return;
     }
 
     localSubmitRef.current = true;
     try {
-      await accessTokenMutation.mutateAsync({
+      const snapshot = await personalKeyMutation.mutateAsync({
         baseUrl: ZHUDONG_SITE_ORIGIN,
-        accessToken: token,
-        userId: parsedUserId,
+        personalApiKey: cleaned,
       });
-      toast.success("已通过系统访问令牌登录诛冬API");
-      setAccessToken("");
-      setUserIdInput("");
+      toast.success(
+        snapshot.allowApiKeyWrite
+          ? "已通过个人接口密钥登录（已授权管理 API Key）"
+          : "已通过个人接口密钥登录（当前为只读模式）",
+      );
+      setPersonalApiKey("");
       onAuthenticated?.();
       onOpenChange(false);
     } catch (error) {
-      toast.error("访问令牌验证失败", {
-        description: extractErrorMessage(error) || undefined,
+      const parsed = parseZhudongError(error);
+      toast.error("个人接口密钥校验失败", {
+        description: parsed.message || extractErrorMessage(error) || undefined,
       });
     } finally {
       localSubmitRef.current = false;
@@ -370,6 +483,14 @@ export function ZhudongLoginGate({
       toast.error("请先粘贴 sk- 开头的 API Key");
       return;
     }
+    if (cleaned.startsWith("uak_")) {
+      toast.info("检测到 uak_ 个人接口密钥，已自动切换至「个人接口密钥」标签");
+      setTab("personal_key");
+      setPersonalApiKey(cleaned);
+      setApiKey("");
+      return;
+    }
+
     localSubmitRef.current = true;
     try {
       await apiKeyMutation.mutateAsync({
@@ -383,8 +504,9 @@ export function ZhudongLoginGate({
       onAuthenticated?.();
       onOpenChange(false);
     } catch (error) {
+      const parsed = parseZhudongError(error);
       toast.error("API Key 校验失败", {
-        description: extractErrorMessage(error) || undefined,
+        description: parsed.message || extractErrorMessage(error) || undefined,
       });
     } finally {
       localSubmitRef.current = false;
@@ -396,6 +518,11 @@ export function ZhudongLoginGate({
     onSkip?.();
     onOpenChange(false);
   };
+
+  const siteReachable = siteStatusQuery.data?.reachable;
+  const siteLatency = siteStatusQuery.data?.latencyMs;
+  const siteError = siteStatusQuery.data?.error;
+  const isSiteProbing = siteStatusQuery.isLoading || siteStatusQuery.isFetching;
 
   return (
     <Dialog
@@ -410,7 +537,8 @@ export function ZhudongLoginGate({
     >
       <DialogContent
         zIndex="nested"
-        className="max-h-[90vh] max-w-[820px] overflow-y-auto border border-border p-0"
+        aria-describedby={undefined}
+        className="max-h-[90vh] max-w-[840px] overflow-y-auto border border-border p-0"
         onInteractOutside={(e) => {
           if (!allowSkip || isAuthSubmitting) {
             e.preventDefault();
@@ -438,7 +566,8 @@ export function ZhudongLoginGate({
                   把诛冬API 装进每一款 AI 编码工具
                 </h2>
                 <p className="m-0 text-caption leading-relaxed text-fg-2">
-                  同步站内余额与分组密钥，告别手动改 JSON / TOML，点击即生效。
+                  同步站内人民币余额、订阅套餐与分组密钥，告别手动改 JSON /
+                  TOML，点击即生效。
                 </p>
               </div>
 
@@ -536,7 +665,7 @@ export function ZhudongLoginGate({
           {/* Right Auth Methods Panel */}
           <div className="flex flex-col justify-between bg-surface p-6">
             <div className="space-y-4">
-              {/* Top Header Bar with unmistakable close button */}
+              {/* Top Header Bar */}
               <div className="flex items-center justify-between gap-3">
                 <div className="text-[13px] font-semibold text-fg-2">
                   {isAuthenticated ? "切换诛冬账户 / 登录模式" : "登录诛冬账户"}
@@ -557,13 +686,13 @@ export function ZhudongLoginGate({
                 )}
               </div>
 
-              {/* Tab selector */}
+              {/* 3-Mode Tab Selector */}
               <div className="grid grid-cols-3 gap-1 rounded-panel bg-subtle p-1">
                 {(
                   [
-                    { id: "web", label: "网页安全登录", badge: "推荐" },
-                    { id: "token", label: "系统访问令牌" },
-                    { id: "apikey", label: "单 Key 极速" },
+                    { id: "password", label: "账密登录", badge: "推荐" },
+                    { id: "personal_key", label: "个人接口密钥" },
+                    { id: "apikey", label: "API Key 极速" },
                   ] as const
                 ).map((item) => {
                   const active = tab === item.id;
@@ -575,6 +704,7 @@ export function ZhudongLoginGate({
                       onClick={() => {
                         if (isAuthSubmitting) return;
                         setTab(item.id);
+                        setAuthNotice(null);
                       }}
                       className={cn(
                         "flex items-center justify-center gap-1 rounded-[7px] px-2 py-2 text-[12.5px] font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50",
@@ -594,118 +724,298 @@ export function ZhudongLoginGate({
                 })}
               </div>
 
-              {/* Tab 1: Web Safe Login */}
-              {tab === "web" && (
-                <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <h3 className="m-0 text-[16px] font-semibold text-fg-1">
-                      通过官网安全窗口登录
-                    </h3>
-                    <p className="m-0 text-caption leading-relaxed text-fg-2">
-                      将打开独立内置窗口前往{" "}
-                      <span className="font-mono text-fg-1">
-                        {ZHUDONG_SITE_HOST}/sign-in
+              {/* Tab 1: Native Password + 2FA Login */}
+              {tab === "password" &&
+                (twoFactorState ? (
+                  <form
+                    onSubmit={(e) => void handleTwoFactorLogin(e)}
+                    className="space-y-4"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <h3 className="m-0 text-[16px] font-semibold text-fg-1">
+                          两步验证（2FA TOTP）
+                        </h3>
+                        <p className="m-0 text-caption leading-relaxed text-fg-2">
+                          {twoFactorState.userEmailMasked ? (
+                            <>
+                              账号{" "}
+                              <span className="font-mono text-fg-1">
+                                {twoFactorState.userEmailMasked}
+                              </span>{" "}
+                              已开启两步验证，请输入身份验证器中的 6
+                              位动态验证码。
+                            </>
+                          ) : (
+                            "您的账号已开启两步验证，请输入身份验证器中的 6 位动态验证码。"
+                          )}
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="quiet"
+                        size="compact"
+                        disabled={isAuthSubmitting}
+                        onClick={() => {
+                          setTwoFactorState(null);
+                          setTotpCode("");
+                          setAuthNotice(null);
+                        }}
+                      >
+                        <ArrowLeft className="h-3.5 w-3.5" />
+                        返回
+                      </Button>
+                    </div>
+
+                    {authNotice && (
+                      <div className="flex flex-wrap items-start justify-between gap-2 rounded-panel border border-warning/40 bg-warning-soft/50 px-3 py-2.5 text-[12px] text-fg-1">
+                        <span className="inline-flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning-text" />
+                          <span>{authNotice.text}</span>
+                        </span>
+                        {authNotice.action === "switch_uak" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTwoFactorState(null);
+                              setTab("personal_key");
+                              setAuthNotice(null);
+                            }}
+                            className="font-semibold text-action-text hover:underline"
+                          >
+                            改用 uak_ 密钥
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <label className="block space-y-1.5">
+                      <span className="text-caption font-medium text-fg-1">
+                        6 位动态验证码（TOTP）
                       </span>
-                      。
-                      {turnstileState === "enabled"
-                        ? "您可以在窗口中自然完成 Cloudflare Turnstile 人机验证，登录成功后管家会自动捕获会话并关闭窗口。"
-                        : turnstileState === "disabled"
-                          ? "登录免人机验证、输入账号密码即可秒登，登录成功后管家会自动捕获会话并关闭窗口。"
-                          : "在弹出的官方窗口中完成登录后，管家会自动捕获会话并关闭窗口。"}
-                    </p>
-                  </div>
+                      <Input
+                        ref={totpInputRef}
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        value={totpCode}
+                        onChange={(e) =>
+                          setTotpCode(
+                            e.target.value.replace(/[^\d]/g, "").slice(0, 6),
+                          )
+                        }
+                        placeholder="请输入 6 位数字验证码"
+                        className="font-mono text-center text-[18px] tracking-[0.35em]"
+                      />
+                    </label>
 
-                  <div className="rounded-panel border border-border bg-muted/60 p-3.5 text-caption text-fg-2 space-y-2">
-                    <div className="flex items-center gap-2 font-medium text-fg-1">
-                      <CheckCircle2 className="h-4 w-4 text-success" />
-                      <span>登录后自动解锁全部站内能力</span>
-                    </div>
-                    <ul className="m-0 list-disc space-y-1 ps-5 text-[12px]">
-                      <li>实时显示账户余额与兑换码核销</li>
-                      <li>直接读取并新建各商业分组 API 密钥</li>
-                      <li>查看站内真实账单明细与模型消耗排行</li>
-                    </ul>
-                  </div>
-
-                  {webHint && (
-                    <div className="rounded-panel border border-border bg-primary/15 px-3.5 py-2.5 text-[12px] text-action-text">
-                      {webHint}
-                    </div>
-                  )}
-
-                  <div className="flex flex-col gap-2.5 pt-1">
                     <Button
-                      type="button"
+                      type="submit"
                       variant="solid"
                       size="lg"
                       className="w-full"
-                      disabled={isAuthSubmitting}
-                      onClick={() => void handleOpenWebLogin("/sign-in")}
+                      disabled={
+                        isAuthSubmitting ||
+                        cooldownSeconds > 0 ||
+                        totpCode.length !== 6
+                      }
                     >
-                      {openLoginMutation.isPending &&
-                      pendingWebPath === "/sign-in" ? (
+                      {twoFactorMutation.isPending ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
                       ) : (
-                        <Globe className="h-4 w-4" />
+                        <ShieldCheck className="h-4 w-4" />
                       )}
-                      打开网页安全登录窗口
-                      <ExternalLink className="h-3.5 w-3.5 opacity-80" />
+                      {cooldownSeconds > 0
+                        ? `请等待 ${cooldownSeconds}s 后重试`
+                        : "验证并完成登录"}
                     </Button>
-
-                    <Button
-                      type="button"
-                      variant="neutral"
-                      size="regular"
-                      className="w-full"
-                      disabled={isAuthSubmitting}
-                      onClick={() => void handleOpenWebLogin("/sign-up")}
-                    >
-                      {openLoginMutation.isPending &&
-                      pendingWebPath === "/sign-up" ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <UserPlus className="h-4 w-4" />
-                      )}
-                      还没有账号？前往注册（新用户赠 ¥1 体验额度）
-                    </Button>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/80 bg-subtle/60 px-3 py-2 text-[12px] text-fg-2">
-                      <span>
-                        {turnstileState === "enabled"
-                          ? "弹窗内人机验证慢或失败？"
-                          : "内置窗口加载慢或登录异常？"}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isAuthSubmitting}
-                        onClick={() => void handleOpenBrowserTokenFallback()}
-                        className="inline-flex items-center gap-1 font-medium text-action-text hover:underline disabled:opacity-50"
-                      >
-                        用系统浏览器登录并粘贴令牌
-                        <ExternalLink className="h-3 w-3" />
-                      </button>
+                  </form>
+                ) : (
+                  <form
+                    onSubmit={(e) => void handlePasswordLogin(e)}
+                    className="space-y-4"
+                  >
+                    <div className="space-y-1">
+                      <h3 className="m-0 text-[16px] font-semibold text-fg-1">
+                        账号密码原生登录
+                      </h3>
+                      <p className="m-0 text-caption leading-relaxed text-fg-2">
+                        直连 Sub2API 安全认证接口，解锁余额充值、套餐订阅、CDK
+                        核销、API 密钥创建/轮换与完整用量分析。
+                      </p>
                     </div>
-                  </div>
-                </div>
-              )}
 
-              {/* Tab 2: Access Token */}
-              {tab === "token" && (
+                    {authNotice && (
+                      <div className="flex flex-wrap items-start justify-between gap-2 rounded-panel border border-warning/40 bg-warning-soft/50 px-3 py-2.5 text-[12px] text-fg-1">
+                        <span className="inline-flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning-text" />
+                          <span>{authNotice.text}</span>
+                        </span>
+                        <div className="flex items-center gap-3">
+                          {authNotice.action === "switch_uak" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTab("personal_key");
+                                setAuthNotice(null);
+                              }}
+                              className="font-semibold text-action-text hover:underline"
+                            >
+                              切换 uak_ 登录
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleOpenExternal(
+                                ZHUDONG_LOGIN_URL,
+                                "官网登录页",
+                              )
+                            }
+                            className="inline-flex items-center gap-1 font-medium text-fg-2 hover:text-fg-1 hover:underline"
+                          >
+                            打开官网
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-3">
+                      <label className="block space-y-1.5">
+                        <span className="text-caption font-medium text-fg-1">
+                          邮箱 / 用户名
+                        </span>
+                        <Input
+                          type="text"
+                          autoComplete="username"
+                          value={identifier}
+                          onChange={(e) => setIdentifier(e.target.value)}
+                          placeholder="输入注册邮箱或用户名"
+                        />
+                      </label>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="zhudong-login-password"
+                            className="text-caption font-medium text-fg-1"
+                          >
+                            登录密码
+                          </label>
+                          {passwordResetEnabled && (
+                            <button
+                              type="button"
+                              disabled={isAuthSubmitting}
+                              onClick={() =>
+                                void handleOpenExternal(
+                                  ZHUDONG_FORGOT_PASSWORD_URL,
+                                  "找回密码页",
+                                )
+                              }
+                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-action-text hover:underline disabled:opacity-50"
+                            >
+                              忘记密码？
+                              <ExternalLink className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="relative">
+                          <Input
+                            id="zhudong-login-password"
+                            type={showPassword ? "text" : "password"}
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="输入账号密码"
+                            className="pe-9"
+                          />
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            className="absolute inset-y-0 end-0 flex items-center px-2.5 text-fg-3 hover:text-fg-1"
+                          >
+                            {showPassword ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5 pt-0.5">
+                      <Button
+                        type="submit"
+                        variant="solid"
+                        size="lg"
+                        className="w-full"
+                        disabled={isAuthSubmitting || cooldownSeconds > 0}
+                      >
+                        {passwordMutation.isPending ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Lock className="h-4 w-4" />
+                        )}
+                        {cooldownSeconds > 0
+                          ? `限流冷却中（${cooldownSeconds}s）`
+                          : "安全登录诛冬账户"}
+                      </Button>
+
+                      {registrationEnabled && (
+                        <Button
+                          type="button"
+                          variant="neutral"
+                          size="regular"
+                          className="w-full"
+                          disabled={isAuthSubmitting}
+                          onClick={() =>
+                            void handleOpenExternal(
+                              ZHUDONG_REGISTER_URL,
+                              "官网注册页",
+                            )
+                          }
+                        >
+                          <UserPlus className="h-4 w-4" />
+                          还没有账号？前往官网注册
+                          <ExternalLink className="h-3.5 w-3.5 opacity-75" />
+                        </Button>
+                      )}
+
+                      {passkeyEnabled && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border/80 bg-subtle/60 px-3 py-2 text-[11.5px] text-fg-2">
+                          <span>使用 Passkey 登录或希望免会话指纹漂移？</span>
+                          <button
+                            type="button"
+                            disabled={isAuthSubmitting}
+                            onClick={() => setTab("personal_key")}
+                            className="font-semibold text-action-text hover:underline disabled:opacity-50"
+                          >
+                            改用个人接口密钥 (uak_)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </form>
+                ))}
+
+              {/* Tab 2: Personal API Key (uak_) */}
+              {tab === "personal_key" && (
                 <form
-                  onSubmit={(e) => void handleAccessTokenLogin(e)}
+                  onSubmit={(e) => void handlePersonalApiKeyLogin(e)}
                   className="space-y-4"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
                       <h3 className="m-0 text-[16px] font-semibold text-fg-1">
-                        系统访问令牌登录
+                        个人接口密钥（uak_）
                       </h3>
                       <p className="m-0 text-caption leading-relaxed text-fg-2">
-                        在系统浏览器登录官网「个人设置 →
-                        系统访问令牌」生成令牌粘贴到下方即可，
-                        {turnstileState === "enabled"
-                          ? "完全不受弹窗人机验证影响。"
-                          : "无需使用内置登录窗口。"}
+                        长期有效、无需 User ID、完全不受网络切换或 Passkey
+                        影响。前往官网「个人设置」一键生成后粘贴到下方即可接入。
                       </p>
                     </div>
                     <Button
@@ -713,43 +1023,63 @@ export function ZhudongLoginGate({
                       variant="neutral"
                       size="compact"
                       onClick={() =>
-                        void handleOpenBrowserTokenPage(
-                          `${ZHUDONG_CONSOLE_URL}/personal`,
+                        void handleOpenExternal(
+                          ZHUDONG_PROFILE_URL,
                           "官网个人设置",
                         )
                       }
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
-                      去浏览器获取令牌
+                      去官网生成 uak_
                     </Button>
                   </div>
 
-                  <div className="space-y-3">
-                    <label className="block space-y-1.5">
-                      <span className="text-caption font-medium text-fg-1">
-                        系统访问令牌（Access Token）
-                      </span>
-                      <Input
-                        type="password"
-                        value={accessToken}
-                        onChange={(e) => setAccessToken(e.target.value)}
-                        placeholder="粘贴从个人设置生成的系统访问令牌..."
-                        className="font-mono"
-                      />
-                    </label>
+                  <div className="rounded-panel border border-border bg-muted/60 p-3 text-[12px] text-fg-2 space-y-1.5">
+                    <div className="flex items-center gap-1.5 font-medium text-fg-1">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                      <span>使用提示</span>
+                    </div>
+                    <ul className="m-0 list-disc space-y-1 ps-5">
+                      <li>
+                        默认只读可同步余额、模型广场、订阅与用量；在官网开启「允许管理
+                        API Key」后即可在管家内免密码新建/轮换密钥。
+                      </li>
+                      <li>
+                        在线支付、余额买套餐与兑换码核销仅支持「账密登录」模式。
+                      </li>
+                    </ul>
+                  </div>
 
-                    <label className="block space-y-1.5">
-                      <span className="text-caption font-medium text-fg-1">
-                        用户 ID（可选，New-Api-User）
-                      </span>
-                      <Input
-                        inputMode="numeric"
-                        value={userIdInput}
-                        onChange={(e) => setUserIdInput(e.target.value)}
-                        placeholder="留空则自动探测，若校验提示需要再填写"
-                        className="font-mono"
-                      />
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="zhudong-personal-api-key"
+                      className="block text-caption font-medium text-fg-1"
+                    >
+                      个人接口密钥（以 uak_ 开头）
                     </label>
+                    <div className="relative">
+                      <Input
+                        id="zhudong-personal-api-key"
+                        type={showPersonalKey ? "text" : "password"}
+                        value={personalApiKey}
+                        onChange={(e) => setPersonalApiKey(e.target.value)}
+                        placeholder="uak_..."
+                        className="pe-9 font-mono"
+                      />
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-label={showPersonalKey ? "隐藏密钥" : "显示密钥"}
+                        onClick={() => setShowPersonalKey((prev) => !prev)}
+                        className="absolute inset-y-0 end-0 flex items-center px-2.5 text-fg-3 hover:text-fg-1"
+                      >
+                        {showPersonalKey ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   <Button
@@ -759,17 +1089,17 @@ export function ZhudongLoginGate({
                     className="w-full"
                     disabled={isAuthSubmitting}
                   >
-                    {accessTokenMutation.isPending ? (
+                    {personalKeyMutation.isPending ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
                       <ShieldCheck className="h-4 w-4" />
                     )}
-                    验证并保存登录状态
+                    验证并保存个人密钥
                   </Button>
                 </form>
               )}
 
-              {/* Tab 3: Quick API Key Mode */}
+              {/* Tab 3: Quick API Key Mode (sk-) */}
               {tab === "apikey" && (
                 <form
                   onSubmit={(e) => void handleApiKeyLogin(e)}
@@ -778,12 +1108,13 @@ export function ZhudongLoginGate({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
                       <h3 className="m-0 text-[16px] font-semibold text-fg-1">
-                        单 Key 免登极速模式
+                        API Key 免登录快速体验
                       </h3>
                       <p className="m-0 text-caption leading-relaxed text-fg-2">
                         已有 <span className="font-mono">sk-...</span>{" "}
-                        密钥？无需登录网站账号，粘贴后立即一键配置所有客户端、本地路由、MCP
-                        与 Skills。
+                        推理密钥？免登账号直接通过{" "}
+                        <span className="font-mono">/v1/account/*</span>{" "}
+                        自查额度与分组，并一键配置所有客户端。
                       </p>
                     </div>
                     <Button
@@ -791,10 +1122,7 @@ export function ZhudongLoginGate({
                       variant="neutral"
                       size="compact"
                       onClick={() =>
-                        void handleOpenBrowserTokenPage(
-                          ZHUDONG_TOKEN_URL,
-                          "官网密钥页",
-                        )
+                        void handleOpenExternal(ZHUDONG_KEYS_URL, "官网密钥页")
                       }
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
@@ -805,7 +1133,7 @@ export function ZhudongLoginGate({
                   <div className="space-y-3">
                     <label className="block space-y-1.5">
                       <span className="text-caption font-medium text-fg-1">
-                        诛冬 API Key
+                        诛冬推理 API Key
                       </span>
                       <Input
                         type="password"
@@ -819,7 +1147,7 @@ export function ZhudongLoginGate({
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label className="block space-y-1.5">
                         <span className="text-caption font-medium text-fg-1">
-                          所属分组
+                          默认所属分组（连接后自动校准）
                         </span>
                         <Select
                           value={apiKeyGroup}

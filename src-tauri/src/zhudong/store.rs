@@ -1,8 +1,10 @@
-//! 诛冬AI管家独立设备级持久化存储。
+//! 诛冬AI管家独立设备级持久化存储（Sub2API v2.4.63-zhudong）。
 //!
 //! - 非敏感会话与偏好存于 `<app_config_dir>/zhudong.json`（`0600` 原子写入，绝不修改 `cc-switch.db` Schema）
-//! - 敏感凭据（网页 Cookie、Access Token、快速 API Key）在 Windows 存于 Credential Manager、
-//!   macOS 存于 Keychain；Linux / 无系统凭据管理器环境下退化为仅本机 `0600` 私有存储。
+//! - 敏感凭据（JWT Access/Refresh Token、`uak_` 个人接口密钥、`sk-` 极速密钥、本地密钥库主密钥）在 Windows 存于
+//!   Credential Manager、macOS 存于 Keychain；Linux / 无系统凭据管理器环境下退化为仅本机 `0600` 私有存储。
+//! - 本地托管的明文推理 API Key 按 `(base_url, key_id)` 经 `AES-256-GCM` 加密后原子落盘至
+//!   `<app_config_dir>/zhudong-keys.vault`，主密钥独立存放于 OS 钥匙串，磁盘永不落明文。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,28 +12,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
+use base64::Engine;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::sync_utils::MutexExt;
 
-use super::client::{
-    apply_cookie_deltas, compact_cookie_str, parse_cookie_header, serialize_cookie_map,
-    MAX_STORED_COOKIE_BYTES,
-};
 use super::types::{
-    canonicalize_zhudong_base_url, is_legacy_zhudong_host, mask_secret, quota_to_cny,
-    ZhudongSessionSnapshot, ZhudongUserProfile, AUTH_MODE_ACCESS_TOKEN, AUTH_MODE_API_KEY,
-    AUTH_MODE_WEB_SESSION, DEFAULT_BASE_URL, DEFAULT_QUOTA_PER_UNIT,
+    canonicalize_zhudong_base_url, is_legacy_zhudong_host, is_masked_api_key, is_personal_api_key,
+    mask_secret, normalize_api_key, ZhudongSessionSnapshot, ZhudongUserProfile, AUTH_MODE_API_KEY,
+    AUTH_MODE_LEGACY_PAT, AUTH_MODE_PASSWORD_JWT, AUTH_MODE_PERSONAL_API_KEY, DEFAULT_BASE_URL,
+    LEGACY_AUTH_MODE_ACCESS_TOKEN, LEGACY_AUTH_MODE_WEB_SESSION,
 };
 
 const SESSION_FILE: &str = "zhudong.json";
+const KEY_VAULT_FILE: &str = "zhudong-keys.vault";
+const VAULT_MASTER_KEY_BYTES: usize = 32;
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 const KEYCHAIN_SERVICE: &str = "zhudong-ai-manager";
 
-pub const SECRET_WEB_COOKIE: &str = "web_cookie";
-pub const SECRET_ACCESS_TOKEN: &str = "access_token";
+pub const SECRET_JWT_ACCESS_TOKEN: &str = "jwt_access_token";
+pub const SECRET_JWT_REFRESH_TOKEN: &str = "jwt_refresh_token";
+pub const SECRET_PERSONAL_API_KEY: &str = "personal_api_key";
 pub const SECRET_QUICK_API_KEY: &str = "quick_api_key";
+pub const SECRET_VAULT_MASTER_KEY: &str = "api_key_vault_master_key";
+
+/// v0.1.x 历史凭据键名（仅用于升级迁移读取与登出彻底清理）
+pub const LEGACY_SECRET_WEB_COOKIE: &str = "web_cookie";
+pub const LEGACY_SECRET_ACCESS_TOKEN: &str = "access_token";
+
+const ALL_AUTH_SECRET_KEYS: &[&str] = &[
+    SECRET_JWT_ACCESS_TOKEN,
+    SECRET_JWT_REFRESH_TOKEN,
+    SECRET_PERSONAL_API_KEY,
+    SECRET_QUICK_API_KEY,
+    LEGACY_SECRET_WEB_COOKIE,
+    LEGACY_SECRET_ACCESS_TOKEN,
+];
 
 /// 切换至诛冬线路前记录的本地原有配置还原目标（仅存 ID / 模型名 / 部署模式，绝不存明文密钥）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,12 +80,20 @@ pub enum PreZhudongRestoreTarget {
 struct PersistedSession {
     #[serde(default = "default_base_url")]
     base_url: String,
-    #[serde(default = "default_quota_per_unit")]
+    #[serde(default = "default_native_unit")]
     quota_per_unit: i64,
     #[serde(default)]
     auth_mode: Option<String>,
     #[serde(default)]
     user: Option<ZhudongUserProfile>,
+    #[serde(default)]
+    access_expires_at: Option<i64>,
+    #[serde(default)]
+    allow_api_key_write: bool,
+    #[serde(default)]
+    legacy_pat_deprecated: bool,
+    #[serde(default)]
+    personal_api_key_prefix: Option<String>,
     #[serde(default)]
     quick_api_key_masked: Option<String>,
     #[serde(default)]
@@ -92,6 +119,10 @@ impl std::fmt::Debug for PersistedSession {
             .field("quota_per_unit", &self.quota_per_unit)
             .field("auth_mode", &self.auth_mode)
             .field("user", &self.user)
+            .field("access_expires_at", &self.access_expires_at)
+            .field("allow_api_key_write", &self.allow_api_key_write)
+            .field("legacy_pat_deprecated", &self.legacy_pat_deprecated)
+            .field("personal_api_key_prefix", &self.personal_api_key_prefix)
             .field("quick_api_key_masked", &self.quick_api_key_masked)
             .field("quick_key_group", &self.quick_key_group)
             .field("quick_key_label", &self.quick_key_label)
@@ -103,12 +134,21 @@ impl std::fmt::Debug for PersistedSession {
     }
 }
 
+/// 加密落盘的本地 API Key 明文库结构（每项值为 `base64(nonce_12B || ciphertext || gcm_tag_16B)`）
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedKeyVault {
+    version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, String>,
+}
+
 fn default_base_url() -> String {
     DEFAULT_BASE_URL.to_string()
 }
 
-fn default_quota_per_unit() -> i64 {
-    DEFAULT_QUOTA_PER_UNIT
+fn default_native_unit() -> i64 {
+    1
 }
 
 fn default_true() -> bool {
@@ -119,9 +159,13 @@ impl Default for PersistedSession {
     fn default() -> Self {
         Self {
             base_url: default_base_url(),
-            quota_per_unit: default_quota_per_unit(),
+            quota_per_unit: default_native_unit(),
             auth_mode: None,
             user: None,
+            access_expires_at: None,
+            allow_api_key_write: false,
+            legacy_pat_deprecated: false,
+            personal_api_key_prefix: None,
             quick_api_key_masked: None,
             quick_key_group: None,
             quick_key_label: None,
@@ -136,8 +180,11 @@ impl Default for PersistedSession {
 /// 内存中组装好的认证凭据（仅在后端内部短生命周期传递，绝不序列化到前端）
 #[derive(Default, Clone)]
 pub struct StoredSecrets {
-    pub web_cookie: Option<String>,
-    pub access_token: Option<String>,
+    pub jwt_access_token: Option<String>,
+    pub jwt_refresh_token: Option<String>,
+    pub access_expires_at: Option<i64>,
+    pub personal_api_key: Option<String>,
+    pub legacy_access_token: Option<String>,
     pub quick_api_key: Option<String>,
 }
 
@@ -145,12 +192,21 @@ impl std::fmt::Debug for StoredSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredSecrets")
             .field(
-                "web_cookie",
-                &self.web_cookie.as_ref().map(|_| "[REDACTED]"),
+                "jwt_access_token",
+                &self.jwt_access_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
-                "access_token",
-                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+                "jwt_refresh_token",
+                &self.jwt_refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("access_expires_at", &self.access_expires_at)
+            .field(
+                "personal_api_key",
+                &self.personal_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "legacy_access_token",
+                &self.legacy_access_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "quick_api_key",
@@ -169,6 +225,7 @@ pub(crate) trait SecretBackend: Send + Sync {
 
 pub struct ZhudongStore {
     session_path: PathBuf,
+    vault_path: PathBuf,
     secrets: Option<Box<dyn SecretBackend>>,
     lock: Mutex<()>,
 }
@@ -182,18 +239,21 @@ impl ZhudongStore {
         session_path: PathBuf,
         secrets: Option<Box<dyn SecretBackend>>,
     ) -> Self {
+        let vault_path = session_path.with_file_name(KEY_VAULT_FILE);
         Self {
             session_path,
+            vault_path,
             secrets,
             lock: Mutex::new(()),
         }
     }
 
-    /// 读取当前会话快照（脱敏，可直接返回给前端）
+    /// 读取当前会话快照（脱敏，可直接返回给前端；自动兼容 v0.1.x 升级状态而不崩溃）
     pub fn snapshot(&self) -> ZhudongSessionSnapshot {
         let _guard = self.lock.lock_recover();
         let data = self.read_persisted().unwrap_or_default();
-        self.to_snapshot(&data)
+        let secrets = self.read_all_secrets_locked(&data).unwrap_or_default();
+        Self::to_snapshot_with_secrets(&data, &secrets)
     }
 
     /// 在单次持锁下原子读取 `(session_generation, snapshot, secrets)`，
@@ -205,11 +265,7 @@ impl ZhudongStore {
         let _guard = self.lock.lock_recover();
         let generation = session_generation.load(Ordering::SeqCst);
         let data = self.read_persisted().unwrap_or_default();
-        let secrets = StoredSecrets {
-            web_cookie: self.read_secret_locked(&data, SECRET_WEB_COOKIE)?,
-            access_token: self.read_secret_locked(&data, SECRET_ACCESS_TOKEN)?,
-            quick_api_key: self.read_secret_locked(&data, SECRET_QUICK_API_KEY)?,
-        };
+        let secrets = self.read_all_secrets_locked(&data)?;
         let snapshot = Self::to_snapshot_with_secrets(&data, &secrets);
         Ok((generation, snapshot, secrets))
     }
@@ -221,13 +277,13 @@ impl ZhudongStore {
         let unit = if data.quota_per_unit > 0 {
             data.quota_per_unit
         } else {
-            DEFAULT_QUOTA_PER_UNIT
+            1
         };
         (data.base_url, unit)
     }
 
     /// 若本地 `zhudong.json` 仍持久化着已退役的历史域名（如 `https://zzz.wbzai.cn`），
-    /// 原子迁移至现役 `DEFAULT_BASE_URL` 并剔除旧域名的 `cf_clearance` Cookie（保留 `new_api_refresh` / `session` 等）。
+    /// 原子迁移至现役 `DEFAULT_BASE_URL` 并清理 v0.1.x 废弃的网页 Cookie 凭据。
     pub fn migrate_legacy_base_url_if_needed(&self) -> bool {
         let _guard = self.lock.lock_recover();
         let Ok(Some(mut data)) = self.read_persisted_raw() else {
@@ -237,33 +293,28 @@ impl ZhudongStore {
             .ok()
             .and_then(|u| u.host_str().map(is_legacy_zhudong_host))
             .unwrap_or(false);
-        if !is_legacy {
-            return false;
+        let mut changed = false;
+        if is_legacy {
+            data.base_url = DEFAULT_BASE_URL.to_string();
+            changed = true;
         }
-        data.base_url = DEFAULT_BASE_URL.to_string();
-        if let Ok(Some(cookie)) = self.read_secret_locked(&data, SECRET_WEB_COOKIE) {
-            let (cleaned, changed) = strip_cf_clearance_cookie(&cookie);
-            if changed {
-                let res = if cleaned.trim().is_empty() {
-                    self.delete_secret_locked(&mut data, SECRET_WEB_COOKIE)
-                } else {
-                    self.write_secret_locked(&mut data, SECRET_WEB_COOKIE, &cleaned)
-                };
-                if let Err(err) = res {
-                    log::warn!("[ZhudongStore] 域名迁移时清理旧 cf_clearance Cookie 失败: {err}");
-                }
-            }
+        if data.auth_mode.as_deref() == Some(LEGACY_AUTH_MODE_WEB_SESSION) {
+            let _ = self.delete_secret_locked(&mut data, LEGACY_SECRET_WEB_COOKIE);
+            data.auth_mode = None;
+            data.user = None;
+            changed = true;
+        }
+        if !changed {
+            return false;
         }
         if let Err(err) = self.write_persisted(&data) {
-            log::warn!("[ZhudongStore] 域名迁移写回 zhudong.json 失败: {err}");
+            log::warn!("[ZhudongStore] 启动迁移写回 zhudong.json 失败: {err}");
             return false;
         }
-        true
+        is_legacy
     }
 
-    /// 更新缓存的站点 `quota_per_unit`（可选更新 `base_url`）；
-    /// 若 `quota_per_unit` 变更且已缓存用户画像，同步重算 `quota_cny` / `used_quota_cny`。
-    /// 当 `base_url` 或 `quota_per_unit` 实际发生变更且当前会话处于已登录状态时，返回最新快照供广播。
+    /// 更新缓存的站点配置（仅更新 `base_url` / `quota_per_unit`，绝不对原生余额做 500,000 重算）。
     pub fn update_site_meta(
         &self,
         base_url: Option<&str>,
@@ -281,17 +332,14 @@ impl ZhudongStore {
         }
         if quota_per_unit > 0 && quota_per_unit != data.quota_per_unit {
             data.quota_per_unit = quota_per_unit;
-            if let Some(ref mut u) = data.user {
-                u.quota_cny = quota_to_cny(u.quota, quota_per_unit);
-                u.used_quota_cny = quota_to_cny(u.used_quota, quota_per_unit);
-            }
             changed = true;
         }
         if !changed {
             return Ok(None);
         }
         self.write_persisted(&data)?;
-        let snapshot = self.to_snapshot(&data);
+        let secrets = self.read_all_secrets_locked(&data)?;
+        let snapshot = Self::to_snapshot_with_secrets(&data, &secrets);
         if snapshot.authenticated {
             Ok(Some(snapshot))
         } else {
@@ -299,223 +347,174 @@ impl ZhudongStore {
         }
     }
 
-    /// 保存网页 Cookie 会话（自动裁剪 Cookie 至 2400B、清理跨模式遗留凭据与快速 Key 元数据）
-    #[cfg(test)]
-    pub fn save_web_session(
-        &self,
-        base_url: &str,
-        quota_per_unit: i64,
-        cookie: &str,
-        access_token: Option<&str>,
-        user: ZhudongUserProfile,
-    ) -> Result<ZhudongSessionSnapshot> {
-        let _guard = self.lock.lock_recover();
-        self.save_web_session_locked(base_url, quota_per_unit, cookie, access_token, user)
-    }
-
-    /// 在持锁状态下校验轮询代际号后再保存网页会话，彻底消除与显式登录/登出的 TOCTOU 竞态。
-    /// 若代际号已变更则不写盘直接返回 `Ok(None)`；仅在写盘成功后原子递增会话代际号并返回新代际号。
+    /// 保存 Sub2API 原生账密 JWT 会话（原子落盘 `access_token` + `refresh_token` + `access_expires_at`），
+    /// 清理其他模式凭据；若切换为不同账号则同步清空旧账号本地 API Key 明文库。
     #[allow(clippy::too_many_arguments)]
-    pub fn save_web_session_if_current(
-        &self,
-        generation_counter: &AtomicU64,
-        expected_generation: u64,
-        session_generation: &AtomicU64,
-        base_url: &str,
-        quota_per_unit: i64,
-        cookie: &str,
-        access_token: Option<&str>,
-        user: ZhudongUserProfile,
-    ) -> Result<Option<(ZhudongSessionSnapshot, u64)>> {
-        let _guard = self.lock.lock_recover();
-        if generation_counter.load(Ordering::SeqCst) != expected_generation {
-            return Ok(None);
-        }
-        let snapshot =
-            self.save_web_session_locked(base_url, quota_per_unit, cookie, access_token, user)?;
-        let committed_generation = session_generation
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        Ok(Some((snapshot, committed_generation)))
-    }
-
-    fn save_web_session_locked(
+    pub fn save_password_jwt_session_with_commit(
         &self,
         base_url: &str,
-        quota_per_unit: i64,
-        cookie: &str,
-        access_token: Option<&str>,
+        access_token: &str,
+        refresh_token: &str,
+        access_expires_at: Option<i64>,
         user: ZhudongUserProfile,
+        on_commit: impl FnOnce(),
     ) -> Result<ZhudongSessionSnapshot> {
-        let compacted = compact_cookie_str(cookie, MAX_STORED_COOKIE_BYTES);
+        let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
-        self.write_secret_locked(&mut data, SECRET_WEB_COOKIE, &compacted)?;
-        self.delete_secret_locked(&mut data, SECRET_QUICK_API_KEY)?;
-        if let Some(token) = access_token.map(str::trim).filter(|t| !t.is_empty()) {
-            self.write_secret_locked(&mut data, SECRET_ACCESS_TOKEN, token)?;
-        } else {
-            self.delete_secret_locked(&mut data, SECRET_ACCESS_TOKEN)?;
+        let canonical_base = canonicalize_zhudong_base_url(base_url);
+        let switched_account = data
+            .user
+            .as_ref()
+            .is_some_and(|prev| prev.id > 0 && prev.id != user.id)
+            || (!data.base_url.is_empty() && data.base_url != canonical_base);
+        if switched_account {
+            self.clear_key_vault_locked(&mut data);
         }
-        data.base_url = canonicalize_zhudong_base_url(base_url);
-        if quota_per_unit > 0 {
-            data.quota_per_unit = quota_per_unit;
+
+        self.clear_all_auth_secrets_locked(&mut data)?;
+        self.write_secret_locked(&mut data, SECRET_JWT_ACCESS_TOKEN, access_token)?;
+        if !refresh_token.trim().is_empty() {
+            self.write_secret_locked(&mut data, SECRET_JWT_REFRESH_TOKEN, refresh_token)?;
         }
-        data.auth_mode = Some(AUTH_MODE_WEB_SESSION.to_string());
+
+        data.base_url = canonical_base;
+        data.quota_per_unit = 1;
+        data.auth_mode = Some(AUTH_MODE_PASSWORD_JWT.to_string());
         data.user = Some(user);
+        data.access_expires_at = access_expires_at;
+        data.allow_api_key_write = true;
+        data.legacy_pat_deprecated = false;
+        data.personal_api_key_prefix = None;
         data.quick_api_key_masked = None;
         data.quick_key_group = None;
         data.quick_key_label = None;
         data.last_synced_at = Some(chrono::Utc::now().timestamp());
         self.write_persisted(&data)?;
-        Ok(self.to_snapshot(&data))
+        on_commit();
+
+        let secrets = self.read_all_secrets_locked(&data)?;
+        Ok(Self::to_snapshot_with_secrets(&data, &secrets))
     }
 
-    /// 在持锁状态下基于 Keychain 当前最新 `SECRET_WEB_COOKIE` 原子合并 `Set-Cookie` 增量：
-    /// - 校验会话代际号与当前模式仍为 `web_session`，防止登出后旧请求回写复活 Cookie；
-    /// - 仅当 `allow_refresh_rotation == true`（经 `web_refresh_lock` 串行化的刷新接口）时允许修改/删除 `new_api_refresh`，
-    ///   普通接口绝不会用陈旧请求前的 `new_api_refresh` 覆盖已轮换的新刷新令牌。
-    pub fn merge_web_cookie_deltas(
+    /// 原子轮换持久化 JWT `access_token` 与 `refresh_token`（经单飞锁调用，严格校验会话代际号）。
+    pub fn update_jwt_tokens_if_current(
         &self,
         session_generation: &AtomicU64,
         expected_generation: u64,
-        deltas: &[(String, Option<String>)],
-        allow_refresh_rotation: bool,
-    ) -> Result<Option<String>> {
-        if deltas.is_empty() {
-            return Ok(None);
-        }
-        let _guard = self.lock.lock_recover();
-        if session_generation.load(Ordering::SeqCst) != expected_generation {
-            return Ok(None);
-        }
-        let mut data = self.read_persisted().unwrap_or_default();
-        if data.auth_mode.as_deref() != Some(AUTH_MODE_WEB_SESSION) {
-            return Ok(None);
-        }
-        let current = self
-            .read_secret_locked(&data, SECRET_WEB_COOKIE)?
-            .unwrap_or_default();
-        let Some(merged) = apply_cookie_deltas(&current, deltas, allow_refresh_rotation) else {
-            return Ok(None);
-        };
-        self.write_secret_locked(&mut data, SECRET_WEB_COOKIE, &merged)?;
-        self.write_persisted(&data)?;
-        Ok(Some(merged))
-    }
-
-    /// 仅刷新保存的网页 Cookie（当服务端返回新的 Set-Cookie 时经 2400B 裁剪后原地轮换）。
-    /// 在持锁状态下同时校验会话代际号与当前模式仍为 `web_session`，防止登出后旧请求回写复活 Cookie。
-    #[cfg(test)]
-    pub fn update_web_cookie(
-        &self,
-        session_generation: &AtomicU64,
-        expected_generation: u64,
-        cookie: &str,
+        access_token: &str,
+        refresh_token: &str,
+        access_expires_at: Option<i64>,
     ) -> Result<bool> {
         let _guard = self.lock.lock_recover();
         if session_generation.load(Ordering::SeqCst) != expected_generation {
             return Ok(false);
         }
         let mut data = self.read_persisted().unwrap_or_default();
-        if data.auth_mode.as_deref() != Some(AUTH_MODE_WEB_SESSION) {
+        if data.auth_mode.as_deref() != Some(AUTH_MODE_PASSWORD_JWT) {
             return Ok(false);
         }
-        let compacted = compact_cookie_str(cookie, MAX_STORED_COOKIE_BYTES);
-        self.write_secret_locked(&mut data, SECRET_WEB_COOKIE, &compacted)?;
+        self.write_secret_locked(&mut data, SECRET_JWT_ACCESS_TOKEN, access_token)?;
+        if !refresh_token.trim().is_empty() {
+            self.write_secret_locked(&mut data, SECRET_JWT_REFRESH_TOKEN, refresh_token)?;
+        }
+        data.access_expires_at = access_expires_at;
         self.write_persisted(&data)?;
         Ok(true)
     }
 
-    /// 保存 Access Token 登录会话（同步清理网页 Cookie 与快速 API Key 遗留），
-    /// 仅在落盘成功后于持锁状态下执行 `on_commit`（用于原子递增会话代际号并清空短期令牌缓存）。
-    pub fn save_access_token_session_with_commit(
+    /// 保存个人接口密钥（`uak_...`）长期会话，免疫 IP/UA 漂移；同步记录 `allow_api_key_write`。
+    pub fn save_personal_api_key_session_with_commit(
         &self,
         base_url: &str,
-        quota_per_unit: i64,
-        access_token: &str,
+        personal_api_key: &str,
+        allow_api_key_write: bool,
         user: ZhudongUserProfile,
         on_commit: impl FnOnce(),
     ) -> Result<ZhudongSessionSnapshot> {
         let _guard = self.lock.lock_recover();
-        let snapshot =
-            self.save_access_token_session_locked(base_url, quota_per_unit, access_token, user)?;
-        on_commit();
-        Ok(snapshot)
-    }
-
-    /// 保存 Access Token 登录会话（测试辅助入口）
-    #[cfg(test)]
-    pub fn save_access_token_session(
-        &self,
-        base_url: &str,
-        quota_per_unit: i64,
-        access_token: &str,
-        user: ZhudongUserProfile,
-    ) -> Result<ZhudongSessionSnapshot> {
-        self.save_access_token_session_with_commit(
-            base_url,
-            quota_per_unit,
-            access_token,
-            user,
-            || {},
-        )
-    }
-
-    /// 在持锁状态下校验会话代际号与当前模式仍为 `web_session` 后再提升为 Access Token 模式，
-    /// 仅在落盘成功后原子递增会话代际号，彻底消除并发刷新与登出/切号之间的 TOCTOU 竞态。
-    pub fn promote_access_token_session_if_current(
-        &self,
-        session_generation: &AtomicU64,
-        expected_generation: u64,
-        base_url: &str,
-        quota_per_unit: i64,
-        access_token: &str,
-        user: ZhudongUserProfile,
-    ) -> Result<Option<ZhudongSessionSnapshot>> {
-        let _guard = self.lock.lock_recover();
-        if session_generation.load(Ordering::SeqCst) != expected_generation {
-            return Ok(None);
-        }
-        let data = self.read_persisted().unwrap_or_default();
-        if data.auth_mode.as_deref() != Some(AUTH_MODE_WEB_SESSION) {
-            return Ok(None);
-        }
-        let snapshot =
-            self.save_access_token_session_locked(base_url, quota_per_unit, access_token, user)?;
-        session_generation.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(snapshot))
-    }
-
-    fn save_access_token_session_locked(
-        &self,
-        base_url: &str,
-        quota_per_unit: i64,
-        access_token: &str,
-        user: ZhudongUserProfile,
-    ) -> Result<ZhudongSessionSnapshot> {
         let mut data = self.read_persisted().unwrap_or_default();
-        self.delete_secret_locked(&mut data, SECRET_WEB_COOKIE)?;
-        self.delete_secret_locked(&mut data, SECRET_QUICK_API_KEY)?;
-        self.write_secret_locked(&mut data, SECRET_ACCESS_TOKEN, access_token)?;
-        data.base_url = canonicalize_zhudong_base_url(base_url);
-        if quota_per_unit > 0 {
-            data.quota_per_unit = quota_per_unit;
+        let canonical_base = canonicalize_zhudong_base_url(base_url);
+        let switched_account = data
+            .user
+            .as_ref()
+            .is_some_and(|prev| prev.id > 0 && prev.id != user.id)
+            || (!data.base_url.is_empty() && data.base_url != canonical_base);
+        if switched_account {
+            self.clear_key_vault_locked(&mut data);
         }
-        data.auth_mode = Some(AUTH_MODE_ACCESS_TOKEN.to_string());
+
+        self.clear_all_auth_secrets_locked(&mut data)?;
+        self.write_secret_locked(&mut data, SECRET_PERSONAL_API_KEY, personal_api_key)?;
+
+        data.base_url = canonical_base;
+        data.quota_per_unit = 1;
+        data.auth_mode = Some(AUTH_MODE_PERSONAL_API_KEY.to_string());
         data.user = Some(user);
+        data.access_expires_at = None;
+        data.allow_api_key_write = allow_api_key_write;
+        data.legacy_pat_deprecated = false;
+        data.personal_api_key_prefix = Some(mask_secret(personal_api_key));
         data.quick_api_key_masked = None;
         data.quick_key_group = None;
         data.quick_key_label = None;
         data.last_synced_at = Some(chrono::Utc::now().timestamp());
         self.write_persisted(&data)?;
-        Ok(self.to_snapshot(&data))
+        on_commit();
+
+        let secrets = self.read_all_secrets_locked(&data)?;
+        Ok(Self::to_snapshot_with_secrets(&data, &secrets))
     }
 
-    /// 保存免登极速 API Key 会话，仅在落盘成功后于持锁状态下执行 `on_commit`。
+    /// 兼容保存历史非 `uak_` PAT 会话（标记 `legacy_pat_deprecated = true`，仅用于测试升级兼容路径）
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_legacy_pat_session_with_commit(
+        &self,
+        base_url: &str,
+        access_token: &str,
+        quota_per_unit: i64,
+        user: ZhudongUserProfile,
+        deprecated: bool,
+        on_commit: impl FnOnce(),
+    ) -> Result<ZhudongSessionSnapshot> {
+        let _guard = self.lock.lock_recover();
+        let mut data = self.read_persisted().unwrap_or_default();
+        let canonical_base = canonicalize_zhudong_base_url(base_url);
+        let switched_account = data
+            .user
+            .as_ref()
+            .is_some_and(|prev| prev.id > 0 && prev.id != user.id)
+            || (!data.base_url.is_empty() && data.base_url != canonical_base);
+        if switched_account {
+            self.clear_key_vault_locked(&mut data);
+        }
+
+        self.clear_all_auth_secrets_locked(&mut data)?;
+        self.write_secret_locked(&mut data, LEGACY_SECRET_ACCESS_TOKEN, access_token)?;
+
+        data.base_url = canonical_base;
+        data.quota_per_unit = quota_per_unit.max(1);
+        data.auth_mode = Some(AUTH_MODE_LEGACY_PAT.to_string());
+        data.user = Some(user);
+        data.access_expires_at = None;
+        data.allow_api_key_write = false;
+        data.legacy_pat_deprecated = deprecated;
+        data.personal_api_key_prefix = None;
+        data.quick_api_key_masked = None;
+        data.quick_key_group = None;
+        data.quick_key_label = None;
+        data.last_synced_at = Some(chrono::Utc::now().timestamp());
+        self.write_persisted(&data)?;
+        on_commit();
+
+        let secrets = self.read_all_secrets_locked(&data)?;
+        Ok(Self::to_snapshot_with_secrets(&data, &secrets))
+    }
+
+    /// 保存免登极速 `sk-` API Key 会话，仅在落盘成功后于持锁状态下执行 `on_commit`。
     pub fn save_api_key_session_with_commit(
         &self,
         base_url: &str,
-        quota_per_unit: i64,
         api_key: &str,
         group: Option<String>,
         label: Option<String>,
@@ -523,83 +522,88 @@ impl ZhudongStore {
     ) -> Result<ZhudongSessionSnapshot> {
         let _guard = self.lock.lock_recover();
         let mut data = self.read_persisted().unwrap_or_default();
-        self.delete_secret_locked(&mut data, SECRET_WEB_COOKIE)?;
-        self.delete_secret_locked(&mut data, SECRET_ACCESS_TOKEN)?;
+        self.clear_key_vault_locked(&mut data);
+        self.clear_all_auth_secrets_locked(&mut data)?;
         self.write_secret_locked(&mut data, SECRET_QUICK_API_KEY, api_key)?;
+
         data.base_url = canonicalize_zhudong_base_url(base_url);
-        if quota_per_unit > 0 {
-            data.quota_per_unit = quota_per_unit;
-        }
+        data.quota_per_unit = 1;
         data.auth_mode = Some(AUTH_MODE_API_KEY.to_string());
         data.user = None;
+        data.access_expires_at = None;
+        data.allow_api_key_write = false;
+        data.legacy_pat_deprecated = false;
+        data.personal_api_key_prefix = None;
         data.quick_api_key_masked = Some(mask_secret(api_key));
         data.quick_key_group = group.filter(|s| !s.trim().is_empty());
         data.quick_key_label = label.filter(|s| !s.trim().is_empty());
         data.last_synced_at = Some(chrono::Utc::now().timestamp());
         self.write_persisted(&data)?;
         on_commit();
-        Ok(self.to_snapshot(&data))
+
+        let secrets = self.read_all_secrets_locked(&data)?;
+        Ok(Self::to_snapshot_with_secrets(&data, &secrets))
     }
 
-    /// 保存免登极速 API Key 会话（测试辅助入口）
-    #[cfg(test)]
-    pub fn save_api_key_session(
-        &self,
-        base_url: &str,
-        quota_per_unit: i64,
-        api_key: &str,
-        group: Option<String>,
-        label: Option<String>,
-    ) -> Result<ZhudongSessionSnapshot> {
-        self.save_api_key_session_with_commit(
-            base_url,
-            quota_per_unit,
-            api_key,
-            group,
-            label,
-            || {},
-        )
-    }
-
-    /// 在持锁状态下校验会话代际号与当前模式匹配后再更新缓存的用户画像与同步时间戳，
-    /// 防止过期刷新覆盖登出、API Key 模式或其他认证模式。
+    /// 在持锁状态下校验会话代际号与当前模式匹配后再更新缓存的用户画像与同步时间戳。
+    #[allow(clippy::too_many_arguments)]
     pub fn update_user_profile_if_current(
         &self,
         session_generation: &AtomicU64,
         expected_generation: u64,
         expected_auth_mode: &str,
         user: ZhudongUserProfile,
-        quota_per_unit: Option<i64>,
+        allow_api_key_write: Option<bool>,
+        legacy_pat_deprecated: Option<bool>,
     ) -> Result<Option<ZhudongSessionSnapshot>> {
         let _guard = self.lock.lock_recover();
         if session_generation.load(Ordering::SeqCst) != expected_generation {
             return Ok(None);
         }
-        if expected_auth_mode != AUTH_MODE_WEB_SESSION
-            && expected_auth_mode != AUTH_MODE_ACCESS_TOKEN
-        {
+        let mut data = self.read_persisted().unwrap_or_default();
+        let secrets = self.read_all_secrets_locked(&data)?;
+        let current_mode = Self::resolve_effective_auth_mode(&data, &secrets);
+        if current_mode.as_deref() != Some(expected_auth_mode) {
+            return Ok(None);
+        }
+        data.auth_mode = Some(expected_auth_mode.to_string());
+        data.user = Some(user);
+        if let Some(allow) = allow_api_key_write {
+            data.allow_api_key_write = allow;
+        }
+        if let Some(deprecated) = legacy_pat_deprecated {
+            data.legacy_pat_deprecated = deprecated;
+        }
+        data.last_synced_at = Some(chrono::Utc::now().timestamp());
+        self.write_persisted(&data)?;
+        Ok(Some(Self::to_snapshot_with_secrets(&data, &secrets)))
+    }
+
+    /// 检测到响应头 `X-Zhudong-Legacy-PAT-Deprecated: true` 时在当前代际内打标并返回最新快照供前端展示升级横幅。
+    pub fn mark_legacy_pat_deprecated_if_current(
+        &self,
+        session_generation: &AtomicU64,
+        expected_generation: u64,
+    ) -> Result<Option<ZhudongSessionSnapshot>> {
+        let _guard = self.lock.lock_recover();
+        if session_generation.load(Ordering::SeqCst) != expected_generation {
             return Ok(None);
         }
         let mut data = self.read_persisted().unwrap_or_default();
-        if data.auth_mode.as_deref() != Some(expected_auth_mode) {
+        if data.legacy_pat_deprecated {
             return Ok(None);
         }
-        if let Some(unit) = quota_per_unit.filter(|&u| u > 0) {
-            data.quota_per_unit = unit;
-        }
-        data.user = Some(user);
-        data.last_synced_at = Some(chrono::Utc::now().timestamp());
+        data.legacy_pat_deprecated = true;
         self.write_persisted(&data)?;
-        Ok(Some(self.to_snapshot(&data)))
+        let secrets = self.read_all_secrets_locked(&data)?;
+        Ok(Some(Self::to_snapshot_with_secrets(&data, &secrets)))
     }
 
-    /// 在持锁状态下校验会话代际号与当前为 `api_key` 模式后再更新同步时间戳及可选的校正分组（免登 API Key 探测后）。
-    /// 若代际号已变更或当前不处于 API Key 模式，则不写盘直接返回 `Ok(None)`。
+    /// 在持锁状态下校验会话代际号与当前为 `api_key` 模式后再更新同步时间戳及校正分组。
     pub fn touch_last_synced_if_current(
         &self,
         session_generation: &AtomicU64,
         expected_generation: u64,
-        quota_per_unit: Option<i64>,
         updated_quick_group: Option<String>,
     ) -> Result<Option<ZhudongSessionSnapshot>> {
         let _guard = self.lock.lock_recover();
@@ -610,9 +614,6 @@ impl ZhudongStore {
         if data.auth_mode.as_deref() != Some(AUTH_MODE_API_KEY) {
             return Ok(None);
         }
-        if let Some(unit) = quota_per_unit.filter(|&u| u > 0) {
-            data.quota_per_unit = unit;
-        }
         if let Some(group) = updated_quick_group
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty())
@@ -621,41 +622,60 @@ impl ZhudongStore {
         }
         data.last_synced_at = Some(chrono::Utc::now().timestamp());
         self.write_persisted(&data)?;
-        Ok(Some(self.to_snapshot(&data)))
+        let secrets = self.read_all_secrets_locked(&data)?;
+        Ok(Some(Self::to_snapshot_with_secrets(&data, &secrets)))
     }
 
     /// 读取全部可用凭据（供后端 HTTP 客户端鉴权使用）
     pub fn load_secrets(&self) -> Result<StoredSecrets> {
         let _guard = self.lock.lock_recover();
         let data = self.read_persisted().unwrap_or_default();
-        Ok(StoredSecrets {
-            web_cookie: self.read_secret_locked(&data, SECRET_WEB_COOKIE)?,
-            access_token: self.read_secret_locked(&data, SECRET_ACCESS_TOKEN)?,
-            quick_api_key: self.read_secret_locked(&data, SECRET_QUICK_API_KEY)?,
-        })
+        self.read_all_secrets_locked(&data)
     }
 
-    /// 登出：彻底清空 OS 凭据管理器中的全部诛冬凭据与本地会话状态，并将站点地址重置为默认值；
-    /// 仅在落盘成功后于持锁状态下执行 `on_commit`。
-    /// 有意保留 `pre_zhudong_restore`，确保用户登出后仍能安全还原接入诛冬前的原有本地配置。
+    /// 登出：彻底清空 OS 凭据管理器中的全部诛冬凭据、本地加密 API Key 明文库与本地会话状态，
+    /// 并将站点地址重置为默认值；有意保留 `pre_zhudong_restore`。
     pub fn clear_session_with_commit(
         &self,
         on_commit: impl FnOnce(),
     ) -> Result<ZhudongSessionSnapshot> {
         let _guard = self.lock.lock_recover();
+        let snapshot = self.clear_session_locked()?;
+        on_commit();
+        Ok(snapshot)
+    }
+
+    /// 仅在会话代际仍为 `expected_generation` 时清空失效会话（用于 401 刷新失败/吊销），
+    /// 防止竞态清空用户刚重新登录的新会话。
+    pub fn clear_session_if_generation(
+        &self,
+        session_generation: &AtomicU64,
+        expected_generation: u64,
+        on_commit: impl FnOnce(),
+    ) -> Result<Option<ZhudongSessionSnapshot>> {
+        let _guard = self.lock.lock_recover();
+        if session_generation.load(Ordering::SeqCst) != expected_generation {
+            return Ok(None);
+        }
+        let snapshot = self.clear_session_locked()?;
+        on_commit();
+        Ok(Some(snapshot))
+    }
+
+    fn clear_session_locked(&self) -> Result<ZhudongSessionSnapshot> {
         let mut data = self.read_persisted().unwrap_or_default();
-        let mut first_err: Option<anyhow::Error> = None;
-        for key in [SECRET_WEB_COOKIE, SECRET_ACCESS_TOKEN, SECRET_QUICK_API_KEY] {
-            if let Err(err) = self.delete_secret_locked(&mut data, key) {
-                log::warn!("[ZhudongStore] 清除凭据 {key} 失败: {err}");
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
+        self.clear_key_vault_locked(&mut data);
+        if let Err(err) = self.clear_all_auth_secrets_locked(&mut data) {
+            log::warn!("[ZhudongStore] 登出时存在非致命凭据清理告警: {err}");
         }
         data.base_url = DEFAULT_BASE_URL.to_string();
+        data.quota_per_unit = 1;
         data.auth_mode = None;
         data.user = None;
+        data.access_expires_at = None;
+        data.allow_api_key_write = false;
+        data.legacy_pat_deprecated = false;
+        data.personal_api_key_prefix = None;
         data.quick_api_key_masked = None;
         data.quick_key_group = None;
         data.quick_key_label = None;
@@ -663,18 +683,131 @@ impl ZhudongStore {
         data.fallback_secrets.clear();
         // 注意：绝不清空 data.pre_zhudong_restore
         self.write_persisted(&data)?;
-        on_commit();
-        if let Some(err) = first_err {
-            log::warn!("[ZhudongStore] 登出时存在非致命凭据清理告警: {err}");
-        }
-        Ok(self.to_snapshot(&data))
+        Ok(Self::build_snapshot(&data, None, false))
     }
 
-    /// 登出（测试辅助入口）
-    #[cfg(test)]
-    pub fn clear_session(&self) -> Result<ZhudongSessionSnapshot> {
-        self.clear_session_with_commit(|| {})
+    // ========================================================================
+    // 本地加密明文 API Key 库（按 (base_url, key_id) 索引，AES-256-GCM 加密落盘）
+    // ========================================================================
+
+    /// 将创建、轮换或用户手动补录的明文 `sk-...` 加密写入本地密钥库。
+    pub fn save_local_api_key_secret(
+        &self,
+        base_url: &str,
+        key_id: i64,
+        raw_api_key: &str,
+    ) -> Result<()> {
+        if key_id <= 0 {
+            return Err(anyhow!("无效的密钥 ID"));
+        }
+        let normalized = normalize_api_key(raw_api_key);
+        if normalized.is_empty() {
+            return Err(anyhow!("API Key 不能为空"));
+        }
+        if is_masked_api_key(&normalized) {
+            return Err(anyhow!("检测到脱敏打码密钥，拒绝写入本地明文库"));
+        }
+
+        let _guard = self.lock.lock_recover();
+        let mut data = self.read_persisted().unwrap_or_default();
+        let master_key = self.load_or_create_vault_master_key_locked(&mut data)?;
+        let entry_key = vault_entry_key(base_url, key_id);
+        let sealed = encrypt_vault_value(&master_key, &entry_key, &normalized)?;
+
+        let mut vault = self
+            .read_vault_file_locked()
+            .unwrap_or_else(|_| EncryptedKeyVault {
+                version: 1,
+                entries: BTreeMap::new(),
+            });
+        vault.version = 1;
+        vault.entries.insert(entry_key, sealed);
+        self.write_vault_file_locked(&vault)?;
+        Ok(())
     }
+
+    /// 按 `(base_url, key_id)` 读取解密后的本地托管明文 `sk-...`；不存在或不可解密时返回 `Ok(None)`。
+    pub fn get_local_api_key_secret(&self, base_url: &str, key_id: i64) -> Result<Option<String>> {
+        if key_id <= 0 {
+            return Ok(None);
+        }
+        let _guard = self.lock.lock_recover();
+        let data = self.read_persisted().unwrap_or_default();
+        let Some(master_key) = self.read_vault_master_key_locked(&data)? else {
+            return Ok(None);
+        };
+        let vault = match self.read_vault_file_locked() {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let entry_key = vault_entry_key(base_url, key_id);
+        let Some(sealed) = vault.entries.get(&entry_key) else {
+            return Ok(None);
+        };
+        match decrypt_vault_value(&master_key, &entry_key, sealed) {
+            Ok(plain) if !plain.trim().is_empty() && !is_masked_api_key(&plain) => Ok(Some(plain)),
+            Ok(_) => Ok(None),
+            Err(err) => {
+                log::warn!("[ZhudongStore] 解密本地 API Key 失败 (key_id={key_id}): {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// 单次持锁批量读取指定 `base_url` 下全部本地托管的明文 `sk-...` 映射（供列表接口高效回填）。
+    pub fn get_local_api_key_secrets_map(&self, base_url: &str) -> Result<BTreeMap<i64, String>> {
+        let _guard = self.lock.lock_recover();
+        let data = self.read_persisted().unwrap_or_default();
+        let Some(master_key) = self.read_vault_master_key_locked(&data)? else {
+            return Ok(BTreeMap::new());
+        };
+        let vault = match self.read_vault_file_locked() {
+            Ok(v) => v,
+            Err(_) => return Ok(BTreeMap::new()),
+        };
+        let prefix = vault_base_prefix(base_url);
+        let mut out = BTreeMap::new();
+        for (entry_key, sealed) in &vault.entries {
+            let Some(id_str) = entry_key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(key_id) = id_str.parse::<i64>() else {
+                continue;
+            };
+            if key_id <= 0 {
+                continue;
+            }
+            if let Ok(plain) = decrypt_vault_value(&master_key, entry_key, sealed) {
+                if !plain.trim().is_empty() && !is_masked_api_key(&plain) {
+                    out.insert(key_id, plain);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 删除指定 `(base_url, key_id)` 的本地缓存明文（不影响远端密钥）
+    pub fn delete_local_api_key_secret(&self, base_url: &str, key_id: i64) -> Result<bool> {
+        if key_id <= 0 {
+            return Ok(false);
+        }
+        let _guard = self.lock.lock_recover();
+        let mut vault = match self.read_vault_file_locked() {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        };
+        let entry_key = vault_entry_key(base_url, key_id);
+        if vault.entries.remove(&entry_key).is_some() {
+            self.write_vault_file_locked(&vault)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    // ========================================================================
+    // 应用原有配置还原目标（与 bridge.rs 100% 兼容）
+    // ========================================================================
 
     /// 读取指定应用在接入诛冬前记录的还原目标
     pub fn get_pre_zhudong_restore(&self, app: &str) -> Option<PreZhudongRestoreTarget> {
@@ -709,53 +842,102 @@ impl ZhudongStore {
         Ok(())
     }
 
-    fn to_snapshot(&self, data: &PersistedSession) -> ZhudongSessionSnapshot {
-        let has_secret = |key: &str| {
-            self.read_secret_locked(data, key)
-                .ok()
-                .flatten()
-                .is_some_and(|v| !v.trim().is_empty())
-        };
-        let authenticated = match data.auth_mode.as_deref() {
-            Some(AUTH_MODE_WEB_SESSION) => {
-                has_secret(SECRET_WEB_COOKIE) || has_secret(SECRET_ACCESS_TOKEN)
+    // ========================================================================
+    // 内部实现细节
+    // ========================================================================
+
+    fn read_all_secrets_locked(&self, data: &PersistedSession) -> Result<StoredSecrets> {
+        let jwt_access_token = self.read_secret_locked(data, SECRET_JWT_ACCESS_TOKEN)?;
+        let jwt_refresh_token = self.read_secret_locked(data, SECRET_JWT_REFRESH_TOKEN)?;
+        let mut personal_api_key = self.read_secret_locked(data, SECRET_PERSONAL_API_KEY)?;
+        let legacy_access_token = self.read_secret_locked(data, LEGACY_SECRET_ACCESS_TOKEN)?;
+        let quick_api_key = self.read_secret_locked(data, SECRET_QUICK_API_KEY)?;
+
+        // 平滑升级：若历史 `access_token` 已是 `uak_` 格式，直接无缝识别为 `personal_api_key`
+        if personal_api_key.is_none() {
+            if let Some(ref legacy) = legacy_access_token {
+                if is_personal_api_key(legacy) {
+                    personal_api_key = Some(legacy.clone());
+                }
             }
-            Some(AUTH_MODE_ACCESS_TOKEN) => has_secret(SECRET_ACCESS_TOKEN),
-            Some(AUTH_MODE_API_KEY) => has_secret(SECRET_QUICK_API_KEY),
-            _ => false,
-        };
-        Self::build_snapshot(data, authenticated)
+        }
+
+        Ok(StoredSecrets {
+            jwt_access_token,
+            jwt_refresh_token,
+            access_expires_at: data.access_expires_at,
+            personal_api_key,
+            legacy_access_token,
+            quick_api_key,
+        })
+    }
+
+    fn resolve_effective_auth_mode(
+        data: &PersistedSession,
+        secrets: &StoredSecrets,
+    ) -> Option<String> {
+        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|v| !v.trim().is_empty());
+        match data.auth_mode.as_deref() {
+            Some(AUTH_MODE_PASSWORD_JWT) => {
+                if non_empty(&secrets.jwt_access_token) || non_empty(&secrets.jwt_refresh_token) {
+                    Some(AUTH_MODE_PASSWORD_JWT.to_string())
+                } else {
+                    None
+                }
+            }
+            Some(AUTH_MODE_PERSONAL_API_KEY) => {
+                non_empty(&secrets.personal_api_key).then(|| AUTH_MODE_PERSONAL_API_KEY.to_string())
+            }
+            Some(AUTH_MODE_API_KEY) => {
+                non_empty(&secrets.quick_api_key).then(|| AUTH_MODE_API_KEY.to_string())
+            }
+            Some(AUTH_MODE_LEGACY_PAT) | Some(LEGACY_AUTH_MODE_ACCESS_TOKEN) => {
+                if non_empty(&secrets.personal_api_key) {
+                    Some(AUTH_MODE_PERSONAL_API_KEY.to_string())
+                } else if non_empty(&secrets.legacy_access_token) {
+                    Some(AUTH_MODE_LEGACY_PAT.to_string())
+                } else {
+                    None
+                }
+            }
+            // 旧版 new-api Cookie 登录态（`web_session`）无法复用至 Sub2API，平滑退回未登录态
+            Some(LEGACY_AUTH_MODE_WEB_SESSION) | None => None,
+            _ => None,
+        }
     }
 
     fn to_snapshot_with_secrets(
         data: &PersistedSession,
         secrets: &StoredSecrets,
     ) -> ZhudongSessionSnapshot {
-        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|v| !v.trim().is_empty());
-        let authenticated = match data.auth_mode.as_deref() {
-            Some(AUTH_MODE_WEB_SESSION) => {
-                non_empty(&secrets.web_cookie) || non_empty(&secrets.access_token)
-            }
-            Some(AUTH_MODE_ACCESS_TOKEN) => non_empty(&secrets.access_token),
-            Some(AUTH_MODE_API_KEY) => non_empty(&secrets.quick_api_key),
-            _ => false,
-        };
-        Self::build_snapshot(data, authenticated)
+        let effective_mode = Self::resolve_effective_auth_mode(data, secrets);
+        let authenticated = effective_mode.is_some();
+        Self::build_snapshot(data, effective_mode, authenticated)
     }
 
-    fn build_snapshot(data: &PersistedSession, authenticated: bool) -> ZhudongSessionSnapshot {
+    fn build_snapshot(
+        data: &PersistedSession,
+        effective_mode: Option<String>,
+        authenticated: bool,
+    ) -> ZhudongSessionSnapshot {
+        let is_legacy_pat = effective_mode.as_deref() == Some(AUTH_MODE_LEGACY_PAT);
+        let allow_write = if !authenticated {
+            false
+        } else if effective_mode.as_deref() == Some(AUTH_MODE_PASSWORD_JWT) {
+            true
+        } else if effective_mode.as_deref() == Some(AUTH_MODE_PERSONAL_API_KEY) {
+            data.allow_api_key_write
+        } else {
+            false
+        };
         ZhudongSessionSnapshot {
             authenticated,
-            auth_mode: if authenticated {
-                data.auth_mode.clone()
-            } else {
-                None
-            },
+            auth_mode: if authenticated { effective_mode } else { None },
             base_url: data.base_url.clone(),
             quota_per_unit: if data.quota_per_unit > 0 {
                 data.quota_per_unit
             } else {
-                DEFAULT_QUOTA_PER_UNIT
+                1
             },
             user: if authenticated {
                 data.user.clone()
@@ -779,7 +961,92 @@ impl ZhudongStore {
             },
             last_synced_at: data.last_synced_at,
             auto_sync_enabled: data.auto_sync_enabled,
+            allow_api_key_write: allow_write,
+            legacy_pat_deprecated: authenticated && (data.legacy_pat_deprecated || is_legacy_pat),
+            personal_api_key_prefix: if authenticated {
+                data.personal_api_key_prefix.clone()
+            } else {
+                None
+            },
         }
+    }
+
+    fn clear_all_auth_secrets_locked(&self, data: &mut PersistedSession) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        for key in ALL_AUTH_SECRET_KEYS {
+            if let Err(err) = self.delete_secret_locked(data, key) {
+                log::warn!("[ZhudongStore] 清除凭据 {key} 失败: {err}");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn clear_key_vault_locked(&self, data: &mut PersistedSession) {
+        if self.vault_path.exists() {
+            if let Err(err) = std::fs::remove_file(&self.vault_path) {
+                log::warn!("[ZhudongStore] 清理本地加密 API Key vault 文件失败: {err}");
+            }
+        }
+        if let Err(err) = self.delete_secret_locked(data, SECRET_VAULT_MASTER_KEY) {
+            log::warn!("[ZhudongStore] 清理本地加密密钥库主密钥失败: {err}");
+        }
+    }
+
+    fn read_vault_master_key_locked(&self, data: &PersistedSession) -> Result<Option<[u8; 32]>> {
+        let Some(encoded) = self.read_secret_locked(data, SECRET_VAULT_MASTER_KEY)? else {
+            return Ok(None);
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|e| anyhow!("解码本地密钥库主密钥失败: {e}"))?;
+        if bytes.len() != VAULT_MASTER_KEY_BYTES {
+            return Err(anyhow!("本地密钥库主密钥长度无效"));
+        }
+        let mut key = [0u8; VAULT_MASTER_KEY_BYTES];
+        key.copy_from_slice(&bytes);
+        Ok(Some(key))
+    }
+
+    fn load_or_create_vault_master_key_locked(
+        &self,
+        data: &mut PersistedSession,
+    ) -> Result<[u8; 32]> {
+        if let Ok(Some(existing)) = self.read_vault_master_key_locked(data) {
+            return Ok(existing);
+        }
+        let mut key = [0u8; VAULT_MASTER_KEY_BYTES];
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| anyhow!("生成本地密钥库随机主密钥失败"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        self.write_secret_locked(data, SECRET_VAULT_MASTER_KEY, &encoded)?;
+        // 若在无 OS 钥匙串环境下写入了 fallback_secrets，必须同步落盘 zhudong.json
+        if self.secrets.is_none() {
+            self.write_persisted(data)?;
+        }
+        Ok(key)
+    }
+
+    fn read_vault_file_locked(&self) -> Result<EncryptedKeyVault> {
+        let text = std::fs::read_to_string(&self.vault_path)?;
+        serde_json::from_str(&text).map_err(|e| anyhow!("解析本地密钥库失败: {e}"))
+    }
+
+    fn write_vault_file_locked(&self, vault: &EncryptedKeyVault) -> Result<()> {
+        if let Some(dir) = self.vault_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string_pretty(vault)?;
+        crate::config::atomic_write_private(&self.vault_path, text.as_bytes())
+            .map_err(|e| anyhow!("写入本地加密密钥库失败: {e}"))?;
+        Ok(())
     }
 
     fn read_secret_locked(&self, data: &PersistedSession, key: &str) -> Result<Option<String>> {
@@ -856,20 +1123,56 @@ impl ZhudongStore {
     }
 }
 
-fn strip_cf_clearance_cookie(cookie: &str) -> (String, bool) {
-    let mut map = parse_cookie_header(cookie);
-    let keys_to_remove: Vec<String> = map
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("cf_clearance"))
-        .cloned()
-        .collect();
-    if keys_to_remove.is_empty() {
-        return (cookie.to_string(), false);
+fn vault_base_prefix(base_url: &str) -> String {
+    let canonical = canonicalize_zhudong_base_url(base_url).to_ascii_lowercase();
+    let root = if canonical.is_empty() {
+        DEFAULT_BASE_URL.to_ascii_lowercase()
+    } else {
+        canonical
+    };
+    format!("{root}#")
+}
+
+fn vault_entry_key(base_url: &str, key_id: i64) -> String {
+    format!("{}{key_id}", vault_base_prefix(base_url))
+}
+
+fn encrypt_vault_value(master_key: &[u8; 32], aad: &str, plaintext: &str) -> Result<String> {
+    let unbound = UnboundKey::new(&AES_256_GCM, master_key)
+        .map_err(|_| anyhow!("初始化 AES-256-GCM 加密密钥失败"))?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow!("生成加密随机 Nonce 失败"))?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = plaintext.as_bytes().to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::from(aad.as_bytes()), &mut in_out)
+        .map_err(|_| anyhow!("加密本地 API Key 失败"))?;
+    let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&in_out);
+    Ok(base64::engine::general_purpose::STANDARD.encode(combined))
+}
+
+fn decrypt_vault_value(master_key: &[u8; 32], aad: &str, encoded: &str) -> Result<String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| anyhow!("解码本地密钥密文失败: {e}"))?;
+    if raw.len() <= NONCE_LEN {
+        return Err(anyhow!("本地密钥密文长度异常"));
     }
-    for key in keys_to_remove {
-        map.remove(&key);
-    }
-    (serialize_cookie_map(&map), true)
+    let (nonce_slice, cipher_slice) = raw.split_at(NONCE_LEN);
+    let unbound = UnboundKey::new(&AES_256_GCM, master_key)
+        .map_err(|_| anyhow!("初始化 AES-256-GCM 解密密钥失败"))?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::try_assume_unique_for_key(nonce_slice)
+        .map_err(|_| anyhow!("本地密钥 Nonce 长度无效"))?;
+    let mut buf = cipher_slice.to_vec();
+    let plain = key
+        .open_in_place(nonce, Aad::from(aad.as_bytes()), &mut buf)
+        .map_err(|_| anyhow!("解密本地 API Key 失败（密钥不匹配或密文被篡改）"))?;
+    String::from_utf8(plain.to_vec()).map_err(|e| anyhow!("本地密钥 UTF-8 解码失败: {e}"))
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -911,7 +1214,7 @@ impl SecretBackend for SystemKeychain {
     }
 }
 
-/// macOS Keychain：经 `/usr/bin/security` 存取，Cookie/Token 经 Base64 编码避开引号与分号转义问题。
+/// macOS Keychain：经 `/usr/bin/security` 存取，Token 经 Base64 编码避开引号与分号转义问题。
 #[cfg(target_os = "macos")]
 mod macos {
     use std::io::Write;
@@ -1118,834 +1421,257 @@ mod tests {
         }
     }
 
-    fn sample_user() -> ZhudongUserProfile {
+    fn sample_user(id: i64) -> ZhudongUserProfile {
         ZhudongUserProfile {
-            id: 7,
-            username: "tester".into(),
-            display_name: "测试用户".into(),
-            email: "tester@example.com".into(),
+            id,
+            username: format!("user_{id}"),
+            display_name: format!("测试用户{id}"),
+            email: format!("user{id}@example.com"),
+            role: "user".into(),
             group: "default".into(),
-            quota: 1_500_000,
-            used_quota: 500_000,
-            quota_cny: 3.0,
-            used_quota_cny: 1.0,
+            allowed_groups: vec![1, 2, 7],
+            balance: 88.5,
+            total_recharged: 200.0,
+            concurrency: 100,
+            quota: 0,
+            used_quota: 0,
+            quota_cny: 88.5,
+            used_quota_cny: 111.5,
             request_count: 12,
-            aff_code: "ABCD".into(),
+            aff_code: String::new(),
             status: 1,
+            status_text: "active".into(),
+            created_at: None,
+            updated_at: None,
         }
     }
 
     #[test]
-    fn keychain_store_never_writes_plaintext_secrets_to_json() {
+    fn password_jwt_session_and_refresh_rotation_never_leak_plaintext_to_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem.clone())));
+        let session_gen = AtomicU64::new(1);
+
+        let snap = store
+            .save_password_jwt_session_with_commit(
+                DEFAULT_BASE_URL,
+                "jwt-access-secret-1",
+                "jwt-refresh-secret-1",
+                Some(1_800_000_000),
+                sample_user(7),
+                || {
+                    session_gen.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        assert!(snap.authenticated);
+        assert_eq!(snap.auth_mode.as_deref(), Some(AUTH_MODE_PASSWORD_JWT));
+        assert!(snap.allow_api_key_write);
+        assert!(!snap.legacy_pat_deprecated);
+
+        let raw_json = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_json.contains("jwt-access-secret-1"));
+        assert!(!raw_json.contains("jwt-refresh-secret-1"));
+
+        // Stale generation cannot rotate tokens
+        assert!(!store
+            .update_jwt_tokens_if_current(
+                &session_gen,
+                1,
+                "jwt-access-stale",
+                "jwt-refresh-stale",
+                Some(1_800_000_500),
+            )
+            .unwrap());
+
+        // Matching generation atomically rotates access & refresh tokens
+        assert!(store
+            .update_jwt_tokens_if_current(
+                &session_gen,
+                2,
+                "jwt-access-secret-2",
+                "jwt-refresh-secret-2",
+                Some(1_800_003_600),
+            )
+            .unwrap());
+        let secrets = store.load_secrets().unwrap();
+        assert_eq!(
+            secrets.jwt_access_token.as_deref(),
+            Some("jwt-access-secret-2")
+        );
+        assert_eq!(
+            secrets.jwt_refresh_token.as_deref(),
+            Some("jwt-refresh-secret-2")
+        );
+        assert_eq!(secrets.access_expires_at, Some(1_800_003_600));
+    }
+
+    #[test]
+    fn encrypted_api_key_vault_stores_ciphertext_on_disk_and_clears_on_logout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSION_FILE);
         let mem = MemorySecrets::default();
         let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem.clone())));
 
-        let snap = store
-            .save_web_session(
+        store
+            .save_password_jwt_session_with_commit(
                 DEFAULT_BASE_URL,
-                500_000,
-                "session=super-secret-cookie-value",
-                Some("at-secret-token-value"),
-                sample_user(),
+                "jwt-a",
+                "jwt-r",
+                None,
+                sample_user(10),
+                || {},
             )
             .unwrap();
-        assert!(snap.authenticated);
-        assert_eq!(snap.auth_mode.as_deref(), Some(AUTH_MODE_WEB_SESSION));
 
-        let raw_json = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw_json.contains("super-secret-cookie-value"));
-        assert!(!raw_json.contains("at-secret-token-value"));
+        // Save two plaintext keys
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 101, "sk-plain-key-alpha-1234567890")
+            .unwrap();
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 102, "sk-plain-key-beta-9876543210")
+            .unwrap();
 
-        let secrets = store.load_secrets().unwrap();
+        // Masked keys are rejected
+        assert!(store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 103, "sk-abcd****efgh")
+            .is_err());
+
+        // Vault file on disk MUST NOT contain plaintext API keys
+        let vault_raw = std::fs::read_to_string(dir.path().join(KEY_VAULT_FILE)).unwrap();
+        assert!(!vault_raw.contains("sk-plain-key-alpha-1234567890"));
+        assert!(!vault_raw.contains("sk-plain-key-beta-9876543210"));
+
+        // Lookup by (base_url, key_id) returns exact plaintext
         assert_eq!(
-            secrets.web_cookie.as_deref(),
-            Some("session=super-secret-cookie-value")
+            store
+                .get_local_api_key_secret(DEFAULT_BASE_URL, 101)
+                .unwrap()
+                .as_deref(),
+            Some("sk-plain-key-alpha-1234567890")
         );
+        let map = store
+            .get_local_api_key_secrets_map(DEFAULT_BASE_URL)
+            .unwrap();
+        assert_eq!(map.len(), 2);
         assert_eq!(
-            secrets.access_token.as_deref(),
-            Some("at-secret-token-value")
+            map.get(&102).map(String::as_str),
+            Some("sk-plain-key-beta-9876543210")
         );
 
-        let cleared = store.clear_session().unwrap();
-        assert!(!cleared.authenticated);
-        assert!(cleared.user.is_none());
+        // Delete single key
+        assert!(store
+            .delete_local_api_key_secret(DEFAULT_BASE_URL, 101)
+            .unwrap());
+        assert!(store
+            .get_local_api_key_secret(DEFAULT_BASE_URL, 101)
+            .unwrap()
+            .is_none());
+
+        // Logout erases vault file and master key completely
+        store.clear_session_with_commit(|| {}).unwrap();
+        assert!(!dir.path().join(KEY_VAULT_FILE).exists());
+        assert!(store
+            .get_local_api_key_secret(DEFAULT_BASE_URL, 102)
+            .unwrap()
+            .is_none());
         assert!(mem.entries.lock_recover().is_empty());
     }
 
     #[test]
-    fn api_key_session_masks_key_in_snapshot_and_clears_on_logout() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
-
-        let snap = store
-            .save_api_key_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "sk-zhudong-secret-1234567890",
-                Some("deepseek".into()),
-                Some("主力密钥".into()),
-            )
-            .unwrap();
-        assert!(snap.authenticated);
-        assert_eq!(snap.auth_mode.as_deref(), Some(AUTH_MODE_API_KEY));
-        assert!(snap
-            .quick_api_key_masked
-            .as_deref()
-            .unwrap()
-            .contains("****"));
-        assert!(!snap
-            .quick_api_key_masked
-            .as_deref()
-            .unwrap()
-            .contains("secret"));
-
-        let secrets = store.load_secrets().unwrap();
-        assert_eq!(
-            secrets.quick_api_key.as_deref(),
-            Some("sk-zhudong-secret-1234567890")
-        );
-
-        store.clear_session().unwrap();
-        assert!(store.load_secrets().unwrap().quick_api_key.is_none());
-    }
-
-    #[test]
-    fn cross_mode_saves_clean_stale_secrets_and_detect_keychain_wipe() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        let store = ZhudongStore::with_backend(path, Some(Box::new(mem.clone())));
-
-        // 1. Start in API Key mode
-        store
-            .save_api_key_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "sk-quick-old-123456",
-                Some("deepseek".into()),
-                Some("旧密钥".into()),
-            )
-            .unwrap();
-        // 2. Switch to Access Token mode -> clears quick key & metadata
-        let at_snap = store
-            .save_access_token_session(DEFAULT_BASE_URL, 500_000, "at-token-1", sample_user())
-            .unwrap();
-        assert!(at_snap.authenticated);
-        assert!(at_snap.quick_api_key_masked.is_none());
-        assert!(at_snap.quick_key_group.is_none());
-        assert!(at_snap.quick_key_label.is_none());
-        let secrets = store.load_secrets().unwrap();
-        assert!(secrets.quick_api_key.is_none());
-        assert!(secrets.web_cookie.is_none());
-        assert_eq!(secrets.access_token.as_deref(), Some("at-token-1"));
-
-        // 3. Switch to Web Session with access_token=None -> deletes stale access_token & quick key, compacts cookie
-        let mut huge_cookie = "session=valid_sess; bad=中文".to_string();
-        for i in 0..45 {
-            huge_cookie.push_str(&format!("; filler_{i}={}", "x".repeat(80)));
-        }
-        let web_snap = store
-            .save_web_session(DEFAULT_BASE_URL, 500_000, &huge_cookie, None, sample_user())
-            .unwrap();
-        assert!(web_snap.authenticated);
-        assert!(web_snap.quick_api_key_masked.is_none());
-        let secrets = store.load_secrets().unwrap();
-        assert!(secrets.access_token.is_none());
-        assert!(secrets.quick_api_key.is_none());
-        let saved_cookie = secrets.web_cookie.unwrap();
-        assert!(saved_cookie.len() <= MAX_STORED_COOKIE_BYTES);
-        assert!(saved_cookie.contains("session=valid_sess"));
-        assert!(!saved_cookie.contains("中文"));
-
-        // 4. Stale generation guard aborts without modifying store
-        let gen_counter = AtomicU64::new(5);
-        let session_gen = AtomicU64::new(1);
-        let skipped = store
-            .save_web_session_if_current(
-                &gen_counter,
-                4,
-                &session_gen,
-                DEFAULT_BASE_URL,
-                500_000,
-                "session=should_not_write",
-                None,
-                sample_user(),
-            )
-            .unwrap();
-        assert!(skipped.is_none());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            store.load_secrets().unwrap().web_cookie.as_deref(),
-            Some(saved_cookie.as_str())
-        );
-
-        // 4b. update_web_cookie respects session generation and web_session auth_mode
-        assert!(!store
-            .update_web_cookie(&session_gen, 999, "session=stale_gen")
-            .unwrap());
-        assert!(store
-            .update_web_cookie(&session_gen, 1, "session=rotated_cookie")
-            .unwrap());
-        assert_eq!(
-            store.load_secrets().unwrap().web_cookie.as_deref(),
-            Some("session=rotated_cookie")
-        );
-
-        // 5. External OS keychain wipe makes snapshot report unauthenticated
-        mem.entries.lock_recover().clear();
-        let wiped = store.snapshot();
-        assert!(!wiped.authenticated);
-        assert!(wiped.auth_mode.is_none());
-        assert!(wiped.user.is_none());
-    }
-
-    #[test]
-    fn keychain_backend_never_overridden_by_fallback_secrets_and_logout_resets_base_url() {
+    fn legacy_pat_and_web_session_upgrade_gracefully_without_crashing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSION_FILE);
         let mem = MemorySecrets::default();
         let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem.clone())));
 
-        store
-            .save_web_session(
-                "https://custom.example.com",
-                500_000,
-                "session=real_keychain_cookie",
-                None,
-                sample_user(),
-            )
-            .unwrap();
-
-        // Tamper zhudong.json to inject malicious fallbackSecrets
-        let mut raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        raw["fallbackSecrets"] = serde_json::json!({
-            "web_cookie": "session=injected_fallback_cookie",
-            "access_token": "at-injected"
-        });
-        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
-
-        let secrets = store.load_secrets().unwrap();
-        assert_eq!(
-            secrets.web_cookie.as_deref(),
-            Some("session=real_keychain_cookie")
-        );
-        assert!(secrets.access_token.is_none());
-
-        // Writing a new secret cleans legacy fallbackSecrets entry for that key
-        let session_gen = AtomicU64::new(2);
-        assert!(store
-            .update_web_cookie(&session_gen, 2, "session=updated_cookie")
-            .unwrap());
-        let after_update = std::fs::read_to_string(&path).unwrap();
-        assert!(!after_update.contains("injected_fallback_cookie"));
-
-        // Logout clears session, resets base_url to DEFAULT_BASE_URL, and blocks stale cookie refresh
-        let cleared = store.clear_session().unwrap();
-        assert_eq!(cleared.base_url, DEFAULT_BASE_URL);
-        assert!(!store
-            .update_web_cookie(&session_gen, 2, "session=resurrected")
-            .unwrap());
-        assert!(store.load_secrets().unwrap().web_cookie.is_none());
-    }
-
-    #[test]
-    fn stored_secrets_and_persisted_session_redact_debug() {
-        let secrets = StoredSecrets {
-            web_cookie: Some("session=secret-cookie-123".into()),
-            access_token: Some("at-secret-token-456".into()),
-            quick_api_key: Some("sk-secret-quick-789".into()),
-        };
-        let dbg = format!("{secrets:?}");
-        assert!(!dbg.contains("secret-cookie-123"));
-        assert!(!dbg.contains("at-secret-token-456"));
-        assert!(!dbg.contains("sk-secret-quick-789"));
-        assert!(dbg.contains("[REDACTED]"));
-
-        let mut persisted = PersistedSession::default();
-        persisted.fallback_secrets.insert(
-            SECRET_WEB_COOKIE.into(),
-            "session=fallback-secret-999".into(),
-        );
-        let p_dbg = format!("{persisted:?}");
-        assert!(!p_dbg.contains("fallback-secret-999"));
-    }
-
-    #[test]
-    fn generation_checked_refresh_methods_block_stale_writes_and_logout_races() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
-        let session_gen = AtomicU64::new(3);
-
-        // 1. Web session profile refresh: stale generation rejected, current succeeds
-        store
-            .save_web_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "session=web_cookie_1",
-                Some("at-backup-token-1"),
-                sample_user(),
-            )
-            .unwrap();
-
-        let mut updated_user = sample_user();
-        updated_user.quota = 2_500_000;
-        updated_user.quota_cny = 5.0;
-        assert!(store
-            .update_user_profile_if_current(
-                &session_gen,
-                2,
-                AUTH_MODE_WEB_SESSION,
-                updated_user.clone(),
-                Some(500_000),
-            )
-            .unwrap()
-            .is_none());
-        assert_eq!(store.snapshot().user.unwrap().quota, 1_500_000);
-
-        let snap = store
-            .update_user_profile_if_current(
-                &session_gen,
-                3,
-                AUTH_MODE_WEB_SESSION,
-                updated_user.clone(),
-                Some(500_000),
-            )
-            .unwrap()
-            .expect("matching generation updates profile");
-        assert_eq!(snap.user.unwrap().quota, 2_500_000);
-
-        // 2. Promote web session -> access token atomically bumps generation and deletes web cookie
-        assert!(store
-            .promote_access_token_session_if_current(
-                &session_gen,
-                2,
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-stale",
-                sample_user(),
-            )
-            .unwrap()
-            .is_none());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 3);
-
-        let promoted = store
-            .promote_access_token_session_if_current(
-                &session_gen,
-                3,
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-backup-token-1",
-                updated_user.clone(),
-            )
-            .unwrap()
-            .expect("matching generation promotes session");
-        assert_eq!(promoted.auth_mode.as_deref(), Some(AUTH_MODE_ACCESS_TOKEN));
-        assert_eq!(session_gen.load(Ordering::SeqCst), 4);
-        assert!(store.load_secrets().unwrap().web_cookie.is_none());
-
-        // 3. API key touch_last_synced_if_current respects generation, persists group self-heal, and blocks after logout
-        store
-            .save_api_key_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "sk-quick-key-1234567890",
-                Some("deepseek".into()),
-                None,
-            )
-            .unwrap();
-        assert!(store
-            .touch_last_synced_if_current(&session_gen, 3, Some(500_000), None)
-            .unwrap()
-            .is_none());
-        let healed = store
-            .touch_last_synced_if_current(
-                &session_gen,
-                4,
-                Some(500_000),
-                Some("诛冬重型科研".into()),
-            )
-            .unwrap()
-            .expect("matching generation updates sync timestamp and quick_key_group");
-        assert_eq!(healed.quick_key_group.as_deref(), Some("诛冬重型科研"));
-
-        // 4. Logout clears session; stale refresh with old generation cannot resurrect anything
-        store
-            .clear_session_with_commit(|| {
-                session_gen.fetch_add(1, Ordering::SeqCst);
-            })
-            .unwrap();
-        assert!(store
-            .update_user_profile_if_current(
-                &session_gen,
-                4,
-                AUTH_MODE_WEB_SESSION,
-                updated_user.clone(),
-                Some(500_000),
-            )
-            .unwrap()
-            .is_none());
-        assert!(store
-            .touch_last_synced_if_current(&session_gen, 4, Some(500_000), None)
-            .unwrap()
-            .is_none());
-        assert!(store
-            .promote_access_token_session_if_current(
-                &session_gen,
-                4,
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-resurrected",
-                updated_user,
-            )
-            .unwrap()
-            .is_none());
-        assert!(!store.snapshot().authenticated);
-        assert!(store.load_secrets().unwrap().access_token.is_none());
-    }
-
-    #[test]
-    fn pre_zhudong_restore_is_write_once_clearable_and_survives_logout() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem)));
-
-        store
-            .save_api_key_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "sk-zhudong-secret-1234567890",
-                Some("deepseek".into()),
-                Some("测试密钥".into()),
-            )
-            .unwrap();
-
-        let provider_target = PreZhudongRestoreTarget::Provider {
-            provider_id: "user-backup-claude-deadbeef".into(),
-        };
-        let overwritten_target = PreZhudongRestoreTarget::Provider {
-            provider_id: "user-backup-claude-99999999".into(),
-        };
-        assert!(store
-            .set_pre_zhudong_restore_if_absent("claude", provider_target.clone())
-            .unwrap());
-        // Second call must NOT overwrite existing restore target (Key A -> Key B switch)
-        assert!(!store
-            .set_pre_zhudong_restore_if_absent("claude", overwritten_target)
-            .unwrap());
-        assert_eq!(
-            store.get_pre_zhudong_restore("claude"),
-            Some(provider_target.clone())
-        );
-
-        let desktop_target = PreZhudongRestoreTarget::DesktopExternal {
-            applied_id: "ext-profile-uuid".into(),
-            normal_mode: Some("3p".into()),
-            threep_mode: Some("3p".into()),
-        };
-        let kimi_target = PreZhudongRestoreTarget::KimiDefaultModel {
-            default_model: "my-provider/kimi-k2".into(),
-        };
-        let hermes_target = PreZhudongRestoreTarget::HermesModel {
-            provider: Some("openrouter".into()),
-            default: Some("anthropic/claude-opus-4-8".into()),
-            base_url: Some("https://openrouter.ai/api/v1".into()),
-        };
-        assert!(store
-            .set_pre_zhudong_restore_if_absent("claude-desktop", desktop_target.clone())
-            .unwrap());
-        assert!(store
-            .set_pre_zhudong_restore_if_absent("kimi", kimi_target.clone())
-            .unwrap());
-        assert!(store
-            .set_pre_zhudong_restore_if_absent("hermes", hermes_target.clone())
-            .unwrap());
-
-        // Logout must clear auth/secrets while preserving all pre_zhudong_restore targets
-        let cleared = store.clear_session().unwrap();
-        assert!(!cleared.authenticated);
-        assert!(store.load_secrets().unwrap().quick_api_key.is_none());
-        assert_eq!(
-            store.get_pre_zhudong_restore("claude"),
-            Some(provider_target)
-        );
-        assert_eq!(
-            store.get_pre_zhudong_restore("claude-desktop"),
-            Some(desktop_target)
-        );
-        assert_eq!(store.get_pre_zhudong_restore("kimi"), Some(kimi_target));
-        assert_eq!(store.get_pre_zhudong_restore("hermes"), Some(hermes_target));
-
-        // Verify persisted JSON contains no secrets
-        let raw_json = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw_json.contains("sk-zhudong-secret-1234567890"));
-        assert!(raw_json.contains("user-backup-claude-deadbeef"));
-        assert!(raw_json.contains("desktop_external"));
-        assert!(raw_json.contains("kimi_default_model"));
-        assert!(raw_json.contains("hermes_model"));
-
-        // Clear removes only the requested app entry
-        store.clear_pre_zhudong_restore("claude").unwrap();
-        assert!(store.get_pre_zhudong_restore("claude").is_none());
-        assert!(store.get_pre_zhudong_restore("kimi").is_some());
-        // Clearing an already-absent app is a clean no-op
-        store.clear_pre_zhudong_restore("claude").unwrap();
-    }
-
-    #[test]
-    fn legacy_base_url_migrates_in_memory_and_on_disk_while_stripping_cf_clearance() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        mem.write(
-            SECRET_WEB_COOKIE,
-            "cf_clearance=old_cf_value; new_api_refresh=tok_keep; new_api_has_session=1",
-        )
-        .unwrap();
-
+        // 1. Persisted v0.1.x web_session becomes cleanly unauthenticated
         std::fs::write(
             &path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "baseUrl": "https://zzz.wbzai.cn",
-                "quotaPerUnit": 500000,
-                "authMode": AUTH_MODE_WEB_SESSION,
-                "user": sample_user(),
-            }))
-            .unwrap(),
+            r#"{"baseUrl":"https://zdai.xyz","quotaPerUnit":500000,"authMode":"web_session"}"#,
         )
         .unwrap();
-
-        let store = ZhudongStore::with_backend(path.clone(), Some(Box::new(mem)));
-
-        // Even before explicit migration, read_persisted canonicalizes in-memory so callers never see legacy host
-        assert_eq!(store.snapshot().base_url, DEFAULT_BASE_URL);
-        assert_eq!(store.base_url_and_unit().0, DEFAULT_BASE_URL);
-
-        // Explicit migration rewrites zhudong.json and drops cf_clearance while preserving new_api_refresh
-        assert!(store.migrate_legacy_base_url_if_needed());
-        let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains(DEFAULT_BASE_URL), "{on_disk}");
-        assert!(!on_disk.contains("zzz.wbzai.cn"), "{on_disk}");
-
-        let cookie = store.load_secrets().unwrap().web_cookie.unwrap();
-        assert!(!cookie.contains("cf_clearance"), "{cookie}");
-        assert!(cookie.contains("new_api_refresh=tok_keep"), "{cookie}");
-        assert!(cookie.contains("new_api_has_session=1"), "{cookie}");
-
-        // Second migration call is an idempotent no-op
-        assert!(!store.migrate_legacy_base_url_if_needed());
-
-        // Saving with a legacy URL canonicalizes to DEFAULT_BASE_URL
-        let saved = store
-            .save_api_key_session(
-                "https://zzz.wbzai.cn/v1/",
-                500_000,
-                "sk-test-key-1234",
-                None,
-                None,
-            )
+        mem.write(LEGACY_SECRET_WEB_COOKIE, "new_api_refresh=old")
             .unwrap();
-        assert_eq!(saved.base_url, DEFAULT_BASE_URL);
-        store
-            .update_site_meta(Some("https://zzz.wbzai.cn"), 500_000)
+        let snap = store.snapshot();
+        assert!(!snap.authenticated);
+        assert!(snap.auth_mode.is_none());
+
+        // 2. Persisted v0.1.x non-uak_ access_token becomes legacy_pat with legacyPatDeprecated=true
+        std::fs::write(
+            &path,
+            r#"{"baseUrl":"https://zdai.xyz","quotaPerUnit":500000,"authMode":"access_token"}"#,
+        )
+        .unwrap();
+        mem.write(LEGACY_SECRET_ACCESS_TOKEN, "old-pat-secret-token")
             .unwrap();
-        assert_eq!(store.base_url_and_unit().0, DEFAULT_BASE_URL);
+        let pat_snap = store.snapshot();
+        assert!(pat_snap.authenticated);
+        assert_eq!(pat_snap.auth_mode.as_deref(), Some(AUTH_MODE_LEGACY_PAT));
+        assert!(pat_snap.legacy_pat_deprecated);
+        assert!(!pat_snap.allow_api_key_write);
+
+        // 3. Persisted uak_ token under old access_token slot upgrades smoothly to personal_api_key
+        mem.write(LEGACY_SECRET_ACCESS_TOKEN, "uak_upgraded_secret_123456")
+            .unwrap();
+        let uak_snap = store.snapshot();
+        assert!(uak_snap.authenticated);
+        assert_eq!(
+            uak_snap.auth_mode.as_deref(),
+            Some(AUTH_MODE_PERSONAL_API_KEY)
+        );
+        assert!(!uak_snap.legacy_pat_deprecated);
     }
 
     #[test]
-    fn non_refresh_cookie_deltas_merge_against_latest_and_never_overwrite_rotated_refresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
-        let session_gen = AtomicU64::new(10);
-
-        store
-            .save_web_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "new_api_refresh=tok_v1; cf_clearance=cf_1",
-                None,
-                sample_user(),
-            )
-            .unwrap();
-
-        // Refresh endpoint rotates new_api_refresh under allow_refresh_rotation = true
-        let rotated = store
-            .merge_web_cookie_deltas(
-                &session_gen,
-                10,
-                &[("new_api_refresh".into(), Some("tok_v2_fresh".into()))],
-                true,
-            )
-            .unwrap()
-            .expect("refresh rotation must persist");
-        assert!(
-            rotated.contains("new_api_refresh=tok_v2_fresh"),
-            "{rotated}"
-        );
-
-        // Concurrent non-refresh endpoint returns __cf_bm and attempts stale refresh write/delete
-        let merged = store
-            .merge_web_cookie_deltas(
-                &session_gen,
-                10,
-                &[
-                    ("__cf_bm".into(), Some("bm_new".into())),
-                    ("new_api_refresh".into(), Some("tok_v1_stale".into())),
-                    ("New_Api_Refresh".into(), None),
-                ],
-                false,
-            )
-            .unwrap()
-            .expect("non-refresh delta should still persist __cf_bm");
-        let parsed = parse_cookie_header(&merged);
-        assert_eq!(
-            parsed.get("new_api_refresh").map(String::as_str),
-            Some("tok_v2_fresh")
-        );
-        assert_eq!(parsed.get("cf_clearance").map(String::as_str), Some("cf_1"));
-        assert_eq!(parsed.get("__cf_bm").map(String::as_str), Some("bm_new"));
-
-        // Non-refresh delta carrying ONLY new_api_refresh is a clean no-op
-        assert!(store
-            .merge_web_cookie_deltas(
-                &session_gen,
-                10,
-                &[("new_api_refresh".into(), Some("tok_v1_stale".into()))],
-                false,
-            )
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            parse_cookie_header(&store.load_secrets().unwrap().web_cookie.unwrap())
-                .get("new_api_refresh")
-                .map(String::as_str),
-            Some("tok_v2_fresh")
-        );
-    }
-
-    #[test]
-    fn promote_and_profile_updates_refuse_logged_out_or_mismatched_auth_modes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let mem = MemorySecrets::default();
-        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
-        let session_gen = AtomicU64::new(7);
-
-        // Logged-out store: even if expected_generation matches session_gen, promote MUST NOT resurrect session
-        assert!(store
-            .promote_access_token_session_if_current(
-                &session_gen,
-                7,
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-resurrect",
-                sample_user(),
-            )
-            .unwrap()
-            .is_none());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 7);
-        assert!(!store.snapshot().authenticated);
-        assert!(store.load_secrets().unwrap().access_token.is_none());
-
-        // API Key mode: promote and update_user_profile MUST both be refused even with matching generation
-        store
-            .save_api_key_session_with_commit(
-                DEFAULT_BASE_URL,
-                500_000,
-                "sk-quick-only-123456",
-                None,
-                None,
-                || {
-                    session_gen.fetch_add(1, Ordering::SeqCst);
-                },
-            )
-            .unwrap();
-        assert_eq!(session_gen.load(Ordering::SeqCst), 8);
-        assert!(store
-            .promote_access_token_session_if_current(
-                &session_gen,
-                8,
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-hijack",
-                sample_user(),
-            )
-            .unwrap()
-            .is_none());
-        assert!(store
-            .update_user_profile_if_current(
-                &session_gen,
-                8,
-                AUTH_MODE_API_KEY,
-                sample_user(),
-                Some(500_000),
-            )
-            .unwrap()
-            .is_none());
-        assert!(store
-            .update_user_profile_if_current(
-                &session_gen,
-                8,
-                AUTH_MODE_WEB_SESSION,
-                sample_user(),
-                Some(500_000),
-            )
-            .unwrap()
-            .is_none());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 8);
-
-        // Atomic snapshot + secrets + generation reader matches committed state
-        let (read_gen, snap, secrets) = store
-            .snapshot_and_secrets_with_generation(&session_gen)
-            .unwrap();
-        assert_eq!(read_gen, 8);
-        assert!(snap.authenticated);
-        assert_eq!(snap.auth_mode.as_deref(), Some(AUTH_MODE_API_KEY));
-        assert_eq!(
-            secrets.quick_api_key.as_deref(),
-            Some("sk-quick-only-123456")
-        );
-
-        // Access Token mode rejects web_session profile update and accepts access_token profile update
-        store
-            .save_access_token_session_with_commit(
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-live-token",
-                sample_user(),
-                || {
-                    session_gen.fetch_add(1, Ordering::SeqCst);
-                },
-            )
-            .unwrap();
-        assert_eq!(session_gen.load(Ordering::SeqCst), 9);
-        assert!(store
-            .update_user_profile_if_current(
-                &session_gen,
-                9,
-                AUTH_MODE_WEB_SESSION,
-                sample_user(),
-                Some(500_000),
-            )
-            .unwrap()
-            .is_none());
-        assert!(store
-            .update_user_profile_if_current(
-                &session_gen,
-                9,
-                AUTH_MODE_ACCESS_TOKEN,
-                sample_user(),
-                Some(500_000),
-            )
-            .unwrap()
-            .is_some());
-    }
-
-    #[test]
-    fn failing_secret_write_does_not_bump_session_generation() {
-        struct FailingBackend;
-        impl SecretBackend for FailingBackend {
-            fn read(&self, _account: &str) -> Result<Option<String>> {
-                Ok(None)
-            }
-            fn write(&self, _account: &str, _value: &str) -> Result<()> {
-                Err(anyhow!("simulated keychain write error"))
-            }
-            fn delete(&self, _account: &str) -> Result<()> {
-                Ok(())
-            }
+    fn stored_secrets_debug_never_exposes_credentials() {
+        let secrets = StoredSecrets {
+            jwt_access_token: Some("jwt-acc-123".into()),
+            jwt_refresh_token: Some("jwt-ref-456".into()),
+            access_expires_at: Some(1_800_000_000),
+            personal_api_key: Some("uak_secret_789".into()),
+            legacy_access_token: Some("pat_secret_000".into()),
+            quick_api_key: Some("sk-quick-111".into()),
+        };
+        let dbg = format!("{secrets:?}");
+        for secret in [
+            "jwt-acc-123",
+            "jwt-ref-456",
+            "uak_secret_789",
+            "pat_secret_000",
+            "sk-quick-111",
+        ] {
+            assert!(!dbg.contains(secret));
         }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(SESSION_FILE);
-        let store = ZhudongStore::with_backend(path, Some(Box::new(FailingBackend)));
-        let poll_gen = AtomicU64::new(1);
-        let session_gen = AtomicU64::new(5);
-
-        assert!(store
-            .save_web_session_if_current(
-                &poll_gen,
-                1,
-                &session_gen,
-                DEFAULT_BASE_URL,
-                500_000,
-                "session=abc",
-                None,
-                sample_user(),
-            )
-            .is_err());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 5);
-
-        assert!(store
-            .save_access_token_session_with_commit(
-                DEFAULT_BASE_URL,
-                500_000,
-                "at-fail",
-                sample_user(),
-                || {
-                    session_gen.fetch_add(1, Ordering::SeqCst);
-                },
-            )
-            .is_err());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 5);
-
-        assert!(store
-            .save_api_key_session_with_commit(
-                DEFAULT_BASE_URL,
-                500_000,
-                "sk-fail-1234",
-                None,
-                None,
-                || {
-                    session_gen.fetch_add(1, Ordering::SeqCst);
-                },
-            )
-            .is_err());
-        assert_eq!(session_gen.load(Ordering::SeqCst), 5);
+        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[test]
-    fn update_site_meta_recomputes_cached_user_cny_and_returns_snapshot_only_when_changed() {
+    fn pre_zhudong_restore_survives_logout_and_mode_switch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSION_FILE);
         let mem = MemorySecrets::default();
         let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
 
-        // Unauthenticated change writes meta but returns None
-        assert!(store.update_site_meta(None, 1_000_000).unwrap().is_none());
-        assert_eq!(store.base_url_and_unit().1, 1_000_000);
-
-        // Save authenticated user at 500_000 (quota=1_500_000 -> ¥3.0, used=500_000 -> ¥1.0)
-        store
-            .save_web_session(
-                DEFAULT_BASE_URL,
-                500_000,
-                "session=test_cookie",
-                None,
-                sample_user(),
+        let target = PreZhudongRestoreTarget::Provider {
+            provider_id: "user-backup-claude-1".into(),
+        };
+        assert!(store
+            .set_pre_zhudong_restore_if_absent("claude", target.clone())
+            .unwrap());
+        assert!(!store
+            .set_pre_zhudong_restore_if_absent(
+                "claude",
+                PreZhudongRestoreTarget::Provider {
+                    provider_id: "other".into()
+                }
             )
-            .unwrap();
-
-        // Same unit -> no change -> Ok(None)
-        assert!(store.update_site_meta(None, 500_000).unwrap().is_none());
-
-        // Unit changes to 1_000_000 -> recomputes quota_cny=1.5, used_quota_cny=0.5 and returns Some(snapshot)
-        let updated = store
-            .update_site_meta(None, 1_000_000)
-            .unwrap()
-            .expect("authenticated quota_per_unit change must return updated snapshot");
-        assert_eq!(updated.quota_per_unit, 1_000_000);
-        let user = updated.user.unwrap();
-        assert!((user.quota_cny - 1.5).abs() < 1e-6);
-        assert!((user.used_quota_cny - 0.5).abs() < 1e-6);
+            .unwrap());
+        store.clear_session_with_commit(|| {}).unwrap();
+        assert_eq!(store.get_pre_zhudong_restore("claude"), Some(target));
+        store.clear_pre_zhudong_restore("claude").unwrap();
+        assert!(store.get_pre_zhudong_restore("claude").is_none());
     }
 }
