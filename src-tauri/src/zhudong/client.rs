@@ -412,32 +412,18 @@ pub(crate) fn is_sub2_envelope_error(status: u16, json: &Value) -> bool {
     if json.get("success") == Some(&Value::Bool(false)) {
         return true;
     }
-    if let Some(code) = json.get("code") {
-        match code {
-            Value::Number(n) => {
-                if n.as_i64() != Some(0) && n.as_u64() != Some(0) {
-                    return true;
-                }
-            }
-            Value::String(s) => {
-                let trimmed = s.trim();
-                if !trimmed.is_empty()
-                    && trimmed != "0"
-                    && !trimmed.eq_ignore_ascii_case("ok")
-                    && !trimmed.eq_ignore_ascii_case("success")
-                {
-                    return true;
-                }
-            }
-            Value::Bool(b) => {
-                if !*b {
-                    return true;
-                }
-            }
-            _ => {}
+    match json.get("code") {
+        Some(Value::Number(n)) => n.as_i64() != Some(0) && n.as_u64() != Some(0),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && trimmed != "0"
+                && !trimmed.eq_ignore_ascii_case("ok")
+                && !trimmed.eq_ignore_ascii_case("success")
         }
+        Some(Value::Bool(false)) => true,
+        _ => false,
     }
-    false
 }
 
 /// 将 Sub2API HTTP 状态码 + `reason` + `Retry-After` 精确映射为带结构化前缀 `[CODE]` 的中文错误提示
@@ -4616,9 +4602,7 @@ impl ZhudongClient {
         };
 
         let stats_fut = async {
-            let Some(ref u) = stats_url_str else {
-                return None;
-            };
+            let u = stats_url_str.as_ref()?;
             let Ok((resp, _)) = send_with_resilient_client(u, RetryPolicy::Idempotent, |client| {
                 auth.apply_headers(client.get(u).timeout(Duration::from_secs(12)))
             })
