@@ -1842,7 +1842,7 @@ fn push_meta_configured_models(
     let normalized_group_billing = normalize_model_billing_type("", &g.billing_type);
     for model_id in &g.configured_models {
         if let Some(existing) = model_map.get_mut(model_id) {
-            if !existing.groups.iter().any(|gn| gn == &g.name) {
+            if !existing.groups.contains(&g.name) {
                 existing.groups.push(g.name.clone());
             }
         } else {
@@ -2109,7 +2109,7 @@ pub fn build_pricing_from_plaza_and_meta(
                     !m.input_modalities.is_empty() || !m.output_modalities.is_empty();
 
                 if let Some(existing) = model_map.get_mut(&m.name) {
-                    if !existing.groups.iter().any(|gn| gn == &g.name) {
+                    if !existing.groups.contains(&g.name) {
                         existing.groups.push(g.name.clone());
                     }
                     if let Some(p) = live_pricing {

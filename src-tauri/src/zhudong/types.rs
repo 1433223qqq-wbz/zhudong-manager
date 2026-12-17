@@ -3043,7 +3043,7 @@ pub fn resolve_quick_key_group_and_models(
         && !selected_known_models.is_empty()
         && match_models
             .iter()
-            .any(|pm| selected_known_models.iter().any(|gm| *gm == pm.as_str()))
+            .any(|pm| selected_known_models.contains(&pm.as_str()))
     {
         selected.to_string()
     } else {
@@ -3052,10 +3052,7 @@ pub fn resolve_quick_key_group_and_models(
             if group_name == "default" || gm.is_empty() {
                 continue;
             }
-            let overlap = match_models
-                .iter()
-                .filter(|pm| gm.iter().any(|m| m.as_str() == pm.as_str()))
-                .count();
+            let overlap = match_models.iter().filter(|&pm| gm.contains(pm)).count();
             if overlap == 0 {
                 continue;
             }
