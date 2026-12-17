@@ -165,6 +165,7 @@ export interface Sub2GroupMetaItem {
   rateMultiplier: number;
   effectiveMultiplier: number | null;
   subscriptionType: string;
+  isSubscription?: boolean;
   billingType: string;
   billingLabel: string;
   ratioLabel: string;
@@ -305,6 +306,15 @@ export interface Sub2ModelPlazaResponse {
   groups: Sub2ModelPlazaGroup[];
 }
 
+export type ZhudongModelCategory =
+  | "chat"
+  | "image"
+  | "tool"
+  | "audio"
+  | "video"
+  | "embedding"
+  | "rerank";
+
 export interface ZhudongGroupInfo {
   id?: number | null;
   name: string;
@@ -316,13 +326,18 @@ export interface ZhudongGroupInfo {
   userRateMultiplier?: number | null;
   effectiveMultiplier?: number | null;
   billingType?: string;
+  billingLabel?: string;
   subscriptionType?: string;
+  isSubscription?: boolean;
   platform?: string;
   isExclusive?: boolean;
+  isValley?: boolean | null;
+  isPeak?: boolean | null;
   peakRateEnabled?: boolean;
   peakStart?: string | null;
   peakEnd?: string | null;
   peakRateMultiplier?: number | null;
+  valleyRateMultiplier?: number | null;
   onlineChannels?: number | null;
   totalChannels?: number | null;
 }
@@ -343,6 +358,10 @@ export interface ZhudongModelInfo {
   longContextBasis?: string | null;
   contextWindow?: number | null;
   maxOutputTokens?: number | null;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  modelCategory?: ZhudongModelCategory | string | null;
+  isChatModel?: boolean;
   reasoning?: boolean;
   toolCall?: boolean;
   family?: string;
@@ -970,6 +989,42 @@ export function isModelPlazaAuthMode(
   mode: ZhudongAuthMode | null | undefined,
 ): boolean {
   return mode === "password_jwt" || mode === "personal_api_key";
+}
+
+/**
+ * Returns true when `ZhudongPricingSnapshot.source` comes directly from live
+ * Sub2API responses (`"live"` from model-plaza/available groups, or
+ * `"public_meta"` from `/api/v1/public/status-meta`). Never returns true for
+ * offline `"fallback"`.
+ */
+export function isServerPricingSource(
+  source: string | null | undefined,
+): boolean {
+  return source === "live" || source === "public_meta";
+}
+
+/**
+ * Returns true when a group uses unlimited/included subscription billing rather
+ * than pay-as-you-go token multiplier billing (Sub2API returns rate_multiplier=1
+ * on subscription-only groups such as `deepseek不限量卡专属`).
+ */
+export function isSubscriptionGroup(
+  group:
+    | {
+        isSubscription?: boolean | null;
+        billingType?: string | null;
+        subscriptionType?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!group) return false;
+  if (group.isSubscription === true) return true;
+  if (group.billingType?.trim().toLowerCase() === "subscription") return true;
+  if (group.subscriptionType?.trim().toLowerCase() === "subscription") {
+    return true;
+  }
+  return false;
 }
 
 export function canWriteKeysWithSession(

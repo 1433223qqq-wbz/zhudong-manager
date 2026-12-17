@@ -24,12 +24,18 @@ import { settingsApi } from "@/lib/api/settings";
 import {
   formatCnyPrecise,
   isModelPlazaAuthMode,
+  isServerPricingSource,
+  isSubscriptionGroup,
   zhudongApi,
   type ZhudongKeyBilling,
+  type ZhudongModelCategory,
 } from "@/lib/api/zhudong";
 import {
   buildZhudongSiteUrl,
+  classifyZhudongModel,
   computeEffectiveModelPrice,
+  formatGroupRatioText,
+  getModelCategoryMeta,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
   ZHUDONG_SITE_ORIGIN,
@@ -105,6 +111,48 @@ function inferVendorFromModelId(id: string, liveVendor?: string): string {
     return "MiniMax";
   }
   return "其他";
+}
+
+function formatProtocolLabel(
+  rawPlatformOrProtocol: string | null | undefined,
+  category: ZhudongModelCategory,
+  fallbackProtocol?: string,
+): string {
+  const raw = rawPlatformOrProtocol?.trim() || "";
+  if (raw && (raw.includes(" ") || raw.includes("/"))) {
+    return raw;
+  }
+  const lower = raw.toLowerCase();
+  if (category === "image") return "OpenAI Images";
+  if (category === "audio") return "OpenAI Audio / Tools";
+  if (category === "tool") return "Tools API";
+  if (category === "video") return "Video API";
+  if (category === "embedding") return "Embeddings API";
+  if (category === "rerank") return "Rerank API";
+  if (lower === "anthropic" || lower === "claude") {
+    return "Anthropic / OpenAI";
+  }
+  if (lower === "openai" || lower === "codex") {
+    return "OpenAI Chat / Responses";
+  }
+  if (lower === "gemini" || lower === "google") {
+    return "Gemini / OpenAI";
+  }
+  if (
+    lower === "deepseek" ||
+    lower === "zhipu" ||
+    lower === "glm" ||
+    lower === "kimi" ||
+    lower === "moonshot" ||
+    lower === "qwen"
+  ) {
+    return "OpenAI Chat";
+  }
+  if (lower === "minimax") {
+    return "OpenAI / Anthropic";
+  }
+  if (fallbackProtocol?.trim()) return fallbackProtocol.trim();
+  return raw ? `${raw} Compatible` : "OpenAI Compatible";
 }
 
 function formatModelPrice(price: number): string {
@@ -310,6 +358,9 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
   const [vendorFilter, setVendorFilter] = useState<string>("全部");
+  const [categoryFilter, setCategoryFilter] = useState<
+    "all" | "chat" | "image" | "tool"
+  >("all");
   const [groupFilter, setGroupFilter] = useState<string>("全部");
   const [speedResult, setSpeedResult] = useState<{
     reachable: boolean;
@@ -385,16 +436,21 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     pricingQuery.data?.peakValleyState ??
     null;
 
-  const statusGroupMetaByName = useMemo(() => {
-    const map = new Map<
+  const statusGroupMetaLookup = useMemo(() => {
+    const byId = new Map<
+      number,
+      NonNullable<typeof statusMetaQuery.data>["groupsMeta"][number]
+    >();
+    const byName = new Map<
       string,
       NonNullable<typeof statusMetaQuery.data>["groupsMeta"][number]
     >();
     for (const gm of statusMetaQuery.data?.groupsMeta ?? []) {
+      if (gm.groupId > 0) byId.set(gm.groupId, gm);
       const key = gm.name || gm.groupName;
-      if (key) map.set(key, gm);
+      if (key) byName.set(key, gm);
     }
-    return map;
+    return { byId, byName };
   }, [statusMetaQuery.data]);
 
   const hasModelPlazaData = Boolean(
@@ -402,16 +458,20 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       modelPlazaQuery.data &&
       modelPlazaQuery.data.groups.length > 0,
   );
+  const hasServerPricing = isServerPricingSource(pricingQuery.data?.source);
+  const hasLiveStatusMeta = Boolean(
+    statusMetaQuery.isSuccess &&
+      (statusMetaQuery.data?.groupsMeta.length ?? 0) > 0,
+  );
   const hasLivePricing =
-    hasModelPlazaData ||
-    pricingQuery.data?.source === "live" ||
-    Boolean((statusMetaQuery.data?.groupsMeta.length ?? 0) > 0);
+    hasModelPlazaData || hasServerPricing || hasLiveStatusMeta;
   const hasLiveGroupFilter =
     hasModelPlazaData ||
-    pricingQuery.data?.source === "live" ||
+    hasServerPricing ||
+    hasLiveStatusMeta ||
     Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
 
-  // Build commercial groups list with userRateMultiplier, effectiveMultiplier, peak-valley, and channel health
+  // Build commercial groups list strictly from live server data when available (never resurrect delisted fallback groups)
   const groups = useMemo(() => {
     const map = new Map<
       string,
@@ -424,6 +484,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         note: string;
         highlight: boolean;
         billingType: string;
+        isSubscription: boolean;
         isValley: boolean | null;
         isPeak: boolean | null;
         onlineChannels: number | null;
@@ -434,29 +495,41 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     if (hasModelPlazaData && modelPlazaQuery.data) {
       for (const pg of modelPlazaQuery.data.groups) {
         if (!pg.name) continue;
-        const statusMeta = statusGroupMetaByName.get(pg.name);
+        const statusMeta =
+          (pg.id > 0 ? statusGroupMetaLookup.byId.get(pg.id) : undefined) ??
+          statusGroupMetaLookup.byName.get(pg.name);
         const fallback = fallbackGroupMeta.get(pg.name);
-        const baseRatio =
-          typeof pg.rateMultiplier === "number" &&
-          Number.isFinite(pg.rateMultiplier)
+        const isSub =
+          isSubscriptionGroup(pg) || isSubscriptionGroup(statusMeta);
+        const baseRatio = isSub
+          ? 0
+          : typeof pg.rateMultiplier === "number" &&
+              Number.isFinite(pg.rateMultiplier)
             ? pg.rateMultiplier
             : (fallback?.numericRatio ?? 1);
-        const userRatio =
-          typeof pg.userRateMultiplier === "number" &&
-          Number.isFinite(pg.userRateMultiplier) &&
-          pg.userRateMultiplier >= 0
+        const userRatio = isSub
+          ? null
+          : typeof pg.userRateMultiplier === "number" &&
+              Number.isFinite(pg.userRateMultiplier) &&
+              pg.userRateMultiplier >= 0
             ? pg.userRateMultiplier
             : null;
-        const effectiveRatio =
-          userRatio ?? statusMeta?.effectiveMultiplier ?? baseRatio;
-        const billingType = statusMeta?.billingType || "token";
-        const ratioText =
-          statusMeta?.ratioLabel?.trim() ||
-          (billingType === "per_call"
-            ? statusMeta?.billingLabel || "按次计费"
-            : effectiveRatio === 0
-              ? "套餐计费"
-              : `${effectiveRatio.toFixed(2)}x`);
+        const effectiveRatio = isSub
+          ? 0
+          : (userRatio ?? statusMeta?.effectiveMultiplier ?? baseRatio);
+        const billingType = isSub
+          ? "subscription"
+          : statusMeta?.billingType || "token";
+        const ratioText = formatGroupRatioText({
+          ratio: effectiveRatio,
+          userRateMultiplier: userRatio,
+          effectiveMultiplier: effectiveRatio,
+          ratioLabel: statusMeta?.ratioLabel,
+          billingLabel: statusMeta?.billingLabel,
+          billingType,
+          subscriptionType: pg.subscriptionType,
+          isSubscription: isSub,
+        });
         map.set(pg.name, {
           name: pg.name,
           baseRatio,
@@ -474,6 +547,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
               (userRatio != null && userRatio < baseRatio),
           ),
           billingType,
+          isSubscription: isSub,
           isValley: statusMeta?.isValley ?? null,
           isPeak: statusMeta?.isPeak ?? null,
           onlineChannels: statusMeta != null ? statusMeta.onlineChannels : null,
@@ -483,34 +557,48 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       return Array.from(map.values());
     }
 
-    if (hasLiveGroupFilter && pricingQuery.data) {
+    if (hasServerPricing && pricingQuery.data) {
       for (const live of pricingQuery.data.groups) {
         if (!live.name || live.usable === false) continue;
-        const statusMeta = statusGroupMetaByName.get(live.name);
+        const statusMeta =
+          (typeof live.id === "number" && live.id > 0
+            ? statusGroupMetaLookup.byId.get(live.id)
+            : undefined) ?? statusGroupMetaLookup.byName.get(live.name);
         const fallback = fallbackGroupMeta.get(live.name);
-        const baseRatio =
-          typeof live.ratio === "number" && Number.isFinite(live.ratio)
+        const isSub =
+          isSubscriptionGroup(live) || isSubscriptionGroup(statusMeta);
+        const baseRatio = isSub
+          ? 0
+          : typeof live.ratio === "number" && Number.isFinite(live.ratio)
             ? live.ratio
             : (fallback?.numericRatio ?? 1);
-        const userRatio =
-          typeof live.userRateMultiplier === "number" &&
-          Number.isFinite(live.userRateMultiplier) &&
-          live.userRateMultiplier >= 0
+        const userRatio = isSub
+          ? null
+          : typeof live.userRateMultiplier === "number" &&
+              Number.isFinite(live.userRateMultiplier) &&
+              live.userRateMultiplier >= 0
             ? live.userRateMultiplier
             : null;
-        const effectiveRatio =
-          userRatio ??
-          live.effectiveMultiplier ??
-          statusMeta?.effectiveMultiplier ??
-          baseRatio;
-        const ratioText =
-          live.ratioLabel?.trim() ||
-          statusMeta?.ratioLabel?.trim() ||
-          (effectiveRatio === 0
-            ? fallback?.ratioText || "套餐计费"
-            : effectiveRatio > 0
-              ? `${effectiveRatio.toFixed(2)}x`
-              : fallback?.ratioText || "标准倍率");
+        const effectiveRatio = isSub
+          ? 0
+          : (userRatio ??
+            live.effectiveMultiplier ??
+            statusMeta?.effectiveMultiplier ??
+            baseRatio);
+        const billingType = isSub
+          ? "subscription"
+          : live.billingType || statusMeta?.billingType || "token";
+        const ratioText = formatGroupRatioText({
+          ratio: effectiveRatio,
+          userRateMultiplier: userRatio,
+          effectiveMultiplier: effectiveRatio,
+          ratioLabel: live.ratioLabel || statusMeta?.ratioLabel,
+          billingLabel: live.billingLabel || statusMeta?.billingLabel,
+          billingType,
+          subscriptionType:
+            live.subscriptionType || statusMeta?.subscriptionType,
+          isSubscription: isSub,
+        });
         map.set(live.name, {
           name: live.name,
           baseRatio,
@@ -522,21 +610,68 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
             statusMeta?.description?.trim() ||
             fallback?.note ||
             "商业可用线路分组",
-          highlight: Boolean(live.highlight || fallback?.highlight),
-          billingType: live.billingType || statusMeta?.billingType || "token",
-          isValley: statusMeta?.isValley ?? null,
-          isPeak: statusMeta?.isPeak ?? null,
+          highlight: Boolean(
+            live.highlight || fallback?.highlight || statusMeta?.isValley,
+          ),
+          billingType,
+          isSubscription: isSub,
+          isValley: live.isValley ?? statusMeta?.isValley ?? null,
+          isPeak: live.isPeak ?? statusMeta?.isPeak ?? null,
           onlineChannels:
             live.onlineChannels ?? statusMeta?.onlineChannels ?? null,
           totalChannels:
             live.totalChannels ?? statusMeta?.totalChannels ?? null,
         });
       }
-      if (map.size > 0) return Array.from(map.values());
+      return Array.from(map.values());
     }
 
-    // Fallback + public status-meta merge for sk- / anonymous / offline
+    if (hasLiveStatusMeta && statusMetaQuery.data) {
+      for (const sm of statusMetaQuery.data.groupsMeta) {
+        const name = sm.name || sm.groupName;
+        if (!name) continue;
+        const fallback = fallbackGroupMeta.get(name);
+        const isSub = isSubscriptionGroup(sm);
+        const baseRatio = isSub
+          ? 0
+          : typeof sm.rateMultiplier === "number" &&
+              Number.isFinite(sm.rateMultiplier)
+            ? sm.rateMultiplier
+            : 1;
+        const effectiveRatio = isSub
+          ? 0
+          : (sm.effectiveMultiplier ?? baseRatio);
+        const billingType = isSub ? "subscription" : sm.billingType || "token";
+        map.set(name, {
+          name,
+          baseRatio,
+          effectiveRatio,
+          userRateMultiplier: null,
+          ratioText: formatGroupRatioText({
+            ratio: effectiveRatio,
+            effectiveMultiplier: effectiveRatio,
+            ratioLabel: sm.ratioLabel,
+            billingLabel: sm.billingLabel,
+            billingType,
+            subscriptionType: sm.subscriptionType,
+            isSubscription: isSub,
+          }),
+          note: sm.description?.trim() || fallback?.note || "商业可用线路分组",
+          highlight: Boolean(fallback?.highlight || sm.isValley),
+          billingType,
+          isSubscription: isSub,
+          isValley: sm.isValley ?? null,
+          isPeak: sm.isPeak ?? null,
+          onlineChannels: sm.onlineChannels,
+          totalChannels: sm.totalChannels,
+        });
+      }
+      return Array.from(map.values());
+    }
+
+    // Pure offline fallback (only when no live server response exists)
     for (const g of ZHUDONG_FALLBACK_GROUPS) {
+      const isSub = g.numericRatio === 0;
       map.set(g.name, {
         name: g.name,
         baseRatio: g.numericRatio,
@@ -545,56 +680,34 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         ratioText: g.ratioText,
         note: g.note,
         highlight: g.highlight,
-        billingType: g.ratioText.includes("按次") ? "per_call" : "token",
+        billingType: g.ratioText.includes("按次")
+          ? "per_call"
+          : isSub
+            ? "subscription"
+            : "token",
+        isSubscription: isSub,
         isValley: null,
         isPeak: null,
         onlineChannels: null,
         totalChannels: null,
       });
     }
-    for (const sm of statusMetaQuery.data?.groupsMeta ?? []) {
-      const name = sm.name || sm.groupName;
-      if (!name) continue;
-      const existing = map.get(name);
-      const baseRatio =
-        typeof sm.rateMultiplier === "number" &&
-        Number.isFinite(sm.rateMultiplier)
-          ? sm.rateMultiplier
-          : (existing?.baseRatio ?? 1);
-      const effectiveRatio = sm.effectiveMultiplier ?? baseRatio;
-      map.set(name, {
-        name,
-        baseRatio,
-        effectiveRatio,
-        userRateMultiplier: null,
-        ratioText:
-          sm.ratioLabel?.trim() ||
-          (sm.billingType === "per_call"
-            ? sm.billingLabel || "按次计费"
-            : effectiveRatio === 0
-              ? "套餐计费"
-              : `${effectiveRatio.toFixed(2)}x`),
-        note: sm.description?.trim() || existing?.note || "商业可用线路分组",
-        highlight: Boolean(existing?.highlight || sm.isValley),
-        billingType: sm.billingType || existing?.billingType || "token",
-        isValley: sm.isValley ?? null,
-        isPeak: sm.isPeak ?? null,
-        onlineChannels: sm.onlineChannels,
-        totalChannels: sm.totalChannels,
-      });
-    }
     return Array.from(map.values());
   }, [
-    hasLiveGroupFilter,
+    hasLiveStatusMeta,
     hasModelPlazaData,
+    hasServerPricing,
     modelPlazaQuery.data,
     pricingQuery.data,
-    statusGroupMetaByName,
-    statusMetaQuery.data?.groupsMeta,
+    statusGroupMetaLookup,
+    statusMetaQuery.data,
   ]);
 
   const groupRatioMap = useMemo(
-    () => new Map(groups.map((g) => [g.name, g.effectiveRatio])),
+    () =>
+      new Map(
+        groups.map((g) => [g.name, g.isSubscription ? 0 : g.effectiveRatio]),
+      ),
     [groups],
   );
   const groupInfoByName = useMemo(
@@ -602,7 +715,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     [groups],
   );
 
-  // Build unified model catalog with native 1:1 CNY pricing + longContextBasis + capabilities
+  // Build unified model catalog strictly from live server data when available (never resurrect delisted fallback models)
   const models = useMemo(() => {
     const map = new Map<
       string,
@@ -621,6 +734,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         contextWindow: number | null;
         reasoning: boolean;
         toolCall: boolean;
+        category: ZhudongModelCategory;
       }
     >();
 
@@ -631,9 +745,11 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
           const existing = map.get(pm.name);
           const fallback = fallbackModelMeta.get(pm.name);
           const basePricing = pm.officialPricing ?? pm.pricing;
+          const hasExplicitPricing = basePricing != null;
           const inPrice = basePricing?.inputPrice ?? 0;
           const outPrice = basePricing?.outputPrice ?? 0;
           const cacheRead = basePricing?.cacheReadPrice ?? null;
+          const category = classifyZhudongModel(pm.name, pm);
           if (existing) {
             if (pg.name && !existing.groups.includes(pg.name)) {
               existing.groups.push(pg.name);
@@ -661,46 +777,52 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
             map.set(pm.name, {
               id: pm.name,
               vendor: inferVendorFromModelId(pm.name, fallback?.vendor),
-              protocol:
-                pm.platform?.trim() ||
-                fallback?.protocol ||
-                "OpenAI Compatible",
-              groups: pg.name ? [pg.name] : ["default"],
+              protocol: formatProtocolLabel(
+                pm.platform,
+                category,
+                fallback?.protocol,
+              ),
+              groups: pg.name ? [pg.name] : [],
               billing: pm.billingType || fallback?.billing || "token",
-              inPrice: inPrice > 0 ? inPrice : (fallback?.inPrice ?? 0),
-              outPrice: outPrice > 0 ? outPrice : (fallback?.outPrice ?? 0),
-              cacheReadPrice:
-                typeof cacheRead === "number" && Number.isFinite(cacheRead)
+              inPrice: hasExplicitPricing ? inPrice : (fallback?.inPrice ?? 0),
+              outPrice: hasExplicitPricing
+                ? outPrice
+                : (fallback?.outPrice ?? 0),
+              cacheReadPrice: hasExplicitPricing
+                ? typeof cacheRead === "number" && Number.isFinite(cacheRead)
                   ? cacheRead
-                  : (fallback?.cacheReadPrice ?? null),
+                  : null
+                : (fallback?.cacheReadPrice ?? null),
               description: fallback?.description || "",
               tag: fallback?.tag || "",
               longContextBasis: pm.longContextBasis ?? null,
               contextWindow: pm.contextWindow ?? null,
               reasoning: Boolean(pm.reasoning),
               toolCall: Boolean(pm.toolCall),
+              category,
             });
           }
         }
       }
-      if (map.size > 0) return Array.from(map.values());
+      return Array.from(map.values());
     }
 
-    if (
-      pricingQuery.data?.source === "live" &&
-      pricingQuery.data.models.length > 0
-    ) {
+    if (hasServerPricing && pricingQuery.data) {
       for (const live of pricingQuery.data.models) {
         if (!live.id) continue;
         const fallback = fallbackModelMeta.get(live.id);
+        const category = classifyZhudongModel(live.id, live);
         map.set(live.id, {
           id: live.id,
           vendor: inferVendorFromModelId(
             live.id,
             live.vendor?.trim() || fallback?.vendor,
           ),
-          protocol:
-            live.protocol?.trim() || fallback?.protocol || "OpenAI Compatible",
+          protocol: formatProtocolLabel(
+            live.protocol,
+            category,
+            fallback?.protocol,
+          ),
           groups: [...live.groups],
           billing: live.billingType || "token",
           inPrice: live.inputPriceCny ?? 0,
@@ -709,18 +831,65 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
             typeof live.cacheReadPriceCny === "number" &&
             Number.isFinite(live.cacheReadPriceCny)
               ? live.cacheReadPriceCny
-              : (fallback?.cacheReadPrice ?? null),
+              : null,
           description: live.description?.trim() || fallback?.description || "",
           tag: live.tag?.trim() || fallback?.tag || "",
           longContextBasis: live.longContextBasis ?? null,
           contextWindow: live.contextWindow ?? null,
           reasoning: Boolean(live.reasoning),
           toolCall: Boolean(live.toolCall),
+          category,
         });
       }
       return Array.from(map.values());
     }
 
+    if (hasLiveStatusMeta && statusMetaQuery.data) {
+      for (const gm of statusMetaQuery.data.groupsMeta) {
+        const groupName = gm.name || gm.groupName;
+        if (!groupName) continue;
+        for (const modelId of gm.configuredModels ?? []) {
+          const id = modelId.trim();
+          if (!id) continue;
+          const existing = map.get(id);
+          if (existing) {
+            if (!existing.groups.includes(groupName)) {
+              existing.groups.push(groupName);
+            }
+          } else {
+            const fallback = fallbackModelMeta.get(id);
+            const category = classifyZhudongModel(id);
+            map.set(id, {
+              id,
+              vendor: inferVendorFromModelId(id, fallback?.vendor),
+              protocol: formatProtocolLabel(
+                gm.platform,
+                category,
+                fallback?.protocol,
+              ),
+              groups: [groupName],
+              billing:
+                gm.billingType === "per_call"
+                  ? "per_call"
+                  : (fallback?.billing ?? "token"),
+              inPrice: fallback?.inPrice ?? 0,
+              outPrice: fallback?.outPrice ?? 0,
+              cacheReadPrice: fallback?.cacheReadPrice ?? null,
+              description: fallback?.description ?? "",
+              tag: fallback?.tag ?? "",
+              longContextBasis: null,
+              contextWindow: null,
+              reasoning: false,
+              toolCall: false,
+              category,
+            });
+          }
+        }
+      }
+      return Array.from(map.values());
+    }
+
+    // Pure offline fallback (only when no live server response exists)
     for (const m of ZHUDONG_FALLBACK_MODELS) {
       map.set(m.id, {
         id: m.id,
@@ -737,57 +906,18 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         contextWindow: null,
         reasoning: false,
         toolCall: false,
+        category: classifyZhudongModel(m.id),
       });
     }
-    for (const live of pricingQuery.data?.models ?? []) {
-      if (!live.id) continue;
-      const existing = map.get(live.id);
-      if (existing) {
-        map.set(live.id, {
-          ...existing,
-          groups: live.groups.length > 0 ? [...live.groups] : existing.groups,
-          billing: live.billingType || existing.billing,
-          inPrice:
-            live.inputPriceCny > 0 ? live.inputPriceCny : existing.inPrice,
-          outPrice:
-            live.outputPriceCny > 0 ? live.outputPriceCny : existing.outPrice,
-          cacheReadPrice:
-            typeof live.cacheReadPriceCny === "number" &&
-            Number.isFinite(live.cacheReadPriceCny)
-              ? live.cacheReadPriceCny
-              : existing.cacheReadPrice,
-          description: live.description?.trim() || existing.description,
-          tag: live.tag || existing.tag,
-          longContextBasis: live.longContextBasis ?? existing.longContextBasis,
-          contextWindow: live.contextWindow ?? existing.contextWindow,
-          reasoning: Boolean(live.reasoning ?? existing.reasoning),
-          toolCall: Boolean(live.toolCall ?? existing.toolCall),
-        });
-      } else {
-        map.set(live.id, {
-          id: live.id,
-          vendor: inferVendorFromModelId(live.id, live.vendor),
-          protocol: live.protocol || "OpenAI Compatible",
-          groups: live.groups.length > 0 ? [...live.groups] : ["default"],
-          billing: live.billingType || "token",
-          inPrice: live.inputPriceCny ?? 0,
-          outPrice: live.outputPriceCny ?? 0,
-          cacheReadPrice:
-            typeof live.cacheReadPriceCny === "number" &&
-            Number.isFinite(live.cacheReadPriceCny)
-              ? live.cacheReadPriceCny
-              : null,
-          description: live.description?.trim() || "",
-          tag: live.tag || "",
-          longContextBasis: live.longContextBasis ?? null,
-          contextWindow: live.contextWindow ?? null,
-          reasoning: Boolean(live.reasoning),
-          toolCall: Boolean(live.toolCall),
-        });
-      }
-    }
     return Array.from(map.values());
-  }, [hasModelPlazaData, modelPlazaQuery.data, pricingQuery.data]);
+  }, [
+    hasLiveStatusMeta,
+    hasModelPlazaData,
+    hasServerPricing,
+    modelPlazaQuery.data,
+    pricingQuery.data,
+    statusMetaQuery.data,
+  ]);
 
   const vendorOptions = useMemo(() => {
     const baseSet = new Set<string>(BASE_VENDORS);
@@ -826,6 +956,25 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
     }
   }, [vendorFilter, vendorOptions]);
 
+  const categoryCounts = useMemo(() => {
+    let chat = 0;
+    let image = 0;
+    let tool = 0;
+    for (const m of models) {
+      const bucket = getModelCategoryMeta(m.category).filterBucket;
+      if (bucket === "chat") chat += 1;
+      else if (bucket === "image") image += 1;
+      else tool += 1;
+    }
+    return { all: models.length, chat, image, tool };
+  }, [models]);
+
+  useEffect(() => {
+    if (categoryFilter !== "all" && categoryCounts[categoryFilter] === 0) {
+      setCategoryFilter("all");
+    }
+  }, [categoryCounts, categoryFilter]);
+
   const filteredModels = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
     return models.filter((m) => {
@@ -833,15 +982,22 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
       if (groupFilter !== "全部" && !m.groups.includes(groupFilter)) {
         return false;
       }
+      if (
+        categoryFilter !== "all" &&
+        getModelCategoryMeta(m.category).filterBucket !== categoryFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         m.id.toLowerCase().includes(q) ||
         m.vendor.toLowerCase().includes(q) ||
         m.description.toLowerCase().includes(q) ||
+        getModelCategoryMeta(m.category).label.toLowerCase().includes(q) ||
         m.groups.some((g) => g.toLowerCase().includes(q))
       );
     });
-  }, [models, deferredSearch, vendorFilter, groupFilter]);
+  }, [models, deferredSearch, vendorFilter, groupFilter, categoryFilter]);
 
   const handleOpenExternal = async (url: string) => {
     try {
@@ -859,9 +1015,13 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         pricingQuery.refetch(),
         statusMetaQuery.refetch(),
         channelMonitorQuery.refetch(),
+        siteStatusQuery.refetch(),
       ];
       if (canQueryModelPlaza) {
         tasks.push(modelPlazaQuery.refetch());
+      }
+      if (session?.authenticated) {
+        tasks.push(tokensQuery.refetch());
       }
       await Promise.allSettled(tasks);
       if (!mountedRef.current) return;
@@ -1057,11 +1217,20 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <AppPageHeader
         icon={<Gauge className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
         title="模型广场与测速"
-        subtitle={`${groups.length} 可用分组 / ${models.length} 模型 / ${hasModelPlazaData ? "模型广场专属折扣已同步" : hasLivePricing ? "站点实时元数据已同步" : "内置参考目录"}`}
+        subtitle={
+          <span className="hidden xl:inline">
+            {groups.length} 可用分组 / {models.length} 模型 /{" "}
+            {hasModelPlazaData
+              ? "模型广场专属折扣已同步"
+              : hasLivePricing
+                ? "站点实时元数据已同步"
+                : "内置参考目录"}
+          </span>
+        }
         actions={
           <div className="flex items-center gap-2">
             <Button
@@ -1109,9 +1278,9 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
 
       <div
         id="main-content"
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-5"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-hidden scroll-stable px-6 pb-10 pt-5"
       >
-        <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5">
+        <div className="mx-auto flex w-full min-w-0 max-w-[1060px] flex-col gap-5">
           {/* 1. Live Gateway Status Strip + Classified Diagnostic */}
           <section className="zd-hero space-y-3 rounded-panel px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1532,14 +1701,61 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                   </button>
                 ))}
               </div>
-              <div className="relative w-full sm:w-[260px]">
-                <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-3" />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索模型 ID 或分组..."
-                  className="ps-8 font-mono text-[12.5px]"
-                />
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="模型能力分类筛选"
+                  className="inline-flex items-center gap-1 rounded-[8px] bg-subtle p-[3px] text-[11.5px]"
+                >
+                  {(
+                    [
+                      { key: "all", label: `全部 (${categoryCounts.all})` },
+                      {
+                        key: "chat",
+                        label: `对话编程 (${categoryCounts.chat})`,
+                      },
+                      ...(categoryCounts.image > 0
+                        ? [
+                            {
+                              key: "image" as const,
+                              label: `生图 (${categoryCounts.image})`,
+                            },
+                          ]
+                        : []),
+                      ...(categoryCounts.tool > 0
+                        ? [
+                            {
+                              key: "tool" as const,
+                              label: `工具能力 (${categoryCounts.tool})`,
+                            },
+                          ]
+                        : []),
+                    ] as const
+                  ).map((cat) => (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat.key)}
+                      className={cn(
+                        "rounded-[5px] px-2 py-0.5 font-medium transition-colors",
+                        categoryFilter === cat.key
+                          ? "bg-surface font-semibold text-fg-1 shadow-sm"
+                          : "text-fg-2 hover:text-fg-1",
+                      )}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative w-full sm:w-[240px]">
+                  <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-3" />
+                  <Input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="搜索模型 ID 或分组..."
+                    className="ps-8 font-mono text-[12.5px]"
+                  />
+                </div>
               </div>
             </div>
 
@@ -1591,6 +1807,7 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                           m.longContextBasis,
                         );
                         const ctxText = formatContextWindow(m.contextWindow);
+                        const categoryMeta = getModelCategoryMeta(m.category);
                         return (
                           <tr
                             key={m.id}
@@ -1601,7 +1818,19 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                                 <span className="font-mono font-semibold text-fg-1">
                                   {m.id}
                                 </span>
-                                {m.tag && (
+                                <span
+                                  className={cn(
+                                    "rounded px-1.5 py-px text-[10px] font-medium",
+                                    categoryMeta.isChat
+                                      ? "bg-subtle text-fg-2"
+                                      : categoryMeta.filterBucket === "image"
+                                        ? "bg-warning-soft text-warning-text"
+                                        : "bg-action-soft text-action-text",
+                                  )}
+                                >
+                                  {categoryMeta.label}
+                                </span>
+                                {m.tag && m.tag !== categoryMeta.label && (
                                   <span className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-px text-[10px] font-semibold zd-amber-pill">
                                     <Sparkles className="h-2.5 w-2.5" />
                                     {m.tag}
@@ -1742,19 +1971,31 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                                   <Copy className="h-3.5 w-3.5" />
                                   复制
                                 </Button>
-                                <Button
-                                  type="button"
-                                  variant="neutral"
-                                  size="compact"
-                                  onClick={() =>
-                                    onJumpToApp(
-                                      guessTargetAppForVendor(m.vendor),
-                                    )
-                                  }
-                                >
-                                  去接入
-                                  <ArrowRight className="h-3 w-3" />
-                                </Button>
+                                {categoryMeta.isChat ? (
+                                  <Button
+                                    type="button"
+                                    variant="neutral"
+                                    size="compact"
+                                    onClick={() =>
+                                      onJumpToApp(
+                                        guessTargetAppForVendor(m.vendor),
+                                      )
+                                    }
+                                  >
+                                    去接入
+                                    <ArrowRight className="h-3 w-3" />
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="quiet"
+                                    size="compact"
+                                    disabled
+                                    title={`${categoryMeta.label}模型仅支持通过 API 直接调用，不适用于对话编程客户端`}
+                                  >
+                                    API 直调
+                                  </Button>
+                                )}
                               </div>
                             </td>
                           </tr>

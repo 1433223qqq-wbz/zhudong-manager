@@ -644,15 +644,22 @@ pub async fn login_with_api_key(
         .map(|g| g.name.clone())
         .filter(|s| !s.trim().is_empty());
 
-    let group = account_group.or_else(|| {
-        let (resolved_group, _, _) =
-            resolve_quick_key_group_and_models(input.group.as_deref(), &probe.models);
-        if resolved_group.is_empty() {
-            input.group
-        } else {
-            Some(resolved_group)
+    let group = match account_group {
+        Some(g) => Some(g),
+        None => {
+            let live_meta = ZhudongClient::get_status_meta(&base_url, None).await.ok();
+            let (resolved_group, _, _) = resolve_quick_key_group_and_models(
+                input.group.as_deref(),
+                &probe.models,
+                live_meta.as_ref(),
+            );
+            if resolved_group.is_empty() {
+                input.group
+            } else {
+                Some(resolved_group)
+            }
         }
-    });
+    };
     let label = input.label.or_else(|| {
         probe
             .account_key
@@ -709,21 +716,28 @@ pub async fn refresh_profile(
             if !probe.valid && probe.account_key.is_none() {
                 return Err(format!("API Key 状态异常：{}", probe.message));
             }
-            let updated_quick_group = probe
+            let account_group = probe
                 .account_key
                 .as_ref()
                 .and_then(|ak| ak.groups.first())
                 .map(|g| g.name.clone())
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
+                .filter(|s| !s.trim().is_empty());
+            let updated_quick_group = match account_group {
+                Some(g) => Some(g),
+                None => {
+                    let live_meta = ZhudongClient::get_status_meta(&current.base_url, None)
+                        .await
+                        .ok();
                     let (resolved, _, _) = resolve_quick_key_group_and_models(
                         current.quick_key_group.as_deref(),
                         &probe.models,
+                        live_meta.as_ref(),
                     );
                     (!resolved.is_empty()
                         && current.quick_key_group.as_deref() != Some(resolved.as_str()))
                     .then_some(resolved)
-                });
+                }
+            };
             let store_touch = state.store.clone();
             let session_gen_arc = state.session_generation.clone();
             let maybe_updated = tauri::async_runtime::spawn_blocking(move || {

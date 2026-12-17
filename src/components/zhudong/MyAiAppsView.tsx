@@ -40,6 +40,8 @@ import {
   getAuthModeLabel,
   isAccountAuthMode,
   isJwtAuthMode,
+  isServerPricingSource,
+  isSubscriptionGroup,
   parseZhudongError,
   zhudongApi,
   type Sub2KeyVerificationInput,
@@ -52,9 +54,12 @@ import {
 import {
   buildZhudongSiteUrl,
   deriveCodexCatalogExtraModels,
+  formatGroupRatioText,
   getGroupRatioBadge,
   getZhudongConfigAppId,
   inspectGroupModelOptions,
+  isChatCapableModel,
+  resolveAppRecommendedGroups,
   ZHUDONG_APPS,
   ZHUDONG_DOCS_URL,
   ZHUDONG_FALLBACK_GROUPS,
@@ -62,6 +67,7 @@ import {
   ZHUDONG_SITE_HOST,
   ZHUDONG_SITE_ORIGIN,
   ZHUDONG_SITE_PATHS,
+  type LiveGroupRecommendationCandidate,
   type ZhudongAppSpec,
   type ZhudongManagedAppId,
 } from "@/config/zhudongCatalog";
@@ -767,10 +773,35 @@ export function MyAiAppsView({
     legacyDomainApps,
   ]);
 
-  const hasLivePricing = pricingQuery.data?.source === "live";
+  const hasLivePricing = isServerPricingSource(pricingQuery.data?.source);
+  const hasAvailableGroupsResponse =
+    isAccountLoggedIn &&
+    availableGroupsQuery.isSuccess &&
+    Array.isArray(availableGroupsQuery.data);
   const hasLiveGroupFilter =
     hasLivePricing ||
+    hasAvailableGroupsResponse ||
     Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
+
+  const pricingGroupLookup = useMemo(() => {
+    const byId = new Map<
+      number,
+      NonNullable<typeof pricingQuery.data>["groups"][number]
+    >();
+    const byName = new Map<
+      string,
+      NonNullable<typeof pricingQuery.data>["groups"][number]
+    >();
+    for (const g of pricingQuery.data?.groups ?? []) {
+      if (typeof g.id === "number" && g.id > 0) {
+        byId.set(g.id, g);
+      }
+      if (g.name?.trim()) {
+        byName.set(g.name.trim(), g);
+      }
+    }
+    return { byId, byName };
+  }, [pricingQuery.data?.groups]);
 
   const groupIdByName = useMemo(() => {
     const map = new Map<string, number>();
@@ -788,119 +819,231 @@ export function MyAiAppsView({
   }, [availableGroupsQuery.data, pricingQuery.data?.groups]);
 
   const availableGroups = useMemo(() => {
-    if (availableGroupsQuery.data && availableGroupsQuery.data.length > 0) {
+    if (hasAvailableGroupsResponse && availableGroupsQuery.data) {
       const seen = new Set<string>();
-      const list: { id: number | null; name: string; ratioText: string }[] = [];
+      const list: {
+        id: number | null;
+        name: string;
+        ratioText: string;
+        platform: string;
+        billingType: string;
+        subscriptionType: string;
+        isSubscription: boolean;
+      }[] = [];
       for (const g of availableGroupsQuery.data) {
-        if (!g.name || seen.has(g.name)) continue;
+        const name = g.name?.trim();
+        if (!name || seen.has(name)) continue;
         if (g.status && g.status.toLowerCase() === "disabled") continue;
-        seen.add(g.name);
-        const eff = g.userRateMultiplier ?? g.rateMultiplier;
+        seen.add(name);
+        const liveMeta =
+          (g.id > 0 ? pricingGroupLookup.byId.get(g.id) : undefined) ??
+          pricingGroupLookup.byName.get(name);
+        const isSub = isSubscriptionGroup(g) || isSubscriptionGroup(liveMeta);
+        const ratioText = formatGroupRatioText({
+          ratio: liveMeta?.ratio ?? g.rateMultiplier,
+          rateMultiplier: g.rateMultiplier,
+          userRateMultiplier:
+            g.userRateMultiplier ?? liveMeta?.userRateMultiplier,
+          effectiveMultiplier: liveMeta?.effectiveMultiplier,
+          ratioLabel: liveMeta?.ratioLabel,
+          billingLabel: liveMeta?.billingLabel,
+          billingType: liveMeta?.billingType,
+          subscriptionType: g.subscriptionType || liveMeta?.subscriptionType,
+          isSubscription: isSub,
+        });
         list.push({
           id: g.id > 0 ? g.id : null,
-          name: g.name,
-          ratioText:
-            typeof eff === "number" && eff > 0
-              ? `${eff.toFixed(2)}x`
-              : "标准倍率",
+          name,
+          ratioText,
+          platform: g.platform || liveMeta?.platform || "",
+          billingType: liveMeta?.billingType || "",
+          subscriptionType:
+            g.subscriptionType || liveMeta?.subscriptionType || "",
+          isSubscription: isSub,
         });
       }
-      if (list.length > 0) {
-        return list;
-      }
+      return list;
     }
 
     if (hasLiveGroupFilter && pricingQuery.data) {
       const names = new Set<string>();
-      const list: { id: number | null; name: string; ratioText: string }[] = [];
+      const list: {
+        id: number | null;
+        name: string;
+        ratioText: string;
+        platform: string;
+        billingType: string;
+        subscriptionType: string;
+        isSubscription: boolean;
+      }[] = [];
       for (const g of pricingQuery.data.groups) {
-        if (!g.name || g.usable === false || names.has(g.name)) continue;
-        names.add(g.name);
+        const name = g.name?.trim();
+        if (!name || g.usable === false || names.has(name)) continue;
+        names.add(name);
         list.push({
           id: typeof g.id === "number" && g.id > 0 ? g.id : null,
-          name: g.name,
-          ratioText:
-            g.ratioLabel?.trim() ||
-            (typeof g.ratio === "number" && g.ratio > 0
-              ? `${g.ratio.toFixed(2)}x`
-              : "标准倍率"),
+          name,
+          ratioText: formatGroupRatioText(g),
+          platform: g.platform || "",
+          billingType: g.billingType || "",
+          subscriptionType: g.subscriptionType || "",
+          isSubscription: isSubscriptionGroup(g),
         });
-      }
-      if (list.length === 0) {
-        return [{ id: null, name: "default", ratioText: "标准倍率" }];
       }
       return list;
     }
 
     const map = new Map<
       string,
-      { id: number | null; name: string; ratioText: string }
+      {
+        id: number | null;
+        name: string;
+        ratioText: string;
+        platform: string;
+        billingType: string;
+        subscriptionType: string;
+        isSubscription: boolean;
+      }
     >();
     for (const g of ZHUDONG_FALLBACK_GROUPS) {
-      map.set(g.name, { id: null, name: g.name, ratioText: g.ratioText });
+      map.set(g.name, {
+        id: g.groupId ?? null,
+        name: g.name,
+        ratioText: g.ratioText,
+        platform: "",
+        billingType: g.ratioText.includes("按次")
+          ? "per_call"
+          : g.numericRatio === 0
+            ? "subscription"
+            : "token",
+        subscriptionType: g.numericRatio === 0 ? "subscription" : "standard",
+        isSubscription: g.numericRatio === 0,
+      });
     }
     for (const g of pricingQuery.data?.groups ?? []) {
-      if (!g.name) continue;
-      const existing = map.get(g.name);
-      const liveRatio =
-        g.ratioLabel?.trim() ||
-        (typeof g.ratio === "number" && g.ratio > 0
-          ? `${g.ratio.toFixed(2)}x`
-          : undefined);
-      map.set(g.name, {
+      const name = g.name?.trim();
+      if (!name) continue;
+      const existing = map.get(name);
+      const liveRatio = formatGroupRatioText(g);
+      map.set(name, {
         id:
           typeof g.id === "number" && g.id > 0 ? g.id : (existing?.id ?? null),
-        name: g.name,
+        name,
         ratioText: liveRatio || existing?.ratioText || "标准倍率",
+        platform: g.platform || existing?.platform || "",
+        billingType: g.billingType || existing?.billingType || "",
+        subscriptionType:
+          g.subscriptionType || existing?.subscriptionType || "",
+        isSubscription:
+          isSubscriptionGroup(g) || Boolean(existing?.isSubscription),
       });
     }
     return Array.from(map.values());
-  }, [availableGroupsQuery.data, hasLiveGroupFilter, pricingQuery.data]);
+  }, [
+    availableGroupsQuery.data,
+    hasAvailableGroupsResponse,
+    hasLiveGroupFilter,
+    pricingGroupLookup,
+    pricingQuery.data,
+  ]);
 
   const usableGroupNameSet = useMemo(
     () => new Set(availableGroups.map((g) => g.name)),
     [availableGroups],
   );
 
+  const liveModelsByGroup = useMemo(() => {
+    const map = new Map<
+      string,
+      NonNullable<typeof pricingQuery.data>["models"]
+    >();
+    for (const m of pricingQuery.data?.models ?? []) {
+      for (const rawGroup of m.groups) {
+        const g = rawGroup.trim();
+        if (!g) continue;
+        const bucket = map.get(g);
+        if (bucket) {
+          bucket.push(m);
+        } else {
+          map.set(g, [m]);
+        }
+      }
+    }
+    return map;
+  }, [pricingQuery.data?.models]);
+
+  const liveGroupRecommendations = useMemo<LiveGroupRecommendationCandidate[]>(
+    () =>
+      availableGroups.map((g) => ({
+        name: g.name,
+        platform: g.platform,
+        billingType: g.billingType,
+        subscriptionType: g.subscriptionType,
+        isSubscription: g.isSubscription,
+        usable: true,
+        models: liveModelsByGroup.get(g.name) ?? [],
+      })),
+    [availableGroups, liveModelsByGroup],
+  );
+
   const liveGroupRatioByName = useMemo(() => {
     const map = new Map<string, string>();
     for (const g of pricingQuery.data?.groups ?? []) {
-      if (!g.name) continue;
-      map.set(
-        g.name,
-        g.ratioLabel?.trim() ||
-          (typeof g.ratio === "number" && g.ratio > 0
-            ? `${g.ratio.toFixed(2)}x`
-            : "标准倍率"),
-      );
+      const name = g.name?.trim();
+      if (!name) continue;
+      map.set(name, formatGroupRatioText(g));
+    }
+    for (const g of availableGroups) {
+      if (g.name && g.ratioText) {
+        map.set(g.name, g.ratioText);
+      }
     }
     return map;
-  }, [pricingQuery.data?.groups]);
+  }, [availableGroups, pricingQuery.data?.groups]);
 
   const getLiveGroupRatioBadge = (
     groupName: string | null | undefined,
   ): string => {
-    if (!groupName) return getGroupRatioBadge(groupName);
-    return liveGroupRatioByName.get(groupName) ?? getGroupRatioBadge(groupName);
+    const trimmed = groupName?.trim();
+    if (!trimmed) return getGroupRatioBadge(groupName);
+    const live = liveGroupRatioByName.get(trimmed);
+    if (live) return live;
+    if (hasLiveGroupFilter) return "标准倍率";
+    return getGroupRatioBadge(trimmed);
   };
 
-  const effectiveRecommendedGroups = useMemo(() => {
-    if (hasLiveGroupFilter && availableGroups.length > 0) {
-      return selectedApp.recommendedGroups.filter((g) =>
-        usableGroupNameSet.has(g),
-      );
-    }
-    return selectedApp.recommendedGroups;
-  }, [
-    availableGroups.length,
-    hasLiveGroupFilter,
-    selectedApp.recommendedGroups,
-    usableGroupNameSet,
-  ]);
+  const getRecommendedGroupsForApp = (app: ZhudongAppSpec): string[] =>
+    resolveAppRecommendedGroups({
+      app,
+      liveGroups: liveGroupRecommendations,
+      hasLiveGroups: hasLiveGroupFilter && liveGroupRecommendations.length > 0,
+    });
+
+  const effectiveRecommendedGroups = useMemo(
+    () =>
+      resolveAppRecommendedGroups({
+        app: selectedApp,
+        liveGroups: liveGroupRecommendations,
+        hasLiveGroups:
+          hasLiveGroupFilter && liveGroupRecommendations.length > 0,
+      }),
+    [hasLiveGroupFilter, liveGroupRecommendations, selectedApp],
+  );
+
+  const firstChatAvailableGroup = useMemo(() => {
+    const found = liveGroupRecommendations.find((g) => {
+      const models = g.models ?? [];
+      if (models.length === 0) return true;
+      return models.some((m) => isChatCapableModel(m.id, m));
+    });
+    return found?.name ?? availableGroups[0]?.name;
+  }, [availableGroups, liveGroupRecommendations]);
 
   const primaryRecommendedGroup =
     hasLiveGroupFilter && availableGroups.length > 0
-      ? (effectiveRecommendedGroups[0] ?? availableGroups[0].name)
+      ? (effectiveRecommendedGroups[0] ??
+        firstChatAvailableGroup ??
+        availableGroups[0].name)
       : (selectedApp.recommendedGroups[0] ?? ZHUDONG_FALLBACK_GROUPS[0].name);
 
   useEffect(() => {
@@ -1360,17 +1503,19 @@ export function MyAiAppsView({
     }
 
     if (createdToken && shouldInject) {
-      const options = getModelOptionsFor(
+      const resolution = getModelResolutionFor(
         targetApp,
         resolvedGroup,
         createdToken,
       );
-      if (options.length === 0) {
+      if (resolution.options.length === 0) {
         toast.warning(
-          `密钥「${createdToken.name}」已创建，但分组「${resolvedGroup}」当前暂无可用模型，未自动写入 ${targetApp.name}`,
+          resolution.isNonChatOnlyGroup
+            ? `密钥「${createdToken.name}」已创建，但分组「${resolvedGroup}」仅含生图/工具模型，不适用于对话编程客户端，未自动写入 ${targetApp.name}`
+            : `密钥「${createdToken.name}」已创建，但分组「${resolvedGroup}」当前暂无可用模型，未自动写入 ${targetApp.name}`,
         );
       } else {
-        await handleInjectToken(createdToken, options[0], targetApp);
+        await handleInjectToken(createdToken, resolution.options[0], targetApp);
       }
     }
   };
@@ -1617,11 +1762,14 @@ export function MyAiAppsView({
         quotaCny: 0,
       });
       const group = created.group || primaryRecommendedGroup;
-      const modelOptions = getModelOptionsFor(targetApp, group, created);
+      const resolution = getModelResolutionFor(targetApp, group, created);
+      const modelOptions = resolution.options;
       const model = modelOptions[0] ?? "";
       if (!model) {
         toast.warning(
-          `已创建「${group}」密钥，但该分组当前暂无可用模型，未自动写入 ${targetApp.name}`,
+          resolution.isNonChatOnlyGroup
+            ? `已创建「${group}」密钥，但该分组仅含生图/工具模型，不适用于对话编程客户端，未自动写入 ${targetApp.name}`
+            : `已创建「${group}」密钥，但该分组当前暂无可用模型，未自动写入 ${targetApp.name}`,
         );
         return;
       }
@@ -1819,10 +1967,7 @@ export function MyAiAppsView({
   const pickDefaultBatchTokenForApp = (
     app: ZhudongAppSpec,
   ): ZhudongToken | undefined => {
-    const recGroups =
-      hasLiveGroupFilter && availableGroups.length > 0
-        ? app.recommendedGroups.filter((g) => usableGroupNameSet.has(g))
-        : app.recommendedGroups;
+    const recGroups = getRecommendedGroupsForApp(app);
     const isCompatible = (t: ZhudongToken) =>
       !isTokenGroupUnavailable(t) &&
       getModelOptionsFor(app, t.group, t).length > 0;
@@ -2203,7 +2348,7 @@ export function MyAiAppsView({
       : false);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <AppPageHeader
         icon={
           <Sparkles className="h-5 w-5 text-action-text" strokeWidth={1.7} />
@@ -2276,9 +2421,9 @@ export function MyAiAppsView({
 
       <div
         id="main-content"
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-4"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-hidden scroll-stable px-6 pb-10 pt-4"
       >
-        <div className="mx-auto flex w-full max-w-[1060px] flex-col gap-5">
+        <div className="mx-auto flex w-full min-w-0 max-w-[1060px] flex-col gap-5">
           {/* 0. Legacy Domain Migration Banner */}
           {legacyDomainApps.length > 0 && (
             <section
@@ -2851,8 +2996,8 @@ export function MyAiAppsView({
 
           {/* 3. Token & Group Cards Section */}
           <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <h3 className="m-0 text-section text-fg-1">
                   可用分组密钥（优先展示 {selectedApp.shortName} 推荐线路）
                 </h3>
@@ -2865,18 +3010,36 @@ export function MyAiAppsView({
                   type="button"
                   variant="quiet"
                   size="compact"
-                  disabled={tokensQuery.isFetching || pricingQuery.isFetching}
-                  onClick={() =>
-                    void Promise.allSettled([
+                  disabled={
+                    tokensQuery.isFetching ||
+                    pricingQuery.isFetching ||
+                    availableGroupsQuery.isFetching
+                  }
+                  onClick={() => {
+                    const tasks: Promise<unknown>[] = [
                       tokensQuery.refetch(),
                       pricingQuery.refetch(),
-                    ])
-                  }
+                      syncStatusQuery.refetch(),
+                      siteStatusQuery.refetch(),
+                    ];
+                    if (isAccountLoggedIn) {
+                      tasks.push(availableGroupsQuery.refetch());
+                    }
+                    if (isJwt) {
+                      tasks.push(verificationFactorsQuery.refetch());
+                    }
+                    if (isApiKeyMode) {
+                      tasks.push(quickKeyBillingQuery.refetch());
+                    }
+                    void Promise.allSettled(tasks);
+                  }}
                 >
                   <RefreshCw
                     className={cn(
                       "h-3.5 w-3.5",
-                      (tokensQuery.isFetching || pricingQuery.isFetching) &&
+                      (tokensQuery.isFetching ||
+                        pricingQuery.isFetching ||
+                        availableGroupsQuery.isFetching) &&
                         "animate-spin",
                     )}
                   />
@@ -3106,11 +3269,9 @@ export function MyAiAppsView({
                                   className="inline-flex items-center gap-1 rounded bg-subtle px-2 py-0.5 text-[11px] font-medium text-fg-1"
                                 >
                                   {g.name}
-                                  {g.rateMultiplier > 0 && (
-                                    <span className="font-mono text-action-text">
-                                      {g.rateMultiplier.toFixed(2)}x
-                                    </span>
-                                  )}
+                                  <span className="font-mono text-action-text">
+                                    {formatGroupRatioText(g)}
+                                  </span>
                                 </span>
                               ),
                             )}
@@ -3158,14 +3319,14 @@ export function MyAiAppsView({
                   !tokensQuery.isError &&
                   !hasRecommendedGroupToken &&
                   (() => {
-                    const quickCreateModel =
-                      getModelOptionsFor(
-                        selectedApp,
-                        primaryRecommendedGroup,
-                      )[0] ?? "";
+                    const quickCreateRes = getModelResolutionFor(
+                      selectedApp,
+                      primaryRecommendedGroup,
+                    );
+                    const quickCreateModel = quickCreateRes.options[0] ?? "";
                     return (
                       <div className="flex flex-wrap items-center justify-between gap-4 rounded-panel border border-dashed border-[var(--zd-brand-border)] bg-primary/10 p-4">
-                        <div className="space-y-1">
+                        <div className="min-w-0 flex-1 basis-[260px] space-y-1">
                           <div className="flex items-center gap-2 text-[14px] font-semibold text-fg-1">
                             <Sparkles className="h-4 w-4 text-action-text" />
                             <span>
@@ -3183,6 +3344,8 @@ export function MyAiAppsView({
                                 </span>
                                 ）。
                               </>
+                            ) : quickCreateRes.isNonChatOnlyGroup ? (
+                              `当前分组「${primaryRecommendedGroup}」仅含生图/工具模型，不适用于对话编程客户端，请点击上方「新建分组密钥」选择对话分组。`
                             ) : (
                               `当前分组「${primaryRecommendedGroup}」暂无可用模型，请点击上方「新建分组密钥」选择其他可用分组。`
                             )}
@@ -3199,7 +3362,9 @@ export function MyAiAppsView({
                           }
                           title={
                             !quickCreateModel
-                              ? `分组「${primaryRecommendedGroup}」当前暂无可用模型`
+                              ? quickCreateRes.isNonChatOnlyGroup
+                                ? `分组「${primaryRecommendedGroup}」仅含生图/工具模型，不适用于对话编程客户端`
+                                : `分组「${primaryRecommendedGroup}」当前暂无可用模型`
                               : undefined
                           }
                           onClick={() => void handleQuickCreateAndInject()}
@@ -3289,6 +3454,8 @@ export function MyAiAppsView({
                         token,
                       );
                       const modelOptions = modelResolution.options;
+                      const isNonChatOnlyGroup =
+                        modelResolution.isNonChatOnlyGroup;
                       const hasModelLimitsConflict =
                         modelResolution.hasModelLimitsConflict;
                       const selectedModel = getSelectedModelForCard(
@@ -3302,6 +3469,7 @@ export function MyAiAppsView({
                       const hasStaleWrittenModel = Boolean(
                         isActive &&
                           configuredModel &&
+                          !isNonChatOnlyGroup &&
                           modelResolution.groupModels.length > 0 &&
                           !modelResolution.groupModels.includes(
                             configuredModel,
@@ -3330,17 +3498,19 @@ export function MyAiAppsView({
                           : isDepletedToken
                             ? "该密钥额度已用尽，无法写入配置"
                             : isRemoteHashedOnly
-                              ? "该密钥仅前缀可见（服务端哈希存储），请先补录本地明文、轮换生成新密钥或新建托管密钥"
+                              ? "该密钥仅前缀可见（服务端哈希存储），请先补录本地明文、轮换新密钥或新建托管密钥"
                               : undefined;
                       const injectDisabledTitle = unavailableReason
                         ? unavailableReason
                         : isGroupUnavailable
                           ? "该分组已在站点下架或当前账号不可用，无法写入配置"
-                          : hasModelLimitsConflict
-                            ? `该密钥模型限制（${(modelResolution.tokenLimits ?? []).join("、")}）与「${token.group || "default"}」分组可用模型（${modelResolution.groupModels.join("、")}）冲突，请先解除模型限制`
-                            : isNoAvailableModels
-                              ? "该分组当前暂无可用模型，无法写入配置"
-                              : undefined;
+                          : isNonChatOnlyGroup
+                            ? "该分组仅含生图/工具模型，不适用于对话编程客户端"
+                            : hasModelLimitsConflict
+                              ? `该密钥模型限制（${(modelResolution.tokenLimits ?? []).join("、")}）与「${token.group || "default"}」分组可用模型（${modelResolution.groupModels.join("、")}）冲突，请先解除模型限制`
+                              : isNoAvailableModels
+                                ? "该分组当前暂无可用模型，无法写入配置"
+                                : undefined;
                       const quotaLabel = token.unlimitedQuota
                         ? "不限额度"
                         : `剩余 ${formatCny(token.remainCny, 2)}`;
@@ -3354,13 +3524,13 @@ export function MyAiAppsView({
                         <div
                           key={`${token.id}-${token.maskedKey}`}
                           className={cn(
-                            "zd-card flex flex-col gap-2.5 rounded-panel px-4 py-3.5 transition-all",
+                            "zd-card flex min-w-0 flex-col gap-2.5 rounded-panel px-4 py-3.5 transition-all",
                             isActive &&
                               "border-[var(--zd-brand-border)] ring-1 ring-[var(--zd-brand-border)]",
                             isUnavailableToken && "opacity-65",
                           )}
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="min-w-0 flex-1 space-y-1.5">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="truncate text-[14px] font-semibold text-fg-1">
@@ -3374,6 +3544,14 @@ export function MyAiAppsView({
                                 {recommended && (
                                   <span className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold zd-amber-pill">
                                     推荐线路
+                                  </span>
+                                )}
+                                {isNonChatOnlyGroup && (
+                                  <span
+                                    title="该分组仅含生图/工具模型，不适用于对话编程客户端"
+                                    className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] font-semibold text-fg-2"
+                                  >
+                                    仅生图/工具模型
                                   </span>
                                 )}
                                 {isRemoteHashedOnly && (
@@ -3521,7 +3699,7 @@ export function MyAiAppsView({
                               </div>
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex max-w-full flex-wrap items-center gap-2">
                               <Select
                                 disabled={modelOptions.length === 0}
                                 value={
@@ -3540,9 +3718,11 @@ export function MyAiAppsView({
                                 >
                                   <SelectValue
                                     placeholder={
-                                      hasModelLimitsConflict
-                                        ? "模型限制与分组冲突"
-                                        : "该分组暂无可用模型"
+                                      isNonChatOnlyGroup
+                                        ? "仅含生图/工具模型"
+                                        : hasModelLimitsConflict
+                                          ? "模型限制与分组冲突"
+                                          : "该分组暂无可用模型"
                                     }
                                   />
                                 </SelectTrigger>
@@ -3686,13 +3866,28 @@ export function MyAiAppsView({
                             </div>
                           </div>
 
+                          {/* Non-chat-only group hint (e.g. GPT生图) */}
+                          {isNonChatOnlyGroup && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-subtle/80 px-3 py-2 text-[12px] text-fg-2">
+                              <span className="min-w-0 flex-1 basis-[240px] leading-snug">
+                                该分组仅含生图/工具模型
+                                {modelResolution.filteredNonChatModels.length >
+                                0
+                                  ? `（如 ${modelResolution.filteredNonChatModels.slice(0, 3).join("、")}${modelResolution.filteredNonChatModels.length > 3 ? " 等" : ""}）`
+                                  : ""}
+                                ，不适用于对话编程客户端，请使用对话分组密钥或通过
+                                API 直接调用。
+                              </span>
+                            </div>
+                          )}
+
                           {/* Explicit 3-action panel for remote hashed keys without cached local plaintext */}
                           {isRemoteHashedOnly && (
-                            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-control border border-warning/40 bg-warning-soft/65 px-3 py-2.5 text-[12px] text-warning-text">
-                              <span className="min-w-0 flex-1 leading-relaxed">
-                                该密钥为网页端或其他设备创建，服务端仅保存不可逆哈希，本地暂无明文，不能直接注入客户端。请选择以下任一方式托管：
+                            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-control border border-warning/40 bg-warning-soft/65 px-3 py-2 text-[12px] text-warning-text">
+                              <span className="min-w-0 flex-1 basis-[260px] leading-snug">
+                                服务端仅存哈希，本地无明文，需托管后才能注入客户端：
                               </span>
-                              <div className="flex flex-wrap items-center gap-1.5">
+                              <div className="flex max-w-full flex-wrap items-center gap-1.5">
                                 <Button
                                   type="button"
                                   variant="neutral"
@@ -3711,7 +3906,7 @@ export function MyAiAppsView({
                                   onClick={() => handleOpenRotateModal(token)}
                                 >
                                   <RotateCw className="h-3.5 w-3.5" />
-                                  轮换生成新密钥
+                                  轮换新密钥
                                 </Button>
                                 <Button
                                   type="button"
@@ -3725,7 +3920,7 @@ export function MyAiAppsView({
                                   }
                                 >
                                   <Plus className="h-3.5 w-3.5" />
-                                  新建管家托管密钥
+                                  新建托管密钥
                                 </Button>
                               </div>
                             </div>
@@ -3733,7 +3928,7 @@ export function MyAiAppsView({
 
                           {hasModelLimitsConflict && (
                             <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-control border border-warning/40 bg-warning-soft/80 px-3 py-2 text-[12px] text-warning-text">
-                              <span className="min-w-0 flex-1 leading-relaxed">
+                              <span className="min-w-0 flex-1 basis-[240px] leading-relaxed">
                                 该密钥在后台设置了模型白名单（
                                 <span className="font-mono">
                                   {(modelResolution.tokenLimits ?? []).join(
@@ -3910,6 +4105,13 @@ export function MyAiAppsView({
                   ))}
                 </SelectContent>
               </Select>
+              {getModelResolutionFor(selectedApp, newTokenGroup)
+                .isNonChatOnlyGroup && (
+                <p className="m-0 rounded-control border border-warning/40 bg-warning-soft/60 px-2.5 py-1.5 text-[11.5px] text-warning-text">
+                  该分组仅含生图/工具模型，不适用于对话编程客户端；创建后仅保存密钥供
+                  API 调用，不会自动写入 {selectedApp.name}。
+                </p>
+              )}
             </label>
 
             {availableGroups.filter(
@@ -4335,6 +4537,13 @@ export function MyAiAppsView({
                   ))}
                 </SelectContent>
               </Select>
+              {getModelResolutionFor(selectedApp, editGroup)
+                .isNonChatOnlyGroup && (
+                <p className="m-0 rounded-control border border-warning/40 bg-warning-soft/60 px-2.5 py-1.5 text-[11.5px] text-warning-text">
+                  该分组仅含生图/工具模型，不适用于对话编程客户端，仅适合通过
+                  API 直接调用。
+                </p>
+              )}
             </label>
 
             <div className="flex items-center justify-between rounded-control border border-border bg-muted/50 px-3 py-2">
@@ -4512,6 +4721,9 @@ export function MyAiAppsView({
               const batchLimitsConflict = Boolean(
                 batchResolution?.hasModelLimitsConflict,
               );
+              const batchNonChatOnly = Boolean(
+                batchResolution?.isNonChatOnlyGroup,
+              );
               const batchGroupUnavailable = Boolean(
                 batchToken && isTokenGroupUnavailable(batchToken),
               );
@@ -4562,9 +4774,11 @@ export function MyAiAppsView({
                           <span className="rounded-full bg-warning-soft px-2 py-0.5 text-[10.5px] font-medium text-warning-text">
                             {batchGroupUnavailable
                               ? "分组不可用 · 将跳过"
-                              : batchLimitsConflict
-                                ? "模型限制冲突 · 将跳过"
-                                : "无可用模型 · 将跳过"}
+                              : batchNonChatOnly
+                                ? "仅生图/工具 · 将跳过"
+                                : batchLimitsConflict
+                                  ? "模型限制冲突 · 将跳过"
+                                  : "无可用模型 · 将跳过"}
                           </span>
                         )}
                       </div>
@@ -4579,7 +4793,9 @@ export function MyAiAppsView({
                         {!batchToken ? (
                           "暂无已启用密钥"
                         ) : isBatchRowIncompatible ? (
-                          batchLimitsConflict ? (
+                          batchNonChatOnly ? (
+                            "该分组仅含生图/工具模型，不适用于对话编程客户端，请切换右侧密钥（否则批量写入时将跳过）"
+                          ) : batchLimitsConflict ? (
                             "当前密钥模型限制与所属分组不匹配，请先解除限制或切换右侧密钥（否则批量写入时将跳过）"
                           ) : (
                             "当前密钥分组无可用模型，请切换右侧密钥（否则批量写入时将跳过）"

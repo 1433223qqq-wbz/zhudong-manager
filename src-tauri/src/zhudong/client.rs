@@ -6,7 +6,7 @@
 //! - 金额与配额全链路 1:1 人民币元 `f64`，绝不对原生 `/api/v1/*` 或 `/v1/account/*` 做 500,000 换算
 //! - 彻底移除旧版 `POST /api/token/batch/keys`；严禁在日志或错误文本中泄漏任何明文凭据
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -21,22 +21,23 @@ use reqwest::header::{
 use serde_json::{json, Value};
 
 use super::types::{
-    fallback_groups, fallback_models, infer_vendor, is_known_zhudong_host, is_legacy_zhudong_host,
-    is_masked_api_key, mask_secret, normalize_api_key, quota_to_cny, round_cny, zhudong_user_agent,
-    Sub2AccountGroupInfo, Sub2AccountKeyInfo, Sub2AvailableGroup, Sub2BalancePurchaseResult,
-    Sub2BoostItem, Sub2BoostSummary, Sub2ChannelMonitorSnapshot, Sub2CreatePaymentOrderInput,
-    Sub2GroupMetaItem, Sub2KeyModelLimits, Sub2KeyVerificationInput, Sub2ModelPlazaGroup,
-    Sub2ModelPlazaModel, Sub2ModelPlazaResponse, Sub2ModelPricing, Sub2MonitorHealth,
-    Sub2MonitorLatency, Sub2MonitorMetrics, Sub2MonitorTrendPoint, Sub2PaymentConfig,
-    Sub2PaymentMethod, Sub2PaymentOrderResult, Sub2PeakValleyState, Sub2PlanItem,
-    Sub2PublicSettings, Sub2RedeemHistoryItem, Sub2RedeemHistoryPage, Sub2StatusMeta,
-    Sub2SubscriptionItem, Sub2SubscriptionOverview, Sub2SubscriptionWindowProgress,
-    Sub2UsageModelStat, Sub2UsageSnapshot, Sub2UsageStats, Sub2UsageTrendPoint,
-    Sub2VerificationFactors, ZhudongCreateTokenInput, ZhudongGroupInfo, ZhudongKeyBilling,
-    ZhudongLogItem, ZhudongLogsPage, ZhudongLogsQuery, ZhudongLogsSummary, ZhudongModelInfo,
-    ZhudongPricingSnapshot, ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse,
-    ZhudongTopupResult, ZhudongUpdateTokenInput, ZhudongUserProfile, DEFAULT_PURCHASE_PATH,
-    DEFAULT_QQ_GROUP, DEFAULT_QUOTA_PER_UNIT,
+    classify_model_category, fallback_groups, fallback_models, infer_default_modalities,
+    infer_vendor, is_known_zhudong_host, is_legacy_zhudong_host, is_masked_api_key, mask_secret,
+    normalize_api_key, quota_to_cny, round_cny, zhudong_user_agent, Sub2AccountGroupInfo,
+    Sub2AccountKeyInfo, Sub2AvailableGroup, Sub2BalancePurchaseResult, Sub2BoostItem,
+    Sub2BoostSummary, Sub2ChannelMonitorSnapshot, Sub2CreatePaymentOrderInput, Sub2GroupMetaItem,
+    Sub2KeyModelLimits, Sub2KeyVerificationInput, Sub2ModelPlazaGroup, Sub2ModelPlazaModel,
+    Sub2ModelPlazaResponse, Sub2ModelPricing, Sub2MonitorHealth, Sub2MonitorLatency,
+    Sub2MonitorMetrics, Sub2MonitorTrendPoint, Sub2PaymentConfig, Sub2PaymentMethod,
+    Sub2PaymentOrderResult, Sub2PeakValleyState, Sub2PlanItem, Sub2PublicSettings,
+    Sub2RedeemHistoryItem, Sub2RedeemHistoryPage, Sub2StatusMeta, Sub2SubscriptionItem,
+    Sub2SubscriptionOverview, Sub2SubscriptionWindowProgress, Sub2UsageModelStat,
+    Sub2UsageSnapshot, Sub2UsageStats, Sub2UsageTrendPoint, Sub2VerificationFactors,
+    ZhudongCreateTokenInput, ZhudongGroupInfo, ZhudongKeyBilling, ZhudongLogItem, ZhudongLogsPage,
+    ZhudongLogsQuery, ZhudongLogsSummary, ZhudongModelInfo, ZhudongPricingSnapshot,
+    ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse, ZhudongTopupResult,
+    ZhudongUpdateTokenInput, ZhudongUserProfile, DEFAULT_PURCHASE_PATH, DEFAULT_QQ_GROUP,
+    DEFAULT_QUOTA_PER_UNIT,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1165,6 +1166,27 @@ pub(crate) fn parse_status_meta(data: &Value) -> Sub2StatusMeta {
                             gn
                         }
                     };
+                    let subscription_type = {
+                        let s = str_field(g, &["subscription_type", "subscriptionType"]);
+                        if s.is_empty() {
+                            "standard".to_string()
+                        } else {
+                            s
+                        }
+                    };
+                    let billing_type = {
+                        let b = str_field(g, &["billing_type", "billingType"]);
+                        if b.is_empty() {
+                            "token".to_string()
+                        } else {
+                            b
+                        }
+                    };
+                    let is_subscription = opt_bool_field(g, &["is_subscription", "isSubscription"])
+                        .unwrap_or_else(|| {
+                            billing_type.eq_ignore_ascii_case("subscription")
+                                || subscription_type.eq_ignore_ascii_case("subscription")
+                        });
                     Some(Sub2GroupMetaItem {
                         group_id: i64_field(g, &["group_id", "id"]),
                         name,
@@ -1176,22 +1198,9 @@ pub(crate) fn parse_status_meta(data: &Value) -> Sub2StatusMeta {
                             g,
                             &["effective_multiplier", "effectiveMultiplier"],
                         ),
-                        subscription_type: {
-                            let s = str_field(g, &["subscription_type", "subscriptionType"]);
-                            if s.is_empty() {
-                                "standard".to_string()
-                            } else {
-                                s
-                            }
-                        },
-                        billing_type: {
-                            let b = str_field(g, &["billing_type", "billingType"]);
-                            if b.is_empty() {
-                                "token".to_string()
-                            } else {
-                                b
-                            }
-                        },
+                        subscription_type,
+                        is_subscription,
+                        billing_type,
                         billing_label: str_field(g, &["billing_label", "billingLabel"]),
                         ratio_label: str_field(g, &["ratio_label", "ratioLabel", "billing_label"]),
                         is_valley: opt_bool_field(g, &["is_valley", "isValley"]),
@@ -1388,8 +1397,10 @@ pub(crate) fn parse_sub2_key_item(
         round_cny((quota_cny - used_cny).max(0.0))
     };
 
-    let group_id = opt_i64_field(item, &["group_id", "groupId"]).filter(|&gid| gid > 0);
     let mut group_ids = i64_vec_field(item, &["group_ids", "groupIds"]);
+    let group_id = opt_i64_field(item, &["group_id", "groupId"])
+        .filter(|&gid| gid > 0)
+        .or_else(|| group_ids.iter().copied().find(|&gid| gid > 0));
     if let Some(gid) = group_id {
         if !group_ids.contains(&gid) {
             group_ids.insert(0, gid);
@@ -1403,6 +1414,11 @@ pub(crate) fn parse_sub2_key_item(
         .map(str::to_string)
         .or_else(|| opt_str_field(item, &["group_name", "groupName"]))
         .or_else(|| group_id.and_then(|gid| group_name_map.get(&gid).cloned()))
+        .or_else(|| {
+            group_ids
+                .iter()
+                .find_map(|gid| group_name_map.get(gid).cloned())
+        })
         .or_else(|| {
             item.get("group")
                 .and_then(Value::as_str)
@@ -1470,7 +1486,17 @@ pub(crate) fn parse_sub2_key_item(
 
 fn parse_model_pricing(val: Option<&Value>) -> Option<Sub2ModelPricing> {
     let obj = val.filter(|v| v.is_object())?;
-    let input_price = round_cny(f64_field(obj, &["input_price", "inputPrice", "input"]));
+    let input_price = round_cny(f64_field(
+        obj,
+        &[
+            "input_price",
+            "inputPrice",
+            "input",
+            "per_call",
+            "perCall",
+            "price",
+        ],
+    ));
     let output_price = round_cny(f64_field(obj, &["output_price", "outputPrice", "output"]));
     let cache_read_price =
         opt_f64_field(obj, &["cache_read_price", "cacheReadPrice", "cache_read"]).map(round_cny);
@@ -1564,10 +1590,15 @@ pub(crate) fn parse_model_plaza(data: &Value) -> Sub2ModelPlazaResponse {
                         platform: str_field(g, &["platform"]),
                         subscription_type: {
                             let s = str_field(g, &["subscription_type", "subscriptionType"]);
-                            if s.is_empty() {
-                                "standard".to_string()
-                            } else {
+                            if !s.is_empty() {
                                 s
+                            } else if bool_field(g, &["is_subscription", "isSubscription"])
+                                || str_field(g, &["billing_type", "billingType"])
+                                    .eq_ignore_ascii_case("subscription")
+                            {
+                                "subscription".to_string()
+                            } else {
+                                "standard".to_string()
                             }
                         },
                         rate_multiplier: f64_field(g, &["rate_multiplier", "rateMultiplier"]),
@@ -1597,7 +1628,278 @@ pub(crate) fn parse_model_plaza(data: &Value) -> Sub2ModelPlazaResponse {
     }
 }
 
-/// 将在线模型广场、公开 `status-meta` 与内置兜底平滑合并为统一的 `ZhudongPricingSnapshot`
+fn normalize_model_billing_type(raw: &str, group_billing_type: &str) -> String {
+    let r = raw.trim();
+    if r.eq_ignore_ascii_case("per_call") || group_billing_type.eq_ignore_ascii_case("per_call") {
+        "per_call".to_string()
+    } else if r.eq_ignore_ascii_case("group") {
+        "group".to_string()
+    } else {
+        "token".to_string()
+    }
+}
+
+fn resolve_model_modalities_and_category(
+    model_id: &str,
+    raw_in: &[String],
+    raw_out: &[String],
+) -> (Vec<String>, Vec<String>, String, bool) {
+    let category = classify_model_category(model_id, raw_in, raw_out);
+    let (def_in, def_out) = infer_default_modalities(model_id, category);
+    let input_modalities = if raw_in.is_empty() {
+        def_in
+    } else {
+        raw_in.to_vec()
+    };
+    let output_modalities = if raw_out.is_empty() {
+        def_out
+    } else {
+        raw_out.to_vec()
+    };
+    (
+        input_modalities,
+        output_modalities,
+        category.to_string(),
+        category == "chat",
+    )
+}
+
+fn build_group_info_from_meta(
+    g: &Sub2GroupMetaItem,
+    avail: Option<&Sub2AvailableGroup>,
+    has_avail_filter: bool,
+    peak_valley_state: Option<&Sub2PeakValleyState>,
+    fallback_g: &[ZhudongGroupInfo],
+) -> ZhudongGroupInfo {
+    let is_subscription = g.is_subscription
+        || g.billing_type.eq_ignore_ascii_case("subscription")
+        || g.subscription_type.eq_ignore_ascii_case("subscription")
+        || avail.is_some_and(|a| a.subscription_type.eq_ignore_ascii_case("subscription"));
+    let billing_type = if is_subscription {
+        "subscription".to_string()
+    } else if !g.billing_type.is_empty() {
+        g.billing_type.clone()
+    } else {
+        "token".to_string()
+    };
+    let subscription_type = if is_subscription {
+        "subscription".to_string()
+    } else if !g.subscription_type.is_empty() {
+        g.subscription_type.clone()
+    } else {
+        "standard".to_string()
+    };
+    let is_peak_valley = billing_type.eq_ignore_ascii_case("peak_valley");
+    let user_mult = avail.and_then(|a| a.user_rate_multiplier);
+    let base_rate = if g.rate_multiplier > 0.0 {
+        g.rate_multiplier
+    } else {
+        avail.map(|a| a.rate_multiplier).unwrap_or(0.0)
+    };
+    let pv = peak_valley_state.filter(|_| is_peak_valley);
+    let live_pv_ratio = g
+        .effective_multiplier
+        .or_else(|| pv.map(|p| p.current_ratio).filter(|&v| v > 0.0));
+    let (ratio, effective_multiplier) = if is_subscription {
+        (0.0, None)
+    } else if billing_type.eq_ignore_ascii_case("per_call") {
+        (user_mult.unwrap_or(base_rate), g.effective_multiplier)
+    } else {
+        let r = user_mult.or(live_pv_ratio).unwrap_or(base_rate);
+        (r, user_mult.or(live_pv_ratio).or(Some(base_rate)))
+    };
+    let billing_label = if !g.billing_label.is_empty() {
+        g.billing_label.clone()
+    } else if is_subscription {
+        "套餐不限量".to_string()
+    } else {
+        String::new()
+    };
+    let ratio_label = if !g.ratio_label.is_empty() {
+        g.ratio_label.clone()
+    } else if !billing_label.is_empty() {
+        billing_label.clone()
+    } else if is_subscription {
+        "套餐专属".to_string()
+    } else if billing_type.eq_ignore_ascii_case("per_call") {
+        "按次计费".to_string()
+    } else {
+        format!("{ratio:.2}x")
+    };
+    let description = if !g.description.trim().is_empty() {
+        g.description.clone()
+    } else {
+        avail.map(|a| a.description.clone()).unwrap_or_default()
+    };
+    let platform = if !g.platform.trim().is_empty() {
+        g.platform.clone()
+    } else {
+        avail.map(|a| a.platform.clone()).unwrap_or_default()
+    };
+    let is_valley = g.is_valley.or_else(|| pv.map(|p| p.is_valley));
+    let is_peak = g.is_peak.or_else(|| pv.map(|p| p.is_peak));
+    let peak_rate_multiplier = pv.map(|p| p.peak_ratio).filter(|&v| v > 0.0);
+    let valley_rate_multiplier = pv.map(|p| p.valley_ratio).filter(|&v| v > 0.0);
+
+    ZhudongGroupInfo {
+        id: (g.group_id > 0).then_some(g.group_id),
+        name: g.name.clone(),
+        ratio,
+        user_rate_multiplier: user_mult,
+        effective_multiplier,
+        ratio_label,
+        billing_label,
+        billing_type,
+        subscription_type,
+        is_subscription,
+        platform,
+        description,
+        highlight: fallback_g
+            .iter()
+            .find(|fg| fg.name == g.name)
+            .is_some_and(|fg| fg.highlight),
+        usable: !has_avail_filter || avail.is_some(),
+        is_exclusive: avail.is_some_and(|a| a.is_exclusive),
+        peak_rate_enabled: is_peak_valley,
+        // 绝不伪造硬编码峰谷时段，由服务端动态提供
+        peak_start: None,
+        peak_end: None,
+        peak_rate_multiplier,
+        valley_rate_multiplier,
+        is_valley,
+        is_peak,
+        online_channels: Some(g.online_channels),
+        total_channels: Some(g.total_channels),
+    }
+}
+
+fn build_group_info_from_available(
+    a: &Sub2AvailableGroup,
+    fallback_g: &[ZhudongGroupInfo],
+) -> ZhudongGroupInfo {
+    let is_subscription = a.subscription_type.eq_ignore_ascii_case("subscription");
+    let billing_type = if is_subscription {
+        "subscription".to_string()
+    } else {
+        "token".to_string()
+    };
+    let ratio = if is_subscription {
+        0.0
+    } else {
+        a.user_rate_multiplier.unwrap_or(a.rate_multiplier)
+    };
+    let billing_label = if is_subscription {
+        "套餐不限量".to_string()
+    } else {
+        String::new()
+    };
+    let ratio_label = if is_subscription {
+        "套餐专属".to_string()
+    } else {
+        format!("{ratio:.2}x")
+    };
+    ZhudongGroupInfo {
+        id: (a.id > 0).then_some(a.id),
+        name: a.name.clone(),
+        ratio,
+        user_rate_multiplier: a.user_rate_multiplier,
+        effective_multiplier: (!is_subscription).then_some(ratio),
+        ratio_label,
+        billing_label,
+        billing_type,
+        subscription_type: if is_subscription {
+            "subscription".to_string()
+        } else {
+            a.subscription_type.clone()
+        },
+        is_subscription,
+        platform: a.platform.clone(),
+        description: a.description.clone(),
+        highlight: fallback_g
+            .iter()
+            .find(|fg| fg.name == a.name)
+            .is_some_and(|fg| fg.highlight),
+        usable: true,
+        is_exclusive: a.is_exclusive,
+        peak_rate_enabled: false,
+        peak_start: None,
+        peak_end: None,
+        peak_rate_multiplier: None,
+        valley_rate_multiplier: None,
+        is_valley: None,
+        is_peak: None,
+        online_channels: None,
+        total_channels: None,
+    }
+}
+
+fn push_meta_configured_models(
+    g: &Sub2GroupMetaItem,
+    fallback_model_map: &HashMap<&str, &ZhudongModelInfo>,
+    model_order: &mut Vec<String>,
+    model_map: &mut HashMap<String, ZhudongModelInfo>,
+) {
+    let normalized_group_billing = normalize_model_billing_type("", &g.billing_type);
+    for model_id in &g.configured_models {
+        if let Some(existing) = model_map.get_mut(model_id) {
+            if !existing.groups.iter().any(|gn| gn == &g.name) {
+                existing.groups.push(g.name.clone());
+            }
+        } else {
+            let (input_modalities, output_modalities, model_category, is_chat_model) =
+                resolve_model_modalities_and_category(model_id, &[], &[]);
+            let info = if let Some(fb) = fallback_model_map.get(model_id.as_str()) {
+                let mut cloned = (*fb).clone();
+                cloned.groups = vec![g.name.clone()];
+                cloned.billing_type =
+                    normalize_model_billing_type(&cloned.billing_type, &g.billing_type);
+                cloned.input_modalities = input_modalities;
+                cloned.output_modalities = output_modalities;
+                cloned.model_category = model_category;
+                cloned.is_chat_model = is_chat_model;
+                cloned
+            } else {
+                ZhudongModelInfo {
+                    id: model_id.clone(),
+                    vendor: infer_vendor(model_id),
+                    protocol: if g.platform.eq_ignore_ascii_case("anthropic") {
+                        "Anthropic / OpenAI".to_string()
+                    } else if model_category == "image" {
+                        "OpenAI Images".to_string()
+                    } else {
+                        "OpenAI Chat".to_string()
+                    },
+                    groups: vec![g.name.clone()],
+                    billing_type: normalized_group_billing.clone(),
+                    input_price_cny: 0.0,
+                    output_price_cny: 0.0,
+                    model_ratio: 0.0,
+                    completion_ratio: 1.0,
+                    tag: String::new(),
+                    description: String::new(),
+                    cache_read_price_cny: None,
+                    long_context_basis: None,
+                    context_window: None,
+                    max_output_tokens: None,
+                    input_modalities,
+                    output_modalities,
+                    model_category,
+                    is_chat_model,
+                    reasoning: false,
+                    tool_call: false,
+                    family: String::new(),
+                }
+            };
+            model_order.push(model_id.clone());
+            model_map.insert(model_id.clone(), info);
+        }
+    }
+}
+
+/// 将在线模型广场、公开 `status-meta`、当前用户可用分组与内置兜底合并为统一的 `ZhudongPricingSnapshot`：
+/// - 在线数据（`model-plaza` / `status-meta` / `available`）100% 权威，绝不复活已下架的兜底分组或模型；
+/// - 优先按 `group_id` 关联元数据（兜底按 `name`），支持分组更名与实时新增/下架同步；
+/// - 完整透传模型 `input_modalities` / `output_modalities` / `model_category` / `is_chat_model`。
 pub fn build_pricing_from_plaza_and_meta(
     plaza: Option<&Sub2ModelPlazaResponse>,
     meta: Option<&Sub2StatusMeta>,
@@ -1607,97 +1909,267 @@ pub fn build_pricing_from_plaza_and_meta(
     let fallback_g = fallback_groups();
     let fallback_m = fallback_models();
 
+    let meta_by_id: HashMap<i64, &Sub2GroupMetaItem> = meta
+        .map(|m| {
+            m.groups_meta
+                .iter()
+                .filter(|g| g.group_id > 0)
+                .map(|g| (g.group_id, g))
+                .collect()
+        })
+        .unwrap_or_default();
     let meta_by_name: HashMap<&str, &Sub2GroupMetaItem> = meta
         .map(|m| m.groups_meta.iter().map(|g| (g.name.as_str(), g)).collect())
+        .unwrap_or_default();
+    let avail_by_id: HashMap<i64, &Sub2AvailableGroup> = available
+        .map(|list| {
+            list.iter()
+                .filter(|g| g.id > 0)
+                .map(|g| (g.id, g))
+                .collect()
+        })
         .unwrap_or_default();
     let avail_by_name: HashMap<&str, &Sub2AvailableGroup> = available
         .map(|list| list.iter().map(|g| (g.name.as_str(), g)).collect())
         .unwrap_or_default();
+    let has_avail_filter = available.is_some_and(|list| !list.is_empty());
     let fallback_model_map: HashMap<&str, &ZhudongModelInfo> =
         fallback_m.iter().map(|m| (m.id.as_str(), m)).collect();
+
+    let find_meta = |id: i64, name: &str| -> Option<&Sub2GroupMetaItem> {
+        meta_by_id
+            .get(&id)
+            .copied()
+            .or_else(|| meta_by_name.get(name).copied())
+    };
+    let find_avail = |id: i64, name: &str| -> Option<&Sub2AvailableGroup> {
+        avail_by_id
+            .get(&id)
+            .copied()
+            .or_else(|| avail_by_name.get(name).copied())
+    };
 
     if let Some(plaza) = plaza.filter(|p| !p.groups.is_empty()) {
         let mut groups = Vec::with_capacity(plaza.groups.len());
         let mut model_map: HashMap<String, ZhudongModelInfo> = HashMap::new();
         let mut model_order: Vec<String> = Vec::new();
+        let mut live_modalities_seen: HashSet<String> = HashSet::new();
+        let mut seen_group_ids: HashSet<i64> = HashSet::new();
+        let mut seen_group_names: HashSet<String> = HashSet::new();
 
         for g in &plaza.groups {
-            let m_meta = meta_by_name.get(g.name.as_str()).copied();
-            let ratio = g.user_rate_multiplier.unwrap_or(g.rate_multiplier);
-            let billing_type = m_meta.map(|m| m.billing_type.clone()).unwrap_or_else(|| {
-                if g.peak_rate_enabled {
-                    "peak_valley".to_string()
-                } else {
-                    "token".to_string()
+            let m_meta = find_meta(g.id, g.name.as_str());
+            let avail = find_avail(g.id, g.name.as_str());
+            if g.id > 0 {
+                seen_group_ids.insert(g.id);
+            }
+            seen_group_names.insert(g.name.trim().to_string());
+            if let Some(mm) = m_meta {
+                if mm.group_id > 0 {
+                    seen_group_ids.insert(mm.group_id);
                 }
-            });
+                seen_group_names.insert(mm.name.trim().to_string());
+            }
+
+            let is_subscription = g.subscription_type.eq_ignore_ascii_case("subscription")
+                || avail.is_some_and(|a| a.subscription_type.eq_ignore_ascii_case("subscription"))
+                || m_meta.is_some_and(|m| {
+                    m.is_subscription
+                        || m.billing_type.eq_ignore_ascii_case("subscription")
+                        || m.subscription_type.eq_ignore_ascii_case("subscription")
+                });
+            let billing_type = if is_subscription {
+                "subscription".to_string()
+            } else if let Some(bt) = m_meta
+                .map(|m| m.billing_type.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                bt.to_string()
+            } else if g.peak_rate_enabled {
+                "peak_valley".to_string()
+            } else {
+                "token".to_string()
+            };
+            let subscription_type = if is_subscription {
+                "subscription".to_string()
+            } else if !g.subscription_type.is_empty() {
+                g.subscription_type.clone()
+            } else {
+                "standard".to_string()
+            };
+            let is_peak_valley =
+                g.peak_rate_enabled || billing_type.eq_ignore_ascii_case("peak_valley");
+            let user_mult = avail
+                .and_then(|a| a.user_rate_multiplier)
+                .or(g.user_rate_multiplier);
+            let pv = peak_valley_state.as_ref().filter(|_| is_peak_valley);
+            let live_eff_mult = m_meta
+                .and_then(|m| m.effective_multiplier)
+                .or_else(|| pv.map(|p| p.current_ratio).filter(|&v| v > 0.0));
+            let (ratio, effective_multiplier) = if is_subscription {
+                (0.0, None)
+            } else if billing_type.eq_ignore_ascii_case("per_call") {
+                (
+                    user_mult.unwrap_or(g.rate_multiplier),
+                    m_meta.and_then(|m| m.effective_multiplier),
+                )
+            } else {
+                let r = user_mult.or(live_eff_mult).unwrap_or(g.rate_multiplier);
+                (r, user_mult.or(live_eff_mult).or(Some(g.rate_multiplier)))
+            };
+            let billing_label = m_meta
+                .map(|m| m.billing_label.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if is_subscription {
+                        "套餐不限量".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
             let ratio_label = m_meta
                 .map(|m| m.ratio_label.clone())
                 .filter(|s| !s.is_empty())
+                .or_else(|| (!billing_label.is_empty()).then(|| billing_label.clone()))
                 .unwrap_or_else(|| {
-                    if g.subscription_type == "subscription" {
-                        "套餐计费".to_string()
+                    if is_subscription {
+                        "套餐专属".to_string()
+                    } else if billing_type.eq_ignore_ascii_case("per_call") {
+                        "按次计费".to_string()
                     } else {
                         format!("{ratio:.2}x")
                     }
                 });
+            let description = if !g.description.trim().is_empty() {
+                g.description.clone()
+            } else if let Some(d) = m_meta
+                .map(|m| m.description.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                d.to_string()
+            } else {
+                avail.map(|a| a.description.clone()).unwrap_or_default()
+            };
+            let platform = if !g.platform.trim().is_empty() {
+                g.platform.clone()
+            } else if let Some(p) = m_meta
+                .map(|m| m.platform.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                p.to_string()
+            } else {
+                avail.map(|a| a.platform.clone()).unwrap_or_default()
+            };
+            let peak_rate_multiplier = g
+                .peak_rate_multiplier
+                .or_else(|| pv.map(|p| p.peak_ratio).filter(|&v| v > 0.0));
+            let valley_rate_multiplier = pv.map(|p| p.valley_ratio).filter(|&v| v > 0.0);
+            let is_valley = m_meta
+                .and_then(|m| m.is_valley)
+                .or_else(|| pv.map(|p| p.is_valley));
+            let is_peak = m_meta
+                .and_then(|m| m.is_peak)
+                .or_else(|| pv.map(|p| p.is_peak));
+
             groups.push(ZhudongGroupInfo {
-                id: Some(g.id),
+                id: (g.id > 0).then_some(g.id),
                 name: g.name.clone(),
                 ratio,
-                user_rate_multiplier: g.user_rate_multiplier,
-                effective_multiplier: m_meta.and_then(|m| m.effective_multiplier).or(Some(ratio)),
+                user_rate_multiplier: user_mult,
+                effective_multiplier,
                 ratio_label,
-                billing_type,
-                subscription_type: g.subscription_type.clone(),
-                platform: g.platform.clone(),
-                description: g.description.clone(),
+                billing_label,
+                billing_type: billing_type.clone(),
+                subscription_type,
+                is_subscription,
+                platform,
+                description,
                 highlight: fallback_g
                     .iter()
                     .find(|fg| fg.name == g.name)
                     .is_some_and(|fg| fg.highlight),
-                usable: true,
-                is_exclusive: g.is_exclusive,
-                peak_rate_enabled: g.peak_rate_enabled,
+                usable: !has_avail_filter || avail.is_some(),
+                is_exclusive: g.is_exclusive || avail.is_some_and(|a| a.is_exclusive),
+                peak_rate_enabled: is_peak_valley,
                 peak_start: g.peak_start.clone(),
                 peak_end: g.peak_end.clone(),
-                peak_rate_multiplier: g.peak_rate_multiplier,
+                peak_rate_multiplier,
+                valley_rate_multiplier,
+                is_valley,
+                is_peak,
                 online_channels: m_meta.map(|m| m.online_channels),
                 total_channels: m_meta.map(|m| m.total_channels),
             });
 
             for m in &g.models {
-                let pricing = m.official_pricing.as_ref().or(m.pricing.as_ref());
-                let input_price = pricing.map(|p| p.input_price).unwrap_or(0.0);
-                let output_price = pricing.map(|p| p.output_price).unwrap_or(0.0);
-                let cache_read = pricing.and_then(|p| p.cache_read_price);
+                let live_pricing = m.official_pricing.as_ref().or(m.pricing.as_ref());
+                let normalized_model_billing =
+                    normalize_model_billing_type(&m.billing_type, &billing_type);
+                let has_live_mods =
+                    !m.input_modalities.is_empty() || !m.output_modalities.is_empty();
+
                 if let Some(existing) = model_map.get_mut(&m.name) {
                     if !existing.groups.iter().any(|gn| gn == &g.name) {
                         existing.groups.push(g.name.clone());
                     }
-                    if existing.input_price_cny <= 0.0 && input_price > 0.0 {
-                        existing.input_price_cny = input_price;
-                        existing.output_price_cny = output_price;
-                    }
-                    if existing.cache_read_price_cny.is_none() && cache_read.is_some() {
-                        existing.cache_read_price_cny = cache_read;
+                    if let Some(p) = live_pricing {
+                        if existing.input_price_cny <= 0.0 && p.input_price > 0.0 {
+                            existing.input_price_cny = p.input_price;
+                            existing.output_price_cny = p.output_price;
+                            existing.model_ratio = if existing.billing_type == "token" {
+                                round_cny(p.input_price / 2.0)
+                            } else {
+                                0.0
+                            };
+                            existing.completion_ratio = if p.output_price > 0.0 {
+                                (p.output_price / p.input_price * 100.0).round() / 100.0
+                            } else {
+                                1.0
+                            };
+                        }
+                        if existing.cache_read_price_cny.is_none() && p.cache_read_price.is_some() {
+                            existing.cache_read_price_cny = p.cache_read_price;
+                        }
                     }
                     if existing.long_context_basis.is_none() && m.long_context_basis.is_some() {
                         existing.long_context_basis = m.long_context_basis.clone();
                     }
+                    if existing.context_window.is_none() && m.context_window.is_some() {
+                        existing.context_window = m.context_window;
+                    }
+                    if existing.max_output_tokens.is_none() && m.max_output_tokens.is_some() {
+                        existing.max_output_tokens = m.max_output_tokens;
+                    }
+                    existing.reasoning = existing.reasoning || m.reasoning;
+                    existing.tool_call = existing.tool_call || m.tool_call;
+                    if existing.family.is_empty() && !m.family.is_empty() {
+                        existing.family = m.family.clone();
+                    }
+                    if has_live_mods && !live_modalities_seen.contains(&m.name) {
+                        let (in_mods, out_mods, category, is_chat) =
+                            resolve_model_modalities_and_category(
+                                &m.name,
+                                &m.input_modalities,
+                                &m.output_modalities,
+                            );
+                        existing.input_modalities = in_mods;
+                        existing.output_modalities = out_mods;
+                        existing.model_category = category;
+                        existing.is_chat_model = is_chat;
+                        live_modalities_seen.insert(m.name.clone());
+                    }
                 } else {
                     let fb = fallback_model_map.get(m.name.as_str()).copied();
-                    let eff_in = if input_price > 0.0 {
-                        input_price
-                    } else {
-                        fb.map(|f| f.input_price_cny).unwrap_or(0.0)
+                    // 仅当服务端未返回定价对象时才回退静态价目提示；服务端明确返回 0.0（免费模型）绝不覆盖！
+                    let (eff_in, eff_out, eff_cache_read) = match live_pricing {
+                        Some(p) => (p.input_price, p.output_price, p.cache_read_price),
+                        None => (
+                            fb.map(|f| f.input_price_cny).unwrap_or(0.0),
+                            fb.map(|f| f.output_price_cny).unwrap_or(0.0),
+                            fb.and_then(|f| f.cache_read_price_cny),
+                        ),
                     };
-                    let eff_out = if output_price > 0.0 {
-                        output_price
-                    } else {
-                        fb.map(|f| f.output_price_cny).unwrap_or(0.0)
-                    };
-                    let model_ratio = if m.billing_type == "token" && eff_in > 0.0 {
+                    let model_ratio = if normalized_model_billing == "token" && eff_in > 0.0 {
                         round_cny(eff_in / 2.0)
                     } else {
                         0.0
@@ -1707,6 +2179,15 @@ pub fn build_pricing_from_plaza_and_meta(
                     } else {
                         1.0
                     };
+                    let (input_modalities, output_modalities, model_category, is_chat_model) =
+                        resolve_model_modalities_and_category(
+                            &m.name,
+                            &m.input_modalities,
+                            &m.output_modalities,
+                        );
+                    if has_live_mods {
+                        live_modalities_seen.insert(m.name.clone());
+                    }
                     model_order.push(m.name.clone());
                     model_map.insert(
                         m.name.clone(),
@@ -1718,29 +2199,79 @@ pub fn build_pricing_from_plaza_and_meta(
                             protocol: fb.map(|f| f.protocol.clone()).unwrap_or_else(|| {
                                 if m.platform.eq_ignore_ascii_case("anthropic") {
                                     "Anthropic / OpenAI".to_string()
+                                } else if model_category == "image" {
+                                    "OpenAI Images".to_string()
                                 } else {
                                     "OpenAI Chat".to_string()
                                 }
                             }),
                             groups: vec![g.name.clone()],
-                            billing_type: m.billing_type.clone(),
+                            billing_type: normalized_model_billing,
                             input_price_cny: eff_in,
                             output_price_cny: eff_out,
                             model_ratio,
                             completion_ratio,
                             tag: fb.map(|f| f.tag.clone()).unwrap_or_default(),
                             description: String::new(),
-                            cache_read_price_cny: cache_read
-                                .or_else(|| fb.and_then(|f| f.cache_read_price_cny)),
+                            cache_read_price_cny: eff_cache_read,
                             long_context_basis: m.long_context_basis.clone(),
                             context_window: m.context_window,
                             max_output_tokens: m.max_output_tokens,
+                            input_modalities,
+                            output_modalities,
+                            model_category,
+                            is_chat_model,
                             reasoning: m.reasoning,
                             tool_call: m.tool_call,
                             family: m.family.clone(),
                         },
                     );
                 }
+            }
+        }
+
+        // 补充仅出现在实时 `status-meta` 而未出现在 `model-plaza` 的在线分组（如套餐/新增分组）
+        if let Some(m) = meta {
+            for gm in &m.groups_meta {
+                let already_seen = (gm.group_id > 0 && seen_group_ids.contains(&gm.group_id))
+                    || seen_group_names.contains(gm.name.trim());
+                if already_seen {
+                    continue;
+                }
+                if gm.group_id > 0 {
+                    seen_group_ids.insert(gm.group_id);
+                }
+                seen_group_names.insert(gm.name.trim().to_string());
+                let avail = find_avail(gm.group_id, gm.name.as_str());
+                groups.push(build_group_info_from_meta(
+                    gm,
+                    avail,
+                    has_avail_filter,
+                    peak_valley_state.as_ref(),
+                    &fallback_g,
+                ));
+                push_meta_configured_models(
+                    gm,
+                    &fallback_model_map,
+                    &mut model_order,
+                    &mut model_map,
+                );
+            }
+        }
+
+        // 补充仅出现在当前用户 `/api/v1/groups/available` 中的全新/专属分组
+        if let Some(avail_list) = available {
+            for a in avail_list {
+                let already_seen = (a.id > 0 && seen_group_ids.contains(&a.id))
+                    || seen_group_names.contains(a.name.trim());
+                if already_seen {
+                    continue;
+                }
+                if a.id > 0 {
+                    seen_group_ids.insert(a.id);
+                }
+                seen_group_names.insert(a.name.trim().to_string());
+                groups.push(build_group_info_from_available(a, &fallback_g));
             }
         }
 
@@ -1761,84 +2292,37 @@ pub fn build_pricing_from_plaza_and_meta(
         let mut groups = Vec::with_capacity(meta.groups_meta.len());
         let mut model_map: HashMap<String, ZhudongModelInfo> = HashMap::new();
         let mut model_order: Vec<String> = Vec::new();
+        let mut seen_group_ids: HashSet<i64> = HashSet::new();
+        let mut seen_group_names: HashSet<String> = HashSet::new();
 
         for g in &meta.groups_meta {
-            let avail = avail_by_name.get(g.name.as_str()).copied();
-            let user_mult = avail.and_then(|a| a.user_rate_multiplier);
-            let ratio = user_mult
-                .or(g.effective_multiplier)
-                .unwrap_or(g.rate_multiplier);
-            let ratio_label = if !g.billing_label.is_empty() {
-                g.billing_label.clone()
-            } else if !g.ratio_label.is_empty() {
-                g.ratio_label.clone()
-            } else {
-                format!("{ratio:.2}x")
-            };
-            groups.push(ZhudongGroupInfo {
-                id: Some(g.group_id),
-                name: g.name.clone(),
-                ratio,
-                user_rate_multiplier: user_mult,
-                effective_multiplier: g.effective_multiplier,
-                ratio_label,
-                billing_type: g.billing_type.clone(),
-                subscription_type: g.subscription_type.clone(),
-                platform: g.platform.clone(),
-                description: g.description.clone(),
-                highlight: fallback_g
-                    .iter()
-                    .find(|fg| fg.name == g.name)
-                    .is_some_and(|fg| fg.highlight),
-                usable: avail.is_some() || available.is_none(),
-                is_exclusive: avail.is_some_and(|a| a.is_exclusive),
-                peak_rate_enabled: g.billing_type == "peak_valley",
-                peak_start: (g.billing_type == "peak_valley").then(|| "09:00".into()),
-                peak_end: (g.billing_type == "peak_valley").then(|| "20:00".into()),
-                peak_rate_multiplier: (g.billing_type == "peak_valley").then_some(0.70),
-                online_channels: Some(g.online_channels),
-                total_channels: Some(g.total_channels),
-            });
+            if g.group_id > 0 {
+                seen_group_ids.insert(g.group_id);
+            }
+            seen_group_names.insert(g.name.trim().to_string());
+            let avail = find_avail(g.group_id, g.name.as_str());
+            groups.push(build_group_info_from_meta(
+                g,
+                avail,
+                has_avail_filter,
+                peak_valley_state.as_ref(),
+                &fallback_g,
+            ));
+            push_meta_configured_models(g, &fallback_model_map, &mut model_order, &mut model_map);
+        }
 
-            for model_id in &g.configured_models {
-                if let Some(existing) = model_map.get_mut(model_id) {
-                    if !existing.groups.iter().any(|gn| gn == &g.name) {
-                        existing.groups.push(g.name.clone());
-                    }
-                } else {
-                    let info = if let Some(fb) = fallback_model_map.get(model_id.as_str()) {
-                        let mut cloned = (*fb).clone();
-                        cloned.groups = vec![g.name.clone()];
-                        cloned
-                    } else {
-                        ZhudongModelInfo {
-                            id: model_id.clone(),
-                            vendor: infer_vendor(model_id),
-                            protocol: if g.platform.eq_ignore_ascii_case("anthropic") {
-                                "Anthropic / OpenAI".to_string()
-                            } else {
-                                "OpenAI Chat".to_string()
-                            },
-                            groups: vec![g.name.clone()],
-                            billing_type: g.billing_type.clone(),
-                            input_price_cny: 0.0,
-                            output_price_cny: 0.0,
-                            model_ratio: 0.0,
-                            completion_ratio: 1.0,
-                            tag: String::new(),
-                            description: String::new(),
-                            cache_read_price_cny: None,
-                            long_context_basis: None,
-                            context_window: None,
-                            max_output_tokens: None,
-                            reasoning: false,
-                            tool_call: false,
-                            family: String::new(),
-                        }
-                    };
-                    model_order.push(model_id.clone());
-                    model_map.insert(model_id.clone(), info);
+        if let Some(avail_list) = available {
+            for a in avail_list {
+                let already_seen = (a.id > 0 && seen_group_ids.contains(&a.id))
+                    || seen_group_names.contains(a.name.trim());
+                if already_seen {
+                    continue;
                 }
+                if a.id > 0 {
+                    seen_group_ids.insert(a.id);
+                }
+                seen_group_names.insert(a.name.trim().to_string());
+                groups.push(build_group_info_from_available(a, &fallback_g));
             }
         }
 
@@ -2979,10 +3463,15 @@ impl ZhudongClient {
                     }),
                     subscription_type: {
                         let s = str_field(g, &["subscription_type", "subscriptionType"]);
-                        if s.is_empty() {
-                            "standard".to_string()
-                        } else {
+                        if !s.is_empty() {
                             s
+                        } else if bool_field(g, &["is_subscription", "isSubscription"])
+                            || str_field(g, &["billing_type", "billingType"])
+                                .eq_ignore_ascii_case("subscription")
+                        {
+                            "subscription".to_string()
+                        } else {
+                            "standard".to_string()
                         }
                     },
                     daily_limit_cny: opt_f64_field(g, &["daily_limit_usd", "daily_limit"])
@@ -3043,9 +3532,33 @@ impl ZhudongClient {
     // 四、API Keys 管理（彻底移除 POST /api/token/batch/keys）
     // ------------------------------------------------------------------------
 
-    /// 分页获取 API Keys（`GET /api/v1/keys`，绝不回查远端明文，仅由上层叠加本地加密明文库）
+    /// 并发拉取分组 ID -> 名称映射（以公开 `status-meta` 为底表，叠加用户可用分组 `/groups/available`），
+    /// 确保已过期订阅、受限或更名分组下的 Key 仍显示真实分组名而非误回退为 `"default"`。
+    pub async fn fetch_group_name_map(base_url: &str, auth: &ZhudongAuth) -> HashMap<i64, String> {
+        let (avail_res, meta_res) = tokio::join!(
+            Self::list_available_groups(base_url, auth),
+            Self::get_status_meta(base_url, None),
+        );
+        let mut map = HashMap::new();
+        if let Ok(meta) = meta_res {
+            for g in meta.groups_meta {
+                if g.group_id > 0 && !g.name.trim().is_empty() {
+                    map.insert(g.group_id, g.name);
+                }
+            }
+        }
+        if let Ok((avail, _)) = avail_res {
+            for g in avail {
+                if g.id > 0 && !g.name.trim().is_empty() {
+                    map.insert(g.id, g.name);
+                }
+            }
+        }
+        map
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub async fn list_keys(
+    async fn fetch_keys_page(
         base_url: &str,
         auth: &ZhudongAuth,
         page: u32,
@@ -3053,16 +3566,14 @@ impl ZhudongClient {
         search: Option<&str>,
         status_filter: Option<&str>,
         group_id: Option<i64>,
-    ) -> Result<(ZhudongTokenListResponse, bool), String> {
-        let safe_page = page.max(1);
-        let safe_size = size.clamp(1, 200);
+    ) -> Result<(Vec<Value>, usize, u32, u32, bool), String> {
         let mut parsed_url =
             url::Url::parse(&format!("{}/api/v1/keys", base_url.trim_end_matches('/')))
                 .map_err(|e| format!("构造密钥列表地址失败: {e}"))?;
         {
             let mut pairs = parsed_url.query_pairs_mut();
-            pairs.append_pair("page", &safe_page.to_string());
-            pairs.append_pair("page_size", &safe_size.to_string());
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("page_size", &size.to_string());
             if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
                 pairs.append_pair("search", s);
             }
@@ -3075,49 +3586,110 @@ impl ZhudongClient {
         }
         let url_str = parsed_url.to_string();
         let active_secrets = auth.active_secrets();
-
-        let keys_fut = async {
-            let (resp, _) = send_zhudong_request(
-                &url_str,
-                "获取 API 密钥列表失败",
-                RetryPolicy::Idempotent,
-                &active_secrets,
-                |client| auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT)),
-            )
-            .await?;
-            let (status, headers, body) = read_response_text(resp).await?;
-            let deprecated = has_legacy_pat_deprecated_header(&headers);
-            let json = parse_sub2_json_and_check(
-                status,
-                &headers,
-                &body,
-                "/api/v1/keys",
-                &active_secrets,
-            )?;
-            Ok::<(Value, bool), String>((json, deprecated))
-        };
-
-        let groups_map_fut = async {
-            Self::list_available_groups(base_url, auth)
-                .await
-                .map(|(list, _)| {
-                    list.into_iter()
-                        .map(|g| (g.id, g.name))
-                        .collect::<HashMap<i64, String>>()
-                })
-                .unwrap_or_default()
-        };
-
-        let (keys_res, group_name_map) = tokio::join!(keys_fut, groups_map_fut);
-        let (json, deprecated) = keys_res?;
+        let (resp, _) = send_zhudong_request(
+            &url_str,
+            "获取 API 密钥列表失败",
+            RetryPolicy::Idempotent,
+            &active_secrets,
+            |client| auth.apply_headers(client.get(&url_str).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let deprecated = has_legacy_pat_deprecated_header(&headers);
+        let json =
+            parse_sub2_json_and_check(status, &headers, &body, "/api/v1/keys", &active_secrets)?;
         let data = json.get("data").unwrap_or(&Value::Null);
-        let (raw_items, total, resp_page, resp_size) =
-            parse_paginated_array(data, safe_page, safe_size);
+        let (raw_items, total, resp_page, resp_size) = parse_paginated_array(data, page, size);
+        Ok((raw_items, total, resp_page, resp_size, deprecated))
+    }
 
-        let items = raw_items
+    /// 分页获取 API Keys（`GET /api/v1/keys`，绝不回查远端明文，仅由上层叠加本地加密明文库）。
+    /// 当调用方以 `page = 1, size >= 100` 请求全量列表且账号密钥总数超过单页上限时，自动翻页聚合（最多 10 页），
+    /// 避免超过 100 个密钥的账号静默丢弃后续密钥。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_keys(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        page: u32,
+        size: u32,
+        search: Option<&str>,
+        status_filter: Option<&str>,
+        group_id: Option<i64>,
+    ) -> Result<(ZhudongTokenListResponse, bool), String> {
+        const MAX_AUTO_KEY_PAGES: u32 = 10;
+        let safe_page = page.max(1);
+        let safe_size = size.clamp(1, 200);
+
+        let (first_page_res, group_name_map) = tokio::join!(
+            Self::fetch_keys_page(
+                base_url,
+                auth,
+                safe_page,
+                safe_size,
+                search,
+                status_filter,
+                group_id,
+            ),
+            Self::fetch_group_name_map(base_url, auth),
+        );
+
+        let (raw_items, mut total, resp_page, mut resp_size, mut deprecated) = first_page_res?;
+        let mut items: Vec<ZhudongToken> = raw_items
             .iter()
             .map(|item| parse_sub2_key_item(item, &group_name_map))
             .collect();
+
+        if safe_page == 1 && safe_size >= 100 && total > items.len() && !items.is_empty() {
+            let mut seen_ids: HashSet<i64> =
+                items.iter().map(|t| t.id).filter(|&id| id > 0).collect();
+            let page_fetch_size = resp_size.max(safe_size).clamp(1, 200);
+            for next_page in 2..=MAX_AUTO_KEY_PAGES {
+                if items.len() >= total {
+                    break;
+                }
+                match Self::fetch_keys_page(
+                    base_url,
+                    auth,
+                    next_page,
+                    page_fetch_size,
+                    search,
+                    status_filter,
+                    group_id,
+                )
+                .await
+                {
+                    Ok((next_raw, next_total, _, _, next_dep)) => {
+                        deprecated = deprecated || next_dep;
+                        total = total.max(next_total);
+                        if next_raw.is_empty() {
+                            break;
+                        }
+                        let mut added_any = false;
+                        for raw in &next_raw {
+                            let parsed = parse_sub2_key_item(raw, &group_name_map);
+                            if parsed.id > 0 && !seen_ids.insert(parsed.id) {
+                                continue;
+                            }
+                            items.push(parsed);
+                            added_any = true;
+                        }
+                        if !added_any {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "[ZhudongClient] 自动拉取第 {next_page} 页密钥列表失败，返回已获取部分: {err}"
+                        );
+                        break;
+                    }
+                }
+            }
+            total = total.max(items.len());
+            resp_size = u32::try_from(items.len())
+                .unwrap_or(resp_size)
+                .max(resp_size);
+        }
 
         Ok((
             ZhudongTokenListResponse {
@@ -4478,14 +5050,14 @@ impl ZhudongClient {
         Ok((snapshot, deprecated))
     }
 
-    /// 获取分页调用账单日志（`GET /api/v1/usage` + 并发汇总 `GET /api/v1/usage/stats`，1:1 人民币元）
-    pub async fn fetch_usage_logs(
+    async fn fetch_usage_logs_single(
         base_url: &str,
         auth: &ZhudongAuth,
         query: &ZhudongLogsQuery,
+        page: u32,
+        page_size: u32,
+        api_key_id: Option<i64>,
     ) -> Result<(ZhudongLogsPage, bool), String> {
-        let page = normalize_page_number(query.page);
-        let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
         let tz = query
             .timezone
             .as_deref()
@@ -4525,7 +5097,7 @@ impl ZhudongClient {
             pairs.append_pair("page", &page.to_string());
             pairs.append_pair("page_size", &page_size.to_string());
             pairs.append_pair("timezone", tz);
-            if let Some(kid) = query.api_key_id.filter(|&id| id > 0) {
+            if let Some(kid) = api_key_id.filter(|&id| id > 0) {
                 pairs.append_pair("api_key_id", &kid.to_string());
             }
             if let Some(gid) = query.group_id.filter(|&id| id > 0) {
@@ -4556,7 +5128,7 @@ impl ZhudongClient {
         if let Some(ref mut u) = stats_url {
             let mut pairs = u.query_pairs_mut();
             pairs.append_pair("timezone", tz);
-            if let Some(kid) = query.api_key_id.filter(|&id| id > 0) {
+            if let Some(kid) = api_key_id.filter(|&id| id > 0) {
                 pairs.append_pair("api_key_id", &kid.to_string());
             }
             if let Some(gid) = query.group_id.filter(|&id| id > 0) {
@@ -4667,6 +5239,173 @@ impl ZhudongClient {
         ))
     }
 
+    /// 获取分页调用账单日志（`GET /api/v1/usage` + 并发汇总 `GET /api/v1/usage/stats`，1:1 人民币元）。
+    /// 支持按 `token_name` 自动解析为匹配的 `api_key_id`（单键直查 / 2-5 键并发聚合 / 兜底按日志 `token_name` 精确过滤）。
+    pub async fn fetch_usage_logs(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        query: &ZhudongLogsQuery,
+    ) -> Result<(ZhudongLogsPage, bool), String> {
+        let page = normalize_page_number(query.page);
+        let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
+        let explicit_api_key_id = query.api_key_id.filter(|&id| id > 0);
+        let token_name_filter = query
+            .token_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(name_filter) = token_name_filter.filter(|_| explicit_api_key_id.is_none()) else {
+            return Self::fetch_usage_logs_single(
+                base_url,
+                auth,
+                query,
+                page,
+                page_size,
+                explicit_api_key_id,
+            )
+            .await;
+        };
+        let (matched_ids, keys_dep) =
+            match Self::list_keys(base_url, auth, 1, 100, Some(name_filter), None, None).await {
+                Ok((key_page, dep)) => (
+                    select_key_ids_by_token_name(&key_page.items, name_filter),
+                    dep,
+                ),
+                Err(err) => {
+                    log::warn!(
+                    "[ZhudongClient] 按密钥名称筛选日志时反查密钥 ID 失败，退化为本地过滤: {err}"
+                );
+                    (Vec::new(), false)
+                }
+            };
+
+        if matched_ids.len() == 1 {
+            let (result_page, dep) = Self::fetch_usage_logs_single(
+                base_url,
+                auth,
+                query,
+                page,
+                page_size,
+                Some(matched_ids[0]),
+            )
+            .await?;
+            return Ok((result_page, dep || keys_dep));
+        }
+
+        if (2..=5).contains(&matched_ids.len()) {
+            let merge_fetch_size = page.saturating_mul(page_size).clamp(page_size, 200);
+            let futs = matched_ids.iter().copied().map(|kid| {
+                Self::fetch_usage_logs_single(base_url, auth, query, 1, merge_fetch_size, Some(kid))
+            });
+            let results = futures::future::join_all(futs).await;
+
+            let mut merged_items: Vec<ZhudongLogItem> = Vec::new();
+            let mut seen_log_ids: HashSet<i64> = HashSet::new();
+            let mut total_sum: usize = 0;
+            let mut deprecated = keys_dep;
+            let mut agg_cost = 0.0_f64;
+            let mut agg_tokens = 0_i64;
+            let mut all_agg = true;
+
+            for res in results {
+                let (sub_page, sub_dep) = res?;
+                deprecated = deprecated || sub_dep;
+                total_sum = total_sum.saturating_add(sub_page.total);
+                if sub_page.summary.is_period_aggregate {
+                    if let Some(c) = sub_page.summary.period_cny {
+                        agg_cost += c;
+                    } else {
+                        all_agg = false;
+                    }
+                    if let Some(t) = sub_page.summary.period_tokens {
+                        agg_tokens = agg_tokens.saturating_add(t);
+                    } else {
+                        all_agg = false;
+                    }
+                } else {
+                    all_agg = false;
+                }
+                for item in sub_page.items {
+                    if item.id > 0 && !seen_log_ids.insert(item.id) {
+                        continue;
+                    }
+                    merged_items.push(item);
+                }
+            }
+
+            merged_items.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            let total = total_sum.max(merged_items.len());
+            let start = (page.saturating_sub(1) as usize).saturating_mul(page_size as usize);
+            let paged_items: Vec<ZhudongLogItem> = merged_items
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .collect();
+
+            let page_cny = round_cny(paged_items.iter().map(|i| i.actual_cost_cny).sum());
+            let total_prompt: i64 = paged_items.iter().map(|i| i.prompt_tokens).sum();
+            let total_completion: i64 = paged_items.iter().map(|i| i.completion_tokens).sum();
+            let page_tokens = total_prompt.saturating_add(total_completion);
+            let (period_cny, period_tokens, is_period_aggregate) = if all_agg {
+                (
+                    Some(round_cny(agg_cost)),
+                    Some(agg_tokens.max(page_tokens)),
+                    true,
+                )
+            } else {
+                (None, None, false)
+            };
+
+            return Ok((
+                ZhudongLogsPage {
+                    summary: ZhudongLogsSummary {
+                        total_cny: period_cny.unwrap_or(page_cny),
+                        total_prompt_tokens: total_prompt,
+                        total_completion_tokens: total_completion,
+                        total_requests: paged_items.len(),
+                        period_cny,
+                        period_tokens,
+                        is_period_aggregate,
+                    },
+                    items: paged_items,
+                    total,
+                    page,
+                    page_size,
+                },
+                deprecated,
+            ));
+        }
+
+        // 0 个活跃密钥命中（如已删除的历史密钥名）或命中过多（>5 个）：回退到日志条目按 token_name 子串过滤
+        let (mut raw_page, dep) =
+            Self::fetch_usage_logs_single(base_url, auth, query, page, page_size, None).await?;
+        let needle_lower = name_filter.to_ascii_lowercase();
+        raw_page
+            .items
+            .retain(|item| item.token_name.to_ascii_lowercase().contains(&needle_lower));
+        let page_cny = round_cny(raw_page.items.iter().map(|i| i.actual_cost_cny).sum());
+        let total_prompt: i64 = raw_page.items.iter().map(|i| i.prompt_tokens).sum();
+        let total_completion: i64 = raw_page.items.iter().map(|i| i.completion_tokens).sum();
+        let page_tokens = total_prompt.saturating_add(total_completion);
+        let empty_and_no_keys = raw_page.items.is_empty() && matched_ids.is_empty();
+        raw_page.total = raw_page.items.len();
+        raw_page.summary = ZhudongLogsSummary {
+            total_cny: page_cny,
+            total_prompt_tokens: total_prompt,
+            total_completion_tokens: total_completion,
+            total_requests: raw_page.items.len(),
+            period_cny: empty_and_no_keys.then_some(0.0),
+            period_tokens: empty_and_no_keys.then_some(page_tokens),
+            is_period_aggregate: empty_and_no_keys,
+        };
+        Ok((raw_page, dep || keys_dep))
+    }
+
     /// `sk-` 免登录模式用量明细查询（`GET /v1/account/usage`）
     pub async fn fetch_sk_account_usage(
         base_url: &str,
@@ -4749,15 +5488,35 @@ impl ZhudongClient {
             &active_secrets,
         )?;
         let data = json.get("data").unwrap_or(&json);
-        let (raw_items, total, resp_page, resp_size) = parse_paginated_array(data, page, page_size);
-        let items: Vec<ZhudongLogItem> = raw_items.iter().map(parse_sub2_usage_log_item).collect();
+        let (raw_items, mut total, resp_page, resp_size) =
+            parse_paginated_array(data, page, page_size);
+        let mut items: Vec<ZhudongLogItem> =
+            raw_items.iter().map(parse_sub2_usage_log_item).collect();
+        let filtered_by_token = query
+            .token_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(needle) = filtered_by_token {
+            let needle_lower = needle.to_ascii_lowercase();
+            items.retain(|i| i.token_name.to_ascii_lowercase().contains(&needle_lower));
+            total = items.len();
+        }
         let page_cny = round_cny(items.iter().map(|i| i.actual_cost_cny).sum());
         let total_prompt: i64 = items.iter().map(|i| i.prompt_tokens).sum();
         let total_completion: i64 = items.iter().map(|i| i.completion_tokens).sum();
-        let summary_cost =
-            opt_f64_field(data, &["total_actual_cost", "actual_cost", "total_cost"]).map(round_cny);
-        let summary_tokens = opt_i64_field(data, &["total_tokens"]);
-        let is_agg = summary_cost.is_some() || (resp_page <= 1 && total <= items.len());
+        let summary_cost = if filtered_by_token.is_some() {
+            None
+        } else {
+            opt_f64_field(data, &["total_actual_cost", "actual_cost", "total_cost"]).map(round_cny)
+        };
+        let summary_tokens = if filtered_by_token.is_some() {
+            None
+        } else {
+            opt_i64_field(data, &["total_tokens"])
+        };
+        let is_agg = filtered_by_token.is_none()
+            && (summary_cost.is_some() || (resp_page <= 1 && total <= items.len()));
 
         Ok(ZhudongLogsPage {
             items,
@@ -4780,6 +5539,51 @@ impl ZhudongClient {
     // ------------------------------------------------------------------------
     // 七、`sk-` 推理密钥探测与免登自查询（优先 `/v1/account/*`，兜底 `/api/usage/token`）
     // ------------------------------------------------------------------------
+
+    /// `sk-` 免登录模式查询账号可见分组（`GET /v1/account/groups`）
+    pub async fn fetch_sk_account_groups(
+        base_url: &str,
+        raw_key: &str,
+    ) -> Vec<Sub2AccountGroupInfo> {
+        let key = normalize_api_key(raw_key);
+        if key.is_empty() || is_masked_api_key(&key) {
+            return Vec::new();
+        }
+        let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {key}")) else {
+            return Vec::new();
+        };
+        let url = format!("{}/v1/account/groups", base_url.trim_end_matches('/'));
+        let Ok((resp, _)) = send_with_resilient_client(&url, RetryPolicy::Idempotent, |client| {
+            Ok(apply_base_headers(
+                client
+                    .get(&url)
+                    .header(AUTHORIZATION, bearer.clone())
+                    .timeout(Duration::from_secs(10)),
+            ))
+        })
+        .await
+        else {
+            return Vec::new();
+        };
+        let Ok((status, _headers, body)) = read_response_text(resp).await else {
+            return Vec::new();
+        };
+        if !(200..300).contains(&status) {
+            return Vec::new();
+        }
+        let Ok(json) = serde_json::from_str::<Value>(&body) else {
+            return Vec::new();
+        };
+        let arr = json
+            .get("data")
+            .and_then(|d| {
+                d.as_array()
+                    .or_else(|| d.get("groups").and_then(Value::as_array))
+            })
+            .or_else(|| json.get("groups").and_then(Value::as_array));
+        arr.map(|a| parse_account_groups_array(a))
+            .unwrap_or_default()
+    }
 
     /// 探测 `sk-` API Key：
     /// 1. 优先并行调用 Sub2API 原生 `GET /v1/account/key`（即使过期/耗尽仍可查询自身状态）+ `GET /v1/models`；
@@ -4869,6 +5673,26 @@ impl ZhudongClient {
 
                         if key_info.groups.is_empty() && !extra_groups.is_empty() {
                             key_info.groups = extra_groups;
+                        } else if !extra_groups.is_empty() {
+                            let extra_by_id: HashMap<i64, &Sub2AccountGroupInfo> = extra_groups
+                                .iter()
+                                .filter(|g| g.id > 0)
+                                .map(|g| (g.id, g))
+                                .collect();
+                            for g in &mut key_info.groups {
+                                if let Some(extra) = extra_by_id.get(&g.id) {
+                                    if g.description.trim().is_empty()
+                                        && !extra.description.trim().is_empty()
+                                    {
+                                        g.description = extra.description.clone();
+                                    }
+                                    if g.platform.trim().is_empty()
+                                        && !extra.platform.trim().is_empty()
+                                    {
+                                        g.platform = extra.platform.clone();
+                                    }
+                                }
+                            }
                         }
 
                         let (
@@ -5464,10 +6288,15 @@ fn parse_account_groups_array(arr: &[Value]) -> Vec<Sub2AccountGroupInfo> {
             rate_multiplier: f64_field(g, &["rate_multiplier", "rateMultiplier"]),
             subscription_type: {
                 let s = str_field(g, &["subscription_type", "subscriptionType"]);
-                if s.is_empty() {
-                    "standard".to_string()
-                } else {
+                if !s.is_empty() {
                     s
+                } else if bool_field(g, &["is_subscription", "isSubscription"])
+                    || str_field(g, &["billing_type", "billingType"])
+                        .eq_ignore_ascii_case("subscription")
+                {
+                    "subscription".to_string()
+                } else {
+                    "standard".to_string()
                 }
             },
             description: str_field(g, &["description"]),
@@ -5609,6 +6438,31 @@ async fn fetch_dashboard_billing_usage(
     .ok()?;
     let (status, _headers, body) = read_response_text(resp).await.ok()?;
     parse_dashboard_billing_usage_response(status, &body)
+}
+
+/// 按用户输入的 `token_name` 在密钥列表中解析匹配的 `api_key_id`：
+/// 优先精确匹配（忽略大小写），否则返回所有包含子串的密钥 ID（去重、保序）。
+pub(crate) fn select_key_ids_by_token_name(keys: &[ZhudongToken], token_name: &str) -> Vec<i64> {
+    let needle = token_name.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut exact = Vec::new();
+    for k in keys {
+        if k.id > 0 && k.name.trim().to_ascii_lowercase() == needle && !exact.contains(&k.id) {
+            exact.push(k.id);
+        }
+    }
+    if !exact.is_empty() {
+        return exact;
+    }
+    let mut partial = Vec::new();
+    for k in keys {
+        if k.id > 0 && k.name.to_ascii_lowercase().contains(&needle) && !partial.contains(&k.id) {
+            partial.push(k.id);
+        }
+    }
+    partial
 }
 
 #[cfg(test)]
@@ -5935,5 +6789,335 @@ mod tests {
         assert!((info.quota_used_cny - 49.5).abs() < 1e-6);
         assert!((info.quota_remaining_cny - 0.5).abs() < 1e-6);
         assert_eq!(info.groups.len(), 1);
+    }
+
+    #[test]
+    fn build_pricing_live_plaza_preserves_modalities_group_id_join_subscription_and_zero_prices() {
+        let meta = parse_status_meta(&json!({
+            "peak_valley_state": {
+                "timezone": "Asia/Shanghai",
+                "now": "12:51",
+                "is_workday": true,
+                "is_peak": false,
+                "is_valley": true,
+                "period": "valley",
+                "current_ratio": 0.35,
+                "ratio": 0.35,
+                "multiplier": 0.35,
+                "peak_ratio": 0.7,
+                "valley_ratio": 0.35,
+                "label": "当前低谷 0.35x",
+                "next_transition_hint": "今日 14:00 转高峰"
+            },
+            "groups_meta": [
+                {
+                    "group_id": 12,
+                    "name": "deepseek官key",
+                    "platform": "deepseek",
+                    "rate_multiplier": 0.7,
+                    "effective_multiplier": 0.35,
+                    "subscription_type": "standard",
+                    "billing_type": "peak_valley",
+                    "billing_label": "0.35x 低谷",
+                    "ratio_label": "0.35x 低谷",
+                    "is_valley": true,
+                    "is_peak": false,
+                    "online_channels": 3,
+                    "total_channels": 3,
+                    "configured_models": ["deepseek-v4-pro", "deepseek-v4.1-flash"]
+                },
+                {
+                    "group_id": 28,
+                    "name": "deepseek不限量卡专属",
+                    "platform": "deepseek",
+                    "rate_multiplier": 1,
+                    "subscription_type": "subscription",
+                    "is_subscription": true,
+                    "billing_type": "subscription",
+                    "billing_label": "套餐不限量",
+                    "ratio_label": "套餐专属",
+                    "online_channels": 2,
+                    "total_channels": 2,
+                    "configured_models": ["deepseek-v4.1-flash"]
+                }
+            ]
+        }));
+
+        let plaza = parse_model_plaza(&json!({
+            "description": "live",
+            "groups": [
+                {
+                    "id": 12,
+                    "name": "deepseek官key-新版",
+                    "platform": "deepseek",
+                    "rate_multiplier": 0.7,
+                    "peak_rate_enabled": true,
+                    "models": [
+                        {
+                            "name": "deepseek-tools-asr",
+                            "platform": "deepseek",
+                            "input_modalities": ["audio"],
+                            "output_modalities": ["text"],
+                            "billing_type": "token"
+                        },
+                        {
+                            "name": "deepseek-tools-ocr",
+                            "platform": "deepseek",
+                            "input_modalities": ["image"],
+                            "output_modalities": ["text"],
+                            "billing_type": "token"
+                        },
+                        {
+                            "name": "deepseek-v4-pro",
+                            "platform": "deepseek",
+                            "input_modalities": ["text"],
+                            "output_modalities": ["text"],
+                            "official_pricing": { "input_price": 9.0, "output_price": 27.0, "cache_read_price": 0.3 },
+                            "reasoning": true,
+                            "tool_call": true,
+                            "billing_type": "token"
+                        },
+                        {
+                            "name": "claude-haiku-5-5",
+                            "platform": "anthropic",
+                            "official_pricing": { "input_price": 0.0, "output_price": 0.0 },
+                            "billing_type": "token"
+                        }
+                    ]
+                },
+                {
+                    "id": 99,
+                    "name": "仅限白名单专属组",
+                    "platform": "openai",
+                    "rate_multiplier": 0.5,
+                    "is_exclusive": true,
+                    "models": [
+                        { "name": "gpt-6.4-astra", "platform": "openai", "billing_type": "token" }
+                    ]
+                }
+            ]
+        }));
+
+        let available = vec![
+            Sub2AvailableGroup {
+                id: 12,
+                name: "deepseek官key-新版".into(),
+                description: "个人优惠".into(),
+                platform: "deepseek".into(),
+                rate_multiplier: 0.7,
+                user_rate_multiplier: Some(0.30),
+                subscription_type: "standard".into(),
+                daily_limit_cny: None,
+                weekly_limit_cny: None,
+                monthly_limit_cny: None,
+                is_exclusive: false,
+                status: "active".into(),
+            },
+            Sub2AvailableGroup {
+                id: 77,
+                name: "全新上架分组".into(),
+                description: "刚上架".into(),
+                platform: "openai".into(),
+                rate_multiplier: 0.25,
+                user_rate_multiplier: None,
+                subscription_type: "standard".into(),
+                daily_limit_cny: None,
+                weekly_limit_cny: None,
+                monthly_limit_cny: None,
+                is_exclusive: false,
+                status: "active".into(),
+            },
+        ];
+
+        let snap = build_pricing_from_plaza_and_meta(Some(&plaza), Some(&meta), Some(&available));
+        assert_eq!(snap.source, "live");
+
+        // Renamed group joined by group_id=12 inherits status-meta + available user_rate_multiplier override
+        let ds_group = snap.groups.iter().find(|g| g.id == Some(12)).unwrap();
+        assert!(ds_group.usable);
+        assert_eq!(ds_group.user_rate_multiplier, Some(0.30));
+        assert!((ds_group.ratio - 0.30).abs() < 1e-6);
+        assert_eq!(ds_group.is_valley, Some(true));
+        assert_eq!(ds_group.valley_rate_multiplier, Some(0.35));
+        assert_eq!(ds_group.peak_rate_multiplier, Some(0.7));
+        assert!(ds_group.peak_start.is_none());
+        assert!(ds_group.peak_end.is_none());
+
+        // Exclusive group absent from available is marked usable=false
+        let excl = snap.groups.iter().find(|g| g.id == Some(99)).unwrap();
+        assert!(!excl.usable);
+
+        // Subscription group from status-meta (missing from plaza) is included with ratio=0.0
+        let sub_group = snap.groups.iter().find(|g| g.id == Some(28)).unwrap();
+        assert!(sub_group.is_subscription);
+        assert!((sub_group.ratio - 0.0).abs() < 1e-6);
+        assert_eq!(sub_group.effective_multiplier, None);
+        assert_eq!(sub_group.billing_label, "套餐不限量");
+
+        // Newly added group present only in available is included
+        assert!(snap.groups.iter().any(|g| g.id == Some(77) && g.usable));
+
+        // Delisted fallback group/model is NEVER resurrected
+        assert!(!snap.groups.iter().any(|g| g.name == "MiniMax科研分组"));
+        assert!(!snap.models.iter().any(|m| m.id == "MiniMax-M4"));
+
+        // Modalities and categories preserved accurately
+        let asr = snap
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-tools-asr")
+            .unwrap();
+        assert_eq!(asr.model_category, "audio");
+        assert!(!asr.is_chat_model);
+        assert_eq!(asr.input_modalities, vec!["audio"]);
+
+        let ocr = snap
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-tools-ocr")
+            .unwrap();
+        assert_eq!(ocr.model_category, "tool");
+        assert!(!ocr.is_chat_model);
+
+        let pro = snap
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek-v4-pro")
+            .unwrap();
+        assert_eq!(pro.model_category, "chat");
+        assert!(pro.is_chat_model);
+        assert_eq!(pro.input_modalities, vec!["text"]);
+        assert_eq!(pro.output_modalities, vec!["text"]);
+
+        // Explicit live 0.0 price is NOT overwritten by fallback price (fallback has 0.1 / 0.5)
+        let free_haiku = snap
+            .models
+            .iter()
+            .find(|m| m.id == "claude-haiku-5-5")
+            .unwrap();
+        assert!((free_haiku.input_price_cny - 0.0).abs() < 1e-6);
+        assert!((free_haiku.output_price_cny - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_pricing_public_meta_normalizes_model_billing_and_never_resurrects_delisted() {
+        let meta = parse_status_meta(&json!({
+            "peak_valley_state": {
+                "is_valley": true,
+                "is_peak": false,
+                "current_ratio": 0.35,
+                "peak_ratio": 0.7,
+                "valley_ratio": 0.35
+            },
+            "groups_meta": [
+                {
+                    "group_id": 12,
+                    "name": "deepseek官key",
+                    "platform": "deepseek",
+                    "rate_multiplier": 0.7,
+                    "effective_multiplier": 0.35,
+                    "billing_type": "peak_valley",
+                    "billing_label": "0.35x 低谷",
+                    "ratio_label": "0.35x 低谷",
+                    "is_valley": true,
+                    "is_peak": false,
+                    "configured_models": ["deepseek-v5-new"]
+                },
+                {
+                    "group_id": 28,
+                    "name": "deepseek不限量卡专属",
+                    "platform": "deepseek",
+                    "rate_multiplier": 1,
+                    "is_subscription": true,
+                    "billing_type": "subscription",
+                    "billing_label": "套餐不限量",
+                    "ratio_label": "套餐专属",
+                    "configured_models": ["deepseek-v5-new"]
+                }
+            ]
+        }));
+        let snap = build_pricing_from_plaza_and_meta(None, Some(&meta), None);
+        assert_eq!(snap.source, "public_meta");
+        assert_eq!(snap.groups.len(), 2);
+        assert_eq!(snap.models.len(), 1);
+
+        let pv = snap.groups.iter().find(|g| g.id == Some(12)).unwrap();
+        assert!((pv.ratio - 0.35).abs() < 1e-6);
+        assert!(pv.peak_start.is_none());
+        assert!(pv.peak_end.is_none());
+        assert_eq!(pv.peak_rate_multiplier, Some(0.7));
+        assert_eq!(pv.valley_rate_multiplier, Some(0.35));
+
+        let sub = snap.groups.iter().find(|g| g.id == Some(28)).unwrap();
+        assert!(sub.is_subscription);
+        assert!((sub.ratio - 0.0).abs() < 1e-6);
+
+        let model = &snap.models[0];
+        assert_eq!(model.id, "deepseek-v5-new");
+        assert_eq!(model.billing_type, "token");
+        assert_eq!(model.model_category, "chat");
+        assert!(model.is_chat_model);
+    }
+
+    #[test]
+    fn parse_sub2_key_item_falls_back_to_group_ids_and_status_meta_group_name() {
+        let mut gmap = HashMap::new();
+        gmap.insert(28, "deepseek不限量卡专属".to_string());
+        let raw = json!({
+            "id": 301,
+            "name": "sub-key",
+            "key_prefix": "sk-sub123",
+            "group_ids": [28],
+            "status": "active",
+            "quota": 0
+        });
+        let tok = parse_sub2_key_item(&raw, &gmap);
+        assert_eq!(tok.group_id, Some(28));
+        assert_eq!(tok.group_ids, vec![28]);
+        assert_eq!(tok.group, "deepseek不限量卡专属");
+    }
+
+    #[test]
+    fn select_key_ids_by_token_name_prefers_exact_then_substring_matches() {
+        let mk_tok = |id: i64, name: &str| ZhudongToken {
+            id,
+            name: name.into(),
+            key: String::new(),
+            key_prefix: "sk-".into(),
+            masked_key: "sk-****".into(),
+            has_plaintext: false,
+            status: 1,
+            status_text: "active".into(),
+            remain_quota: 0,
+            used_quota: 0,
+            quota_cny: 0.0,
+            remain_cny: 0.0,
+            used_cny: 0.0,
+            unlimited_quota: true,
+            group_id: None,
+            group_ids: Vec::new(),
+            group: "default".into(),
+            expired_time: -1,
+            expires_at: None,
+            created_time: 0,
+            accessed_time: 0,
+            model_limits_enabled: false,
+            model_limits: String::new(),
+            model_limits_list: Vec::new(),
+            concurrency_limit: None,
+            rate_limit_5h: None,
+            rate_limit_1d: None,
+            rate_limit_7d: None,
+            needs_rotation: false,
+            has_sealed_secret: false,
+        };
+        let keys = vec![
+            mk_tok(1, "WorkBuddy"),
+            mk_tok(2, "WorkBuddy-Pro"),
+            mk_tok(3, "Codex-Main"),
+        ];
+        assert_eq!(select_key_ids_by_token_name(&keys, "workbuddy"), vec![1]);
+        assert_eq!(select_key_ids_by_token_name(&keys, "buddy"), vec![1, 2]);
+        assert!(select_key_ids_by_token_name(&keys, "missing").is_empty());
     }
 }

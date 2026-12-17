@@ -66,12 +66,32 @@ pub const DEFAULT_SYNC_APPS: &[&str] = &[
     "zcode",
 ];
 
-/// 按应用与分组推荐默认模型
+fn default_chat_model_for_app(app_type: &AppType) -> &'static str {
+    match app_type {
+        AppType::Claude | AppType::ClaudeDesktop => "claude-sonnet-5-5",
+        AppType::Codex | AppType::GrokBuild => "gpt-6.2-astra",
+        AppType::Gemini | AppType::Agy => "gemini-2.5-pro",
+        AppType::Dsh => "deepseek-v4.1-flash",
+        AppType::Kimi => "kimi-k3.1-pro",
+        _ => "claude-sonnet-5-5",
+    }
+}
+
+/// 按应用与分组推荐默认对话/编程模型（绝不返回生图、语音或工具类非对话模型）
 pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
     let lower = group.to_ascii_lowercase();
     if group.contains("诛冬") || group.contains("重型科研") || group.contains("重型破甲")
     {
         return "诛冬";
+    }
+    // 非对话专用分组（如 GPT生图 / 语音 / 工具）绝不向对话编程客户端注入非对话模型
+    if group.contains("生图")
+        || lower.contains("image")
+        || lower.contains("tts")
+        || lower.contains("asr")
+        || lower.contains("tools")
+    {
+        return default_chat_model_for_app(app_type);
     }
     if lower.contains("minimax") {
         return "MiniMax-M4";
@@ -85,14 +105,14 @@ pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
         }
         return "deepseek-v4.1-flash";
     }
+    if lower.contains("无审查") || lower.contains("0审查") {
+        return "deepseek-v4.1-flash-abliterated";
+    }
     if lower.contains("glm") {
-        return "glm-5.3";
+        return "glm-5.4";
     }
     if lower.contains("kimi") {
         return "kimi-k3.1-pro";
-    }
-    if lower.contains("生图") {
-        return "gpt-image-2.6-sunburst";
     }
     if lower.contains("chatgpt") || lower.contains("gpt") {
         if lower.contains("特惠") {
@@ -104,14 +124,7 @@ pub fn recommended_model_for(app_type: &AppType, group: &str) -> &'static str {
         return "claude-sonnet-5-5";
     }
 
-    match app_type {
-        AppType::Claude | AppType::ClaudeDesktop => "claude-sonnet-5-5",
-        AppType::Codex | AppType::GrokBuild => "gpt-6.2-astra",
-        AppType::Gemini | AppType::Agy => "gemini-2.5-pro",
-        AppType::Dsh => "deepseek-v4.1-flash",
-        AppType::Kimi => "kimi-k3.1-pro",
-        _ => "claude-sonnet-5-5",
-    }
+    default_chat_model_for_app(app_type)
 }
 
 /// 解析标准化接口格式字符串
@@ -4499,10 +4512,19 @@ mod tests {
             "deepseek-v4.1-flash-abliterated"
         );
         assert_eq!(
-            recommended_model_for(&AppType::OpenCode, "GPT生图"),
-            "gpt-image-2.6-sunburst"
+            recommended_model_for(&AppType::Dsh, "无审查国模"),
+            "deepseek-v4.1-flash-abliterated"
         );
-        assert_eq!(recommended_model_for(&AppType::Pi, "GLM"), "glm-5.3");
+        // 非对话专用分组绝不推荐生图模型，安全回退为应用默认对话模型
+        assert_eq!(
+            recommended_model_for(&AppType::OpenCode, "GPT生图"),
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            recommended_model_for(&AppType::Codex, "GPT生图"),
+            "gpt-6.2-astra"
+        );
+        assert_eq!(recommended_model_for(&AppType::Pi, "GLM"), "glm-5.4");
         assert_eq!(
             recommended_model_for(&AppType::Kimi, "高稳kimi-k3"),
             "kimi-k3.1-pro"

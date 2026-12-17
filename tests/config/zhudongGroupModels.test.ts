@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   buildZhudongSiteUrl,
+  classifyZhudongModel,
   computeEffectiveModelPrice,
   deriveCodexCatalogExtraModels,
+  formatGroupRatioText,
+  getModelCategoryMeta,
   inspectGroupModelOptions,
+  isChatCapableModel,
+  resolveAppRecommendedGroups,
   resolveGroupModelOptions,
   ZHUDONG_APP_MAP,
+  ZHUDONG_APPS,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FALLBACK_MODELS,
   ZHUDONG_QQ_GROUP,
@@ -14,6 +20,7 @@ import {
 
 const workbuddy = ZHUDONG_APP_MAP.workbuddy!;
 const codex = ZHUDONG_APP_MAP.codex!;
+const claude = ZHUDONG_APP_MAP.claude!;
 const dsh = ZHUDONG_APP_MAP.dsh!;
 const dshDesktop = ZHUDONG_APP_MAP["dsh-desktop"]!;
 
@@ -395,7 +402,333 @@ describe("resolveGroupModelOptions & inspectGroupModelOptions", () => {
       hasLivePricing: true,
       liveModels,
     });
-    expect(emptyGroupResult).toEqual(liveModels.map((m) => m.id));
+    expect(emptyGroupResult).toHaveLength(liveModels.length);
+    expect(new Set(emptyGroupResult)).toEqual(
+      new Set(liveModels.map((m) => m.id)),
+    );
+    // Within each model family, newer versions and flagship tiers sort first
+    expect(emptyGroupResult.indexOf("gpt-6.2-astra")).toBeLessThan(
+      emptyGroupResult.indexOf("gpt-6.2-sol"),
+    );
+    expect(emptyGroupResult.indexOf("deepseek-v4.1-flash")).toBeLessThan(
+      emptyGroupResult.indexOf("deepseek-v4-pro"),
+    );
+    expect(emptyGroupResult.indexOf("glm-5.4")).toBeLessThan(
+      emptyGroupResult.indexOf("glm-5.3"),
+    );
+  });
+
+  it("excludes deepseek-tools-* and other non-chat utility/media models from coding client dropdowns", () => {
+    const deepseekOfficialWithTools = [
+      { id: "deepseek-tools-asr", groups: ["deepseek官key"] },
+      { id: "deepseek-tools-fetch", groups: ["deepseek官key"] },
+      { id: "deepseek-tools-ocr", groups: ["deepseek官key"] },
+      { id: "deepseek-tools-search", groups: ["deepseek官key"] },
+      { id: "deepseek-tools-tts", groups: ["deepseek官key"] },
+      { id: "deepseek-v4-pro", groups: ["deepseek官key"] },
+      { id: "deepseek-v4.1-flash", groups: ["deepseek官key"] },
+    ] as const;
+
+    for (const app of ZHUDONG_APPS) {
+      const res = inspectGroupModelOptions({
+        app,
+        group: "deepseek官key",
+        hasLivePricing: true,
+        liveModels: deepseekOfficialWithTools,
+      });
+      expect(res.isNonChatOnlyGroup).toBe(false);
+      expect(res.options).not.toContain("deepseek-tools-asr");
+      expect(res.options).not.toContain("deepseek-tools-fetch");
+      expect(res.options).not.toContain("deepseek-tools-ocr");
+      expect(res.options).not.toContain("deepseek-tools-search");
+      expect(res.options).not.toContain("deepseek-tools-tts");
+      expect(res.filteredNonChatModels).toHaveLength(5);
+      expect(new Set(res.options)).toEqual(
+        new Set(["deepseek-v4.1-flash", "deepseek-v4-pro"]),
+      );
+      expect(res.options[0]).toBe("deepseek-v4.1-flash");
+    }
+  });
+
+  it("detects pure non-chat groups like GPT生图 and dynamic non-text outputModalities", () => {
+    const imageOnlyLive = [
+      {
+        id: "gpt-image-2.6-sunburst",
+        groups: ["GPT生图"],
+        outputModalities: ["image"],
+      },
+      {
+        id: "gpt-image-2.5",
+        groups: ["GPT生图"],
+        outputModalities: ["image"],
+      },
+      {
+        id: "brand-new-canvas-v9",
+        groups: ["自定义画图组"],
+        outputModalities: ["image"],
+      },
+      {
+        id: "brand-new-voice-v3",
+        groups: ["自定义语音组"],
+        outputModalities: ["audio"],
+      },
+    ] as const;
+
+    const gptImageRes = inspectGroupModelOptions({
+      app: codex,
+      group: "GPT生图",
+      hasLivePricing: true,
+      liveModels: imageOnlyLive,
+    });
+    expect(gptImageRes.options).toEqual([]);
+    expect(gptImageRes.groupModels).toEqual([]);
+    expect(gptImageRes.isNonChatOnlyGroup).toBe(true);
+    expect(gptImageRes.filteredNonChatModels).toEqual([
+      "gpt-image-2.6-sunburst",
+      "gpt-image-2.5",
+    ]);
+
+    // Offline fallback also protects coding clients from GPT生图
+    const offlineImageRes = inspectGroupModelOptions({
+      app: workbuddy,
+      group: "GPT生图",
+      hasLivePricing: false,
+      liveModels: null,
+    });
+    expect(offlineImageRes.options).toEqual([]);
+    expect(offlineImageRes.isNonChatOnlyGroup).toBe(true);
+    expect(offlineImageRes.filteredNonChatModels.length).toBeGreaterThan(0);
+
+    // Dynamic unknown model name excluded strictly by outputModalities
+    const dynamicCanvasRes = inspectGroupModelOptions({
+      app: workbuddy,
+      group: "自定义画图组",
+      hasLivePricing: true,
+      liveModels: imageOnlyLive,
+    });
+    expect(dynamicCanvasRes.options).toEqual([]);
+    expect(dynamicCanvasRes.isNonChatOnlyGroup).toBe(true);
+    expect(
+      classifyZhudongModel("brand-new-canvas-v9", {
+        outputModalities: ["image"],
+      }),
+    ).toBe("image");
+    expect(
+      classifyZhudongModel("brand-new-voice-v3", {
+        outputModalities: ["audio"],
+      }),
+    ).toBe("audio");
+    expect(isChatCapableModel("deepseek-tools-asr")).toBe(false);
+    expect(isChatCapableModel("deepseek-v5-pro")).toBe(true);
+    expect(getModelCategoryMeta("tool").label).toBe("工具能力");
+    expect(getModelCategoryMeta("image").label).toBe("生图");
+    expect(getModelCategoryMeta("chat").label).toBe("对话编程");
+  });
+
+  it("automatically floats newly added future model versions to the top and drops delisted models immediately", () => {
+    const futureDeepSeek = [
+      { id: "deepseek-tools-asr", groups: ["deepseek官key"] },
+      { id: "deepseek-v4-pro", groups: ["deepseek官key"] },
+      { id: "deepseek-v4.1-flash", groups: ["deepseek官key"] },
+      { id: "deepseek-v5-flash", groups: ["deepseek官key"] },
+      { id: "deepseek-v5-pro", groups: ["deepseek官key"] },
+    ] as const;
+
+    const dshFuture = resolveGroupModelOptions({
+      app: dsh,
+      group: "deepseek官key",
+      hasLivePricing: true,
+      liveModels: futureDeepSeek,
+    });
+    expect(dshFuture).toEqual([
+      "deepseek-v5-pro",
+      "deepseek-v5-flash",
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+    ]);
+
+    const futureCodex = resolveGroupModelOptions({
+      app: codex,
+      group: "GPT Ultra Fast",
+      hasLivePricing: true,
+      liveModels: [
+        { id: "gpt-5.6-sol", groups: ["GPT Ultra Fast"] },
+        { id: "gpt-6.2-astra", groups: ["GPT Ultra Fast"] },
+        { id: "gpt-6.3-astra", groups: ["GPT Ultra Fast"] },
+        { id: "gpt-6.4-astra", groups: ["GPT Ultra Fast"] },
+      ],
+    });
+    expect(futureCodex[0]).toBe("gpt-6.4-astra");
+
+    const futureClaude = resolveGroupModelOptions({
+      app: claude,
+      group: "Claude Code官方纯血max-可外接",
+      hasLivePricing: true,
+      liveModels: [
+        { id: "claude-haiku-5-5", groups: ["Claude Code官方纯血max-可外接"] },
+        { id: "claude-sonnet-5-5", groups: ["Claude Code官方纯血max-可外接"] },
+        { id: "claude-opus-5-5", groups: ["Claude Code官方纯血max-可外接"] },
+        { id: "claude-sonnet-6", groups: ["Claude Code官方纯血max-可外接"] },
+      ],
+    });
+    expect(futureClaude[0]).toBe("claude-sonnet-6");
+
+    const futureGlm = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "GLM",
+      hasLivePricing: true,
+      liveModels: [
+        { id: "glm-5.2", groups: ["GLM"] },
+        { id: "glm-5.3-flash", groups: ["GLM"] },
+        { id: "glm-5.4", groups: ["GLM"] },
+        { id: "glm-5.5", groups: ["GLM"] },
+      ],
+    });
+    expect(futureGlm[0]).toBe("glm-5.5");
+
+    // When a model is delisted on live server, it disappears immediately (never resurrected from fallback)
+    const afterDelist = resolveGroupModelOptions({
+      app: workbuddy,
+      group: "GLM",
+      hasLivePricing: true,
+      liveModels: [{ id: "glm-5.5", groups: ["GLM"] }],
+    });
+    expect(afterDelist).toEqual(["glm-5.5"]);
+    expect(afterDelist).not.toContain("glm-5.4");
+  });
+
+  it("dynamically adapts recommended groups for newly added/renamed server groups and excludes non-chat/delisted groups", () => {
+    const liveGroups = [
+      {
+        name: "DeepSeek-V5 旗舰专线",
+        platform: "deepseek",
+        usable: true,
+        models: [
+          { id: "deepseek-v5-pro", groups: ["DeepSeek-V5 旗舰专线"] },
+          { id: "deepseek-tools-asr", groups: ["DeepSeek-V5 旗舰专线"] },
+        ],
+      },
+      {
+        name: "Claude 6 纯血",
+        platform: "anthropic",
+        usable: true,
+        models: [{ id: "claude-sonnet-6", groups: ["Claude 6 纯血"] }],
+      },
+      {
+        name: "GPT-6.4 极速专线",
+        platform: "openai",
+        usable: true,
+        models: [{ id: "gpt-6.4-astra", groups: ["GPT-6.4 极速专线"] }],
+      },
+      {
+        name: "无审查国模",
+        platform: "openai",
+        usable: true,
+        models: [
+          { id: "deepseek-v4.1-flash-abliterated", groups: ["无审查国模"] },
+          { id: "glm-5.3-abliterated", groups: ["无审查国模"] },
+        ],
+      },
+      {
+        name: "GPT生图",
+        platform: "openai",
+        billingType: "per_call",
+        usable: true,
+        models: [
+          {
+            id: "gpt-image-2.6-sunburst",
+            groups: ["GPT生图"],
+            outputModalities: ["image"],
+          },
+        ],
+      },
+      {
+        name: "已下架旧分组",
+        platform: "deepseek",
+        usable: false,
+        models: [{ id: "deepseek-v4.1-flash", groups: ["已下架旧分组"] }],
+      },
+    ];
+
+    const dshRec = resolveAppRecommendedGroups({
+      app: dsh,
+      liveGroups,
+      hasLiveGroups: true,
+    });
+    expect(dshRec).toContain("DeepSeek-V5 旗舰专线");
+    expect(dshRec).toContain("无审查国模");
+    expect(dshRec).not.toContain("GPT生图");
+    expect(dshRec).not.toContain("已下架旧分组");
+    expect(dshRec).not.toContain("deepseek"); // delisted from liveGroups
+
+    const claudeRec = resolveAppRecommendedGroups({
+      app: claude,
+      liveGroups,
+      hasLiveGroups: true,
+    });
+    expect(claudeRec).toEqual(["Claude 6 纯血"]);
+
+    const codexRec = resolveAppRecommendedGroups({
+      app: codex,
+      liveGroups,
+      hasLiveGroups: true,
+    });
+    expect(codexRec).toEqual(["GPT-6.4 极速专线"]);
+    expect(codexRec).not.toContain("无审查国模");
+    expect(codexRec).not.toContain("GPT生图");
+
+    const wbRec = resolveAppRecommendedGroups({
+      app: workbuddy,
+      liveGroups,
+      hasLiveGroups: true,
+    });
+    expect(wbRec).toContain("无审查国模");
+    expect(wbRec).toContain("DeepSeek-V5 旗舰专线");
+    expect(wbRec).toContain("Claude 6 纯血");
+    expect(wbRec).toContain("GPT-6.4 极速专线");
+    expect(wbRec).not.toContain("GPT生图");
+  });
+
+  it("formats subscription, per-call, peak-valley, and personal discount group ratio badges accurately", () => {
+    expect(
+      formatGroupRatioText({
+        rateMultiplier: 1,
+        billingType: "subscription",
+        isSubscription: true,
+        billingLabel: "套餐不限量",
+        ratioLabel: "套餐专属",
+      }),
+    ).toBe("套餐不限量");
+
+    expect(
+      formatGroupRatioText({
+        rateMultiplier: 1,
+        subscriptionType: "subscription",
+      }),
+    ).toBe("套餐不限量");
+
+    expect(
+      formatGroupRatioText({
+        rateMultiplier: 1,
+        billingType: "per_call",
+        billingLabel: "单张 ¥0.05-0.07",
+      }),
+    ).toBe("单张 ¥0.05-0.07");
+
+    expect(
+      formatGroupRatioText({
+        ratio: 0.35,
+        effectiveMultiplier: 0.35,
+        ratioLabel: "当前低谷 0.35x",
+      }),
+    ).toBe("当前低谷 0.35x");
+
+    expect(
+      formatGroupRatioText({
+        ratio: 0.7,
+        userRateMultiplier: 0.25,
+      }),
+    ).toBe("0.25x");
   });
 });
 
@@ -649,11 +982,13 @@ describe("deriveCodexCatalogExtraModels & Sub2API URLs", () => {
     expect(new Set(catalogModels).size).toBe(catalogModels.length);
   });
 
-  it("filters out image-only and cross-protocol models when building Codex catalog", () => {
+  it("filters out image-only, tool-only, and cross-protocol models when building Codex catalog", () => {
     const defaultOptions = [
       "gpt-6.3-astra",
       "gpt-6.2-sol",
       "gpt-image-2.6-sunburst",
+      "deepseek-tools-asr",
+      "deepseek-tools-fetch",
       "claude-sonnet-5-5",
       "deepseek-v4.1-flash",
       "gpt-5.6-sol",

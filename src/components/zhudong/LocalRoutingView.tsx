@@ -10,7 +10,7 @@ interface LocalRoutingViewProps {
 
 export function LocalRoutingView({ onOpenApp }: LocalRoutingViewProps) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <AppPageHeader
         icon={<Route className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
         title="本地路由"

@@ -222,46 +222,71 @@ function getSessionSnapshotFingerprint(
   ].join("|");
 }
 
-function invalidateQueriesForSession(
+function invalidateDynamicCatalogQueries(
   queryClient: QueryClient,
-  snapshot: ZhudongSessionSnapshot,
+  snapshot: ZhudongSessionSnapshot | null | undefined,
 ) {
-  if (!snapshot.authenticated) return;
-  void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
-  void queryClient.invalidateQueries({ queryKey: zhudongKeys.syncStatusRoot });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.statusMetaRoot });
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.channelMonitorRoot,
+  });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.siteStatusRoot });
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.publicSettingsRoot,
+  });
+
+  if (!snapshot?.authenticated) return;
+
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
 
   if (snapshot.authMode === "api_key") {
     void queryClient.invalidateQueries({
       queryKey: zhudongKeys.quickKeyBilling,
     });
-    void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
     return;
   }
 
-  void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
-  void queryClient.invalidateQueries({
-    queryKey: zhudongKeys.usageSnapshotRoot,
-  });
-  void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.availableGroups });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.subscriptions });
-  void queryClient.invalidateQueries({ queryKey: zhudongKeys.availableGroups });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
   void queryClient.invalidateQueries({
-    queryKey: zhudongKeys.redeemHistoryRoot,
+    queryKey: zhudongKeys.usageSnapshotRoot,
   });
 
   if (isModelPlazaAuthMode(snapshot.authMode)) {
     void queryClient.invalidateQueries({ queryKey: zhudongKeys.modelPlaza });
   }
   if (isJwtAuthMode(snapshot.authMode)) {
+    void queryClient.invalidateQueries({ queryKey: zhudongKeys.paymentConfig });
     void queryClient.invalidateQueries({
       queryKey: zhudongKeys.verificationFactors,
     });
+  }
+}
+
+function invalidateQueriesForSession(
+  queryClient: QueryClient,
+  snapshot: ZhudongSessionSnapshot,
+) {
+  if (!snapshot.authenticated) return;
+  invalidateDynamicCatalogQueries(queryClient, snapshot);
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.syncStatusRoot });
+  void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
+
+  if (snapshot.authMode === "api_key") {
+    return;
+  }
+
+  void queryClient.invalidateQueries({
+    queryKey: zhudongKeys.redeemHistoryRoot,
+  });
+
+  if (isJwtAuthMode(snapshot.authMode)) {
     void queryClient.invalidateQueries({
       queryKey: zhudongKeys.personalApiKeyInfo,
     });
-    void queryClient.invalidateQueries({ queryKey: zhudongKeys.paymentConfig });
     void queryClient.invalidateQueries({
       queryKey: zhudongKeys.keyRotationGate,
     });
@@ -517,7 +542,7 @@ export function useZhudongAutoSync(
     }
   }, [accountKey, runSilentProfileRefresh, session]);
 
-  // Window focus refresh (throttled >= 15s for query invalidation, >= 60s for profile sync)
+  // Window focus refresh (throttled >= 15s for full dynamic catalog invalidation, >= 60s for profile sync)
   useEffect(() => {
     return subscribeWindowFocus(() => {
       const now = Date.now();
@@ -527,50 +552,35 @@ export function useZhudongAutoSync(
         FOCUS_INVALIDATE_THROTTLE_MS
       ) {
         lastFocusInvalidateAtRef.current = now;
-        void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
-        void queryClient.invalidateQueries({
-          queryKey: zhudongKeys.statusMetaRoot,
-        });
+        invalidateDynamicCatalogQueries(queryClient, current);
         void queryClient.invalidateQueries({
           queryKey: zhudongKeys.syncStatusRoot,
         });
         void queryClient.invalidateQueries({
           queryKey: zhudongKeys.desktopClients,
         });
-        if (current?.authenticated) {
-          void queryClient.invalidateQueries({
-            queryKey: zhudongKeys.tokensRoot,
-          });
-          if (current.authMode === "api_key") {
-            void queryClient.invalidateQueries({
-              queryKey: zhudongKeys.quickKeyBilling,
-            });
-          } else {
-            void queryClient.invalidateQueries({
-              queryKey: zhudongKeys.boosts,
-            });
-            void queryClient.invalidateQueries({
-              queryKey: zhudongKeys.subscriptions,
-            });
-            void queryClient.invalidateQueries({
-              queryKey: zhudongKeys.usageSnapshotRoot,
-            });
-          }
-        }
       }
       void runSilentProfileRefresh(FOCUS_PROFILE_THROTTLE_MS);
     });
   }, [queryClient, runSilentProfileRefresh]);
 
-  // Gentle 3-minute interval while window is active
+  // Gentle 3-minute interval while window is active:
+  // Keeps server-side add/remove/delist/price/peak-valley changes synced automatically
+  // across authenticated, sk- api_key, and anonymous states.
+  const backgroundSyncEnabled = session?.autoSyncEnabled !== false;
   useEffect(() => {
-    if (!accountKey) return;
+    if (!backgroundSyncEnabled) return;
     const timer = window.setInterval(() => {
       if (!isWindowActive()) return;
-      void runSilentProfileRefresh(FOCUS_PROFILE_THROTTLE_MS);
+      const current = sessionRef.current;
+      if (current?.autoSyncEnabled === false) return;
+      invalidateDynamicCatalogQueries(queryClient, current);
+      if (current?.authenticated) {
+        void runSilentProfileRefresh(FOCUS_PROFILE_THROTTLE_MS);
+      }
     }, AUTO_SYNC_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [accountKey, runSilentProfileRefresh]);
+  }, [backgroundSyncEnabled, queryClient, runSilentProfileRefresh]);
 }
 
 // === Core Session & Public Queries ===
@@ -911,7 +921,9 @@ export function useZhudongRefreshProfile() {
     mutationFn: () => zhudongApi.refreshProfile(),
     onSuccess: async (snapshot, _vars, mutationSeq) => {
       if (mutationSeq !== authMutationSeq) return;
-      await applyZhudongSessionSnapshot(queryClient, snapshot);
+      await applyZhudongSessionSnapshot(queryClient, snapshot, {
+        forceRefresh: true,
+      });
     },
   });
 }
@@ -1021,6 +1033,11 @@ export function useZhudongBalancePaySubscription() {
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
       void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.availableGroups,
+      });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.modelPlaza });
+      void queryClient.invalidateQueries({
         queryKey: zhudongKeys.usageSnapshotRoot,
       });
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
@@ -1050,12 +1067,21 @@ export function useZhudongVerifyPaymentOrder() {
       void queryClient.invalidateQueries({
         queryKey: zhudongKeys.paymentOrdersRoot,
       });
-      if (result.status?.toUpperCase() === "COMPLETED") {
+      const status = result.status?.trim().toUpperCase();
+      if (status === "COMPLETED" || status === "PAID" || status === "SUCCESS") {
         void queryClient.invalidateQueries({ queryKey: zhudongKeys.session });
         void queryClient.invalidateQueries({
           queryKey: zhudongKeys.subscriptions,
         });
         void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.availableGroups,
+        });
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.modelPlaza,
+        });
       }
     },
   });
@@ -1087,6 +1113,12 @@ export function useZhudongRedeemCode() {
         queryKey: zhudongKeys.subscriptions,
       });
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
+      void queryClient.invalidateQueries({
+        queryKey: zhudongKeys.availableGroups,
+      });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+      void queryClient.invalidateQueries({ queryKey: zhudongKeys.modelPlaza });
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.logsRoot });
     },
   });

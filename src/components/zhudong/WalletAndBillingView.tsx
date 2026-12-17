@@ -523,6 +523,14 @@ export function WalletAndBillingView({
             queryKey: zhudongKeys.subscriptions,
           });
           void queryClient.invalidateQueries({ queryKey: zhudongKeys.boosts });
+          void queryClient.invalidateQueries({ queryKey: zhudongKeys.plans });
+          void queryClient.invalidateQueries({
+            queryKey: zhudongKeys.availableGroups,
+          });
+          void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+          void queryClient.invalidateQueries({
+            queryKey: zhudongKeys.modelPlaza,
+          });
           void queryClient.invalidateQueries({
             queryKey: zhudongKeys.paymentOrdersRoot,
           });
@@ -624,7 +632,21 @@ export function WalletAndBillingView({
       .length;
   }, [tokensQuery.data]);
 
-  const plans = plansQuery.data ?? [];
+  const plans = useMemo(
+    () =>
+      (plansQuery.data ?? []).filter((p) => {
+        const st = p.status?.trim().toLowerCase();
+        if (!st) return true;
+        return (
+          st !== "inactive" &&
+          st !== "disabled" &&
+          st !== "deleted" &&
+          st !== "archived" &&
+          st !== "delisted"
+        );
+      }),
+    [plansQuery.data],
+  );
   const filteredPlans = useMemo(() => {
     if (planTab === "boost") return plans.filter((p) => p.isBoost);
     if (planTab === "subscription") return plans.filter((p) => !p.isBoost);
@@ -669,17 +691,35 @@ export function WalletAndBillingView({
   const handleRefresh = async () => {
     try {
       await refreshMutation.mutateAsync();
+      const tasks: Promise<unknown>[] = [
+        siteStatusQuery.refetch(),
+        tokensQuery.refetch(),
+      ];
       if (isAccountLoggedIn) {
-        void Promise.allSettled([
+        tasks.push(
           boostsQuery.refetch(),
           subscriptionsQuery.refetch(),
           plansQuery.refetch(),
           redeemHistoryQuery.refetch(),
-          isJwt ? paymentConfigQuery.refetch() : Promise.resolve(),
-        ]);
+        );
+        if (isJwt) {
+          tasks.push(paymentConfigQuery.refetch());
+        }
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.availableGroups,
+        });
+        void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.modelPlaza,
+        });
+      } else if (isApiKeyMode) {
+        tasks.push(quickKeyBillingQuery.refetch());
       }
+      await Promise.allSettled(tasks);
+      if (!mountedRef.current) return;
       toast.success("账户余额、并发与订阅状态已同步");
     } catch (error) {
+      if (!mountedRef.current) return;
       toast.error("同步账户信息失败", {
         description: extractErrorMessage(error) || undefined,
       });
@@ -962,7 +1002,7 @@ export function WalletAndBillingView({
     : 1;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <AppPageHeader
         icon={<Wallet className="h-5 w-5 text-action-text" strokeWidth={1.7} />}
         title="充值与订阅"
@@ -1005,9 +1045,9 @@ export function WalletAndBillingView({
 
       <div
         id="main-content"
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-stable px-6 pb-10 pt-5"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-hidden scroll-stable px-6 pb-10 pt-5"
       >
-        <div className="mx-auto flex w-full max-w-[1020px] flex-col gap-5">
+        <div className="mx-auto flex w-full min-w-0 max-w-[1020px] flex-col gap-5">
           {/* 1. Top Balance Hero */}
           <section className="zd-hero rounded-panel p-6">
             <div className="flex flex-wrap items-center justify-between gap-5">

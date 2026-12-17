@@ -267,9 +267,9 @@ const NAV_ITEMS: readonly {
 }[] = [
   { id: "my-apps", label: "我的 AI 应用", icon: Sparkles },
   { id: "tools", label: "客户端安装中心", icon: LayoutGrid },
-  { id: "wallet", label: "充值与套餐", icon: Wallet },
+  { id: "wallet", label: "充值与订阅", icon: Wallet },
   { id: "usage", label: "用量中心", icon: BarChart3 },
-  { id: "models", label: "模型与线路", icon: Gauge },
+  { id: "models", label: "模型广场与测速", icon: Gauge },
   { id: "routing", label: "本地路由", icon: Route },
   { id: "mcp", label: "MCP 管理", icon: Server },
   { id: "skills", label: "Skill 仓库", icon: SkillsIcon },
@@ -1066,7 +1066,10 @@ export function ZhudongShell({
           </div>
         )}
 
-        <div key={page} className="zd-page-enter flex min-h-0 flex-1 flex-col">
+        <div
+          key={page}
+          className="zd-page-enter flex min-h-0 min-w-0 flex-1 flex-col"
+        >
           {page === "my-apps" && (
             <MyAiAppsView
               focusRequest={focusRequest}

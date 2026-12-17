@@ -16,19 +16,19 @@ use super::bridge::{
 };
 use super::client::{build_pricing_from_plaza_and_meta, normalize_page_number, ZhudongClient};
 use super::types::{
-    is_masked_api_key, mask_secret, normalize_api_key, normalize_base_url,
-    resolve_quick_key_group_and_models, ApiKeyLoginInput, PasswordLoginInput, PasswordLoginResult,
-    PersonalApiKeyLoginInput, Sub2AvailableGroup, Sub2BalancePurchaseResult, Sub2BoostSummary,
-    Sub2ChannelMonitorSnapshot, Sub2CreatePaymentOrderInput, Sub2KeyModelLimits,
-    Sub2ModelPlazaResponse, Sub2PaymentConfig, Sub2PaymentOrderResult, Sub2PlanItem,
-    Sub2RedeemHistoryPage, Sub2StatusMeta, Sub2SubscriptionOverview, Sub2UsageSnapshot,
-    Sub2VerificationFactors, TwoFactorLoginInput, ZhudongAppLaunchResult, ZhudongAppSyncStatus,
-    ZhudongCreateTokenInput, ZhudongDesktopClientsStatus, ZhudongInjectRequest,
-    ZhudongInjectResult, ZhudongInstallerResult, ZhudongKeyBilling, ZhudongLegacyMigrationReport,
-    ZhudongLocalSecretResult, ZhudongLogsPage, ZhudongLogsQuery, ZhudongPricingSnapshot,
-    ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken, ZhudongTokenListResponse,
-    ZhudongTopupResult, ZhudongUpdateTokenInput, AUTH_CHANGED_EVENT, AUTH_MODE_API_KEY,
-    AUTH_MODE_PASSWORD_JWT, AUTH_MODE_PERSONAL_API_KEY,
+    filter_chat_models_if_any, is_masked_api_key, mask_secret, normalize_api_key,
+    normalize_base_url, resolve_quick_key_group_and_models, ApiKeyLoginInput, PasswordLoginInput,
+    PasswordLoginResult, PersonalApiKeyLoginInput, Sub2AvailableGroup, Sub2BalancePurchaseResult,
+    Sub2BoostSummary, Sub2ChannelMonitorSnapshot, Sub2CreatePaymentOrderInput, Sub2GroupMetaItem,
+    Sub2KeyModelLimits, Sub2ModelPlazaResponse, Sub2PaymentConfig, Sub2PaymentOrderResult,
+    Sub2PlanItem, Sub2RedeemHistoryPage, Sub2StatusMeta, Sub2SubscriptionOverview,
+    Sub2UsageSnapshot, Sub2VerificationFactors, TwoFactorLoginInput, ZhudongAppLaunchResult,
+    ZhudongAppSyncStatus, ZhudongCreateTokenInput, ZhudongDesktopClientsStatus,
+    ZhudongInjectRequest, ZhudongInjectResult, ZhudongInstallerResult, ZhudongKeyBilling,
+    ZhudongLegacyMigrationReport, ZhudongLocalSecretResult, ZhudongLogsPage, ZhudongLogsQuery,
+    ZhudongPricingSnapshot, ZhudongSessionSnapshot, ZhudongSiteStatus, ZhudongToken,
+    ZhudongTokenListResponse, ZhudongTopupResult, ZhudongUpdateTokenInput, AUTH_CHANGED_EVENT,
+    AUTH_MODE_API_KEY, AUTH_MODE_PASSWORD_JWT, AUTH_MODE_PERSONAL_API_KEY,
 };
 use super::ZhudongState;
 
@@ -226,9 +226,8 @@ pub async fn zhudong_fetch_pricing(
             Some(AUTH_MODE_PASSWORD_JWT | AUTH_MODE_PERSONAL_API_KEY)
         );
 
-    let meta_fut = ZhudongClient::get_status_meta(&base_url, None);
-
     if can_call_plaza {
+        let meta_fut = ZhudongClient::get_status_meta(&base_url, None);
         let plaza_fut = with_account_auth(&app, zhudong.inner(), |base, auth| async move {
             ZhudongClient::fetch_model_plaza(&base, &auth).await
         });
@@ -243,7 +242,79 @@ pub async fn zhudong_fetch_pricing(
         ));
     }
 
-    let meta = meta_fut.await.ok();
+    if snap.authenticated && snap.auth_mode.as_deref() == Some(AUTH_MODE_API_KEY) {
+        let store_sec = zhudong.store.clone();
+        let quick_key = tauri::async_runtime::spawn_blocking(move || {
+            store_sec.load_secrets().ok().and_then(|s| s.quick_api_key)
+        })
+        .await
+        .ok()
+        .flatten();
+        let (meta_res, sk_groups) = match quick_key {
+            Some(ref key) => {
+                tokio::join!(
+                    ZhudongClient::get_status_meta(&base_url, None),
+                    ZhudongClient::fetch_sk_account_groups(&base_url, key),
+                )
+            }
+            None => (
+                ZhudongClient::get_status_meta(&base_url, None).await,
+                Vec::new(),
+            ),
+        };
+        let mut meta = meta_res.ok();
+        if let Some(ref mut m) = meta {
+            for sg in sk_groups {
+                let exists = m.groups_meta.iter().any(|g| {
+                    (sg.id > 0 && g.group_id == sg.id) || g.name.eq_ignore_ascii_case(&sg.name)
+                });
+                if !exists {
+                    let is_sub = sg.subscription_type.eq_ignore_ascii_case("subscription");
+                    m.groups_meta.push(Sub2GroupMetaItem {
+                        group_id: sg.id,
+                        name: sg.name.clone(),
+                        group_name: sg.name,
+                        description: sg.description,
+                        platform: sg.platform,
+                        rate_multiplier: sg.rate_multiplier,
+                        effective_multiplier: (!is_sub).then_some(sg.rate_multiplier),
+                        subscription_type: sg.subscription_type,
+                        is_subscription: is_sub,
+                        billing_type: if is_sub {
+                            "subscription".to_string()
+                        } else {
+                            "token".to_string()
+                        },
+                        billing_label: if is_sub {
+                            "套餐不限量".to_string()
+                        } else {
+                            String::new()
+                        },
+                        ratio_label: if is_sub {
+                            "套餐专属".to_string()
+                        } else {
+                            format!("{:.2}x", sg.rate_multiplier)
+                        },
+                        is_valley: None,
+                        is_peak: None,
+                        tags: Vec::new(),
+                        cache_applicable: false,
+                        online_accounts: 0,
+                        total_accounts: 0,
+                        online_channels: 0,
+                        total_channels: 0,
+                        configured_models: Vec::new(),
+                        vendor_cluster: String::new(),
+                        vendor: String::new(),
+                        sort_order: 0,
+                    });
+                }
+            }
+        }
+        return Ok(build_pricing_from_plaza_and_meta(None, meta.as_ref(), None));
+    }
+
+    let meta = ZhudongClient::get_status_meta(&base_url, None).await.ok();
     Ok(build_pricing_from_plaza_and_meta(None, meta.as_ref(), None))
 }
 
@@ -290,17 +361,24 @@ pub async fn zhudong_list_tokens(
             .map(|b| b.models.as_slice())
             .unwrap_or(&[]);
         let account_key = billing.as_ref().and_then(|b| b.account_key.as_ref());
-        let (resolved_group, model_limits_enabled, model_limits) = if let Some(ak_group) =
-            account_key.and_then(|ak| ak.groups.first())
-        {
-            (
-                ak_group.name.clone(),
-                !probed_models.is_empty(),
-                probed_models.join(","),
-            )
-        } else {
-            resolve_quick_key_group_and_models(snapshot.quick_key_group.as_deref(), probed_models)
-        };
+        let (resolved_group, model_limits_enabled, model_limits) =
+            if let Some(ak_group) = account_key.and_then(|ak| ak.groups.first()) {
+                let effective_models = filter_chat_models_if_any(probed_models);
+                (
+                    ak_group.name.clone(),
+                    !effective_models.is_empty(),
+                    effective_models.join(","),
+                )
+            } else {
+                let live_meta = ZhudongClient::get_status_meta(&snapshot.base_url, None)
+                    .await
+                    .ok();
+                resolve_quick_key_group_and_models(
+                    snapshot.quick_key_group.as_deref(),
+                    probed_models,
+                    live_meta.as_ref(),
+                )
+            };
         let model_limits_list: Vec<String> = model_limits
             .split(',')
             .map(str::trim)
@@ -443,22 +521,26 @@ pub async fn zhudong_create_token(
     let token = with_account_auth(&app, zhudong.inner(), move |base_url, auth| {
         let input = input.clone();
         async move {
-            let groups = ZhudongClient::list_available_groups(&base_url, &auth)
-                .await
-                .map(|(g, _)| g)
-                .unwrap_or_default();
-            let group_name_map: HashMap<i64, String> =
-                groups.iter().map(|g| (g.id, g.name.clone())).collect();
-            let resolved_group_id = input.group_id.or_else(|| {
-                let target_name = input.group.trim();
-                if target_name.is_empty() {
-                    return None;
+            let (avail_res, meta_res) = tokio::join!(
+                ZhudongClient::list_available_groups(&base_url, &auth),
+                ZhudongClient::get_status_meta(&base_url, None),
+            );
+            let groups = avail_res.map(|(g, _)| g).unwrap_or_default();
+            let meta = meta_res.ok();
+            let mut group_name_map: HashMap<i64, String> = HashMap::new();
+            if let Some(ref m) = meta {
+                for gm in &m.groups_meta {
+                    if gm.group_id > 0 && !gm.name.trim().is_empty() {
+                        group_name_map.insert(gm.group_id, gm.name.clone());
+                    }
                 }
-                groups
-                    .iter()
-                    .find(|g| g.name.eq_ignore_ascii_case(target_name))
-                    .map(|g| g.id)
-            });
+            }
+            for g in &groups {
+                if g.id > 0 && !g.name.trim().is_empty() {
+                    group_name_map.insert(g.id, g.name.clone());
+                }
+            }
+            let resolved_group_id = resolve_create_token_group_id(&input, &groups, meta.as_ref())?;
             ZhudongClient::create_key(&base_url, &auth, &input, resolved_group_id, &group_name_map)
                 .await
         }
@@ -494,11 +576,7 @@ pub async fn zhudong_update_token(
     let mut token = with_account_auth(&app, zhudong.inner(), move |base_url, auth| {
         let input = input.clone();
         async move {
-            let group_name_map: HashMap<i64, String> =
-                ZhudongClient::list_available_groups(&base_url, &auth)
-                    .await
-                    .map(|(list, _)| list.into_iter().map(|g| (g.id, g.name)).collect())
-                    .unwrap_or_default();
+            let group_name_map = ZhudongClient::fetch_group_name_map(&base_url, &auth).await;
             ZhudongClient::update_key(&base_url, &auth, &input, &group_name_map).await
         }
     })
@@ -746,7 +824,7 @@ pub async fn zhudong_get_payment_order(
         ZhudongClient::get_payment_order(&base_url, &auth, order_id).await
     })
     .await?;
-    if res.status.eq_ignore_ascii_case("COMPLETED") || res.status.eq_ignore_ascii_case("PAID") {
+    if is_payment_settled_status(&res.status) {
         let _ = refresh_profile(&app, zhudong.inner()).await;
     }
     Ok(res)
@@ -764,7 +842,7 @@ pub async fn zhudong_verify_payment_order(
         async move { ZhudongClient::verify_payment_order(&base_url, &auth, &trade).await }
     })
     .await?;
-    if res.status.eq_ignore_ascii_case("COMPLETED") || res.status.eq_ignore_ascii_case("PAID") {
+    if is_payment_settled_status(&res.status) {
         let _ = refresh_profile(&app, zhudong.inner()).await;
     }
     Ok(res)
@@ -1132,6 +1210,66 @@ pub async fn zhudong_migrate_legacy_providers(
     Ok(report)
 }
 
+fn is_payment_settled_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("COMPLETED")
+        || status.eq_ignore_ascii_case("PAID")
+        || status.eq_ignore_ascii_case("SUCCESS")
+}
+
+/// 按用户指定的 `group_id` / `group_ids` / `group` 名称，依次在 `/api/v1/groups/available` 与 `status-meta`
+/// 中解析服务端真实分组 ID；若用户指定了具体非 `default` 分组却未匹配到任何在线分组，返回明确错误防止建错分组。
+fn resolve_create_token_group_id(
+    input: &ZhudongCreateTokenInput,
+    available: &[Sub2AvailableGroup],
+    meta: Option<&Sub2StatusMeta>,
+) -> Result<Option<i64>, String> {
+    if let Some(gid) = input.group_id.filter(|&id| id > 0) {
+        return Ok(Some(gid));
+    }
+    if input
+        .group_ids
+        .as_ref()
+        .is_some_and(|ids| ids.iter().any(|&id| id > 0))
+    {
+        return Ok(None);
+    }
+    let target_name = input.group.trim();
+    if target_name.is_empty() {
+        return Ok(None);
+    }
+    if let Some(gid) = available
+        .iter()
+        .find(|g| g.id > 0 && g.name.trim() == target_name)
+        .or_else(|| {
+            available
+                .iter()
+                .find(|g| g.id > 0 && g.name.trim().eq_ignore_ascii_case(target_name))
+        })
+        .map(|g| g.id)
+    {
+        return Ok(Some(gid));
+    }
+    if let Some(gid) = meta.and_then(|m| {
+        m.groups_meta
+            .iter()
+            .find(|g| g.group_id > 0 && g.name.trim() == target_name)
+            .or_else(|| {
+                m.groups_meta
+                    .iter()
+                    .find(|g| g.group_id > 0 && g.name.trim().eq_ignore_ascii_case(target_name))
+            })
+            .map(|g| g.group_id)
+    }) {
+        return Ok(Some(gid));
+    }
+    if target_name.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    Err(format!(
+        "[GROUP_NOT_FOUND] 未找到分组「{target_name}」（该分组可能已在服务端下架或更名），请刷新分组列表后重试"
+    ))
+}
+
 fn resolve_quick_key_billing_fields(billing: Option<&ZhudongKeyBilling>) -> (i32, f64, f64, bool) {
     let (remain_cny, used_cny, unlimited_quota) = match billing {
         Some(b) if b.valid || b.account_key.is_some() => {
@@ -1214,5 +1352,101 @@ mod tests {
             resolve_quick_key_billing_fields(Some(&unlimited)),
             (1, 87.5, 12.5, true)
         );
+    }
+
+    #[test]
+    fn resolve_create_token_group_id_uses_available_then_status_meta_and_errors_on_unknown() {
+        let mk_input = |group: &str, group_id: Option<i64>| ZhudongCreateTokenInput {
+            name: "test".into(),
+            group: group.into(),
+            group_id,
+            group_ids: None,
+            quota_cny: None,
+            remain_quota: None,
+            unlimited_quota: true,
+            expires_in_days: None,
+            expired_time: None,
+            concurrency_limit: None,
+            rate_limit_5h: None,
+            rate_limit_1d: None,
+            rate_limit_7d: None,
+            model_limits_enabled: None,
+            model_limits: None,
+            model_limits_list: None,
+            verification: None,
+        };
+        let avail = vec![Sub2AvailableGroup {
+            id: 12,
+            name: "deepseek官key".into(),
+            ..Default::default()
+        }];
+        let meta = Sub2StatusMeta {
+            peak_valley_state: None,
+            groups_meta: vec![Sub2GroupMetaItem {
+                group_id: 28,
+                name: "deepseek不限量卡专属".into(),
+                group_name: "deepseek不限量卡专属".into(),
+                description: String::new(),
+                platform: "deepseek".into(),
+                rate_multiplier: 1.0,
+                effective_multiplier: None,
+                subscription_type: "subscription".into(),
+                is_subscription: true,
+                billing_type: "subscription".into(),
+                billing_label: "套餐不限量".into(),
+                ratio_label: "套餐专属".into(),
+                is_valley: None,
+                is_peak: None,
+                tags: Vec::new(),
+                cache_applicable: false,
+                online_accounts: 1,
+                total_accounts: 1,
+                online_channels: 1,
+                total_channels: 1,
+                configured_models: Vec::new(),
+                vendor_cluster: String::new(),
+                vendor: String::new(),
+                sort_order: 1,
+            }],
+            updated_at: None,
+        };
+
+        // Explicit group_id wins
+        assert_eq!(
+            resolve_create_token_group_id(&mk_input("anything", Some(99)), &avail, Some(&meta)),
+            Ok(Some(99))
+        );
+        // Available group resolves case-insensitively
+        assert_eq!(
+            resolve_create_token_group_id(&mk_input("DeepSeek官KEY", None), &avail, Some(&meta)),
+            Ok(Some(12))
+        );
+        // Status-meta fallback resolves when available misses
+        assert_eq!(
+            resolve_create_token_group_id(
+                &mk_input("deepseek不限量卡专属", None),
+                &avail,
+                Some(&meta)
+            ),
+            Ok(Some(28))
+        );
+        // Default/empty stays None without error
+        assert_eq!(
+            resolve_create_token_group_id(&mk_input("default", None), &avail, Some(&meta)),
+            Ok(None)
+        );
+        // Delisted/renamed unknown group returns explicit GROUP_NOT_FOUND error
+        let err = resolve_create_token_group_id(&mk_input("已下架分组", None), &avail, Some(&meta))
+            .unwrap_err();
+        assert!(err.contains("[GROUP_NOT_FOUND]"));
+    }
+
+    #[test]
+    fn payment_settled_status_accepts_completed_paid_and_success() {
+        assert!(is_payment_settled_status("COMPLETED"));
+        assert!(is_payment_settled_status("paid"));
+        assert!(is_payment_settled_status("Success"));
+        assert!(!is_payment_settled_status("PENDING"));
+        assert!(!is_payment_settled_status("CANCELLED"));
     }
 }

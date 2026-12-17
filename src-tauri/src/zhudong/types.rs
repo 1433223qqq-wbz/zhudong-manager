@@ -37,15 +37,24 @@ pub const LEGACY_AUTH_MODE_ACCESS_TOKEN: &str = "access_token";
 pub fn zhudong_user_agent() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/0.2.0"
+        concat!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/",
+            env!("CARGO_PKG_VERSION")
+        )
     }
     #[cfg(target_os = "macos")]
     {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/0.2.0"
+        concat!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/",
+            env!("CARGO_PKG_VERSION")
+        )
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/0.2.0"
+        concat!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 ZhudongManager/",
+            env!("CARGO_PKG_VERSION")
+        )
     }
 }
 
@@ -150,6 +159,14 @@ fn default_docs_link() -> String {
 
 fn default_qq_group() -> String {
     DEFAULT_QQ_GROUP.to_string()
+}
+
+fn default_model_category() -> String {
+    "chat".to_string()
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// Sub2API 公共站点配置（来自 `GET /api/v1/settings/public`）
@@ -650,6 +667,8 @@ pub struct Sub2GroupMetaItem {
     #[serde(default)]
     pub effective_multiplier: Option<f64>,
     pub subscription_type: String,
+    #[serde(default)]
+    pub is_subscription: bool,
     pub billing_type: String,
     pub billing_label: String,
     pub ratio_label: String,
@@ -1223,9 +1242,13 @@ pub struct ZhudongGroupInfo {
     pub effective_multiplier: Option<f64>,
     pub ratio_label: String,
     #[serde(default)]
+    pub billing_label: String,
+    #[serde(default)]
     pub billing_type: String,
     #[serde(default)]
     pub subscription_type: String,
+    #[serde(default)]
+    pub is_subscription: bool,
     #[serde(default)]
     pub platform: String,
     pub description: String,
@@ -1241,6 +1264,12 @@ pub struct ZhudongGroupInfo {
     pub peak_end: Option<String>,
     #[serde(default)]
     pub peak_rate_multiplier: Option<f64>,
+    #[serde(default)]
+    pub valley_rate_multiplier: Option<f64>,
+    #[serde(default)]
+    pub is_valley: Option<bool>,
+    #[serde(default)]
+    pub is_peak: Option<bool>,
     #[serde(default)]
     pub online_channels: Option<i64>,
     #[serde(default)]
@@ -1272,6 +1301,15 @@ pub struct ZhudongModelInfo {
     pub context_window: Option<i64>,
     #[serde(default)]
     pub max_output_tokens: Option<i64>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
+    /// `"chat" | "image" | "tool" | "audio" | "video" | "embedding" | "rerank"`
+    #[serde(default = "default_model_category")]
+    pub model_category: String,
+    #[serde(default = "default_true_bool")]
+    pub is_chat_model: bool,
     #[serde(default)]
     pub reasoning: bool,
     #[serde(default)]
@@ -1782,28 +1820,53 @@ fn mk_group(
     description: &str,
     highlight: bool,
 ) -> ZhudongGroupInfo {
+    let is_subscription = billing_type.eq_ignore_ascii_case("subscription")
+        || subscription_type.eq_ignore_ascii_case("subscription");
+    let effective_billing_type = if is_subscription {
+        "subscription"
+    } else {
+        billing_type
+    };
+    let effective_ratio = if is_subscription { 0.0 } else { ratio };
+    let billing_label = if is_subscription {
+        "套餐不限量".to_string()
+    } else if effective_billing_type == "per_call" {
+        ratio_label.to_string()
+    } else {
+        String::new()
+    };
     ZhudongGroupInfo {
         id,
         name: name.into(),
-        ratio,
+        ratio: effective_ratio,
         user_rate_multiplier: None,
-        effective_multiplier: if billing_type == "per_call" {
+        effective_multiplier: if is_subscription || effective_billing_type == "per_call" {
             None
         } else {
-            Some(ratio)
+            Some(effective_ratio)
         },
         ratio_label: ratio_label.into(),
-        billing_type: billing_type.into(),
-        subscription_type: subscription_type.into(),
+        billing_label,
+        billing_type: effective_billing_type.into(),
+        subscription_type: if is_subscription {
+            "subscription".into()
+        } else {
+            subscription_type.into()
+        },
+        is_subscription,
         platform: platform.into(),
         description: description.into(),
         highlight,
         usable: true,
         is_exclusive: false,
-        peak_rate_enabled: billing_type == "peak_valley",
-        peak_start: (billing_type == "peak_valley").then(|| "09:00".into()),
-        peak_end: (billing_type == "peak_valley").then(|| "20:00".into()),
-        peak_rate_multiplier: (billing_type == "peak_valley").then_some(0.70),
+        peak_rate_enabled: effective_billing_type == "peak_valley",
+        // 绝不伪造硬编码峰谷时段，由实时 status-meta / model-plaza 动态提供
+        peak_start: None,
+        peak_end: None,
+        peak_rate_multiplier: (effective_billing_type == "peak_valley").then_some(0.70),
+        valley_rate_multiplier: (effective_billing_type == "peak_valley").then_some(0.35),
+        is_valley: None,
+        is_peak: None,
         online_channels: None,
         total_channels: None,
     }
@@ -1981,8 +2044,8 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             None,
             "deepseek不限量科研卡专属",
             0.0,
-            "套餐计费",
-            "token",
+            "套餐专属",
+            "subscription",
             "subscription",
             "deepseek",
             "配合 DeepSeek 不限量科研订阅卡使用",
@@ -1992,8 +2055,8 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             None,
             "deepseek不限量卡专属",
             0.0,
-            "套餐计费",
-            "token",
+            "套餐专属",
+            "subscription",
             "subscription",
             "deepseek",
             "配合 DeepSeek 不限量订阅卡使用",
@@ -2003,8 +2066,8 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             None,
             "deepseek低速高并发不限量科研卡专属",
             0.0,
-            "套餐计费",
-            "token",
+            "套餐专属",
+            "subscription",
             "subscription",
             "deepseek",
             "配合 DeepSeek 低速高并发不限量科研订阅卡使用",
@@ -2014,8 +2077,8 @@ pub fn fallback_groups() -> Vec<ZhudongGroupInfo> {
             None,
             "deepseek低速高并发不限量卡专属",
             0.0,
-            "套餐计费",
-            "token",
+            "套餐专属",
+            "subscription",
             "subscription",
             "deepseek",
             "配合 DeepSeek 低速高并发不限量订阅卡使用",
@@ -2046,6 +2109,8 @@ fn mk_model(
     } else {
         1.0
     };
+    let category = classify_model_category(id, &[], &[]);
+    let (input_modalities, output_modalities) = infer_default_modalities(id, category);
     ZhudongModelInfo {
         id: id.into(),
         vendor: vendor.into(),
@@ -2062,6 +2127,10 @@ fn mk_model(
         long_context_basis: None,
         context_window: None,
         max_output_tokens: None,
+        input_modalities,
+        output_modalities,
+        model_category: category.into(),
+        is_chat_model: category == "chat",
         reasoning: false,
         tool_call: false,
         family: String::new(),
@@ -2684,6 +2753,201 @@ pub fn infer_vendor(model_id: &str) -> String {
     }
 }
 
+/// 综合模型 ID 命名规范与服务端 `input_modalities` / `output_modalities` 将模型精准归类：
+/// `"chat" | "image" | "tool" | "audio" | "video" | "embedding" | "rerank"`。
+pub fn classify_model_category(
+    model_id: &str,
+    input_modalities: &[String],
+    output_modalities: &[String],
+) -> &'static str {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_token = |needle: &str| tokens.contains(&needle);
+
+    // 1. 语音 / 音频模型（含 deepseek-tools-asr / deepseek-tools-tts / whisper / realtime）
+    if has_token("asr")
+        || has_token("tts")
+        || has_token("whisper")
+        || has_token("speech")
+        || has_token("transcribe")
+        || has_token("stt")
+        || has_token("realtime")
+        || has_token("audio")
+        || lower.contains("audio-preview")
+    {
+        return "audio";
+    }
+
+    // 2. 生图 / 图像生成模型（含 gpt-image-* / dall-e* / imagen / midjourney / flux）
+    if lower.starts_with("gpt-image")
+        || lower.starts_with("dall-e")
+        || lower.starts_with("dalle")
+        || has_token("image")
+        || has_token("imagen")
+        || has_token("midjourney")
+        || has_token("flux")
+        || has_token("ideogram")
+        || has_token("recraft")
+        || has_token("sdxl")
+        || has_token("seedream")
+        || has_token("kolors")
+    {
+        return "image";
+    }
+
+    // 3. 视频生成模型
+    if has_token("sora")
+        || has_token("veo")
+        || has_token("kling")
+        || has_token("video")
+        || has_token("runway")
+        || has_token("luma")
+        || has_token("pika")
+        || has_token("seedance")
+        || has_token("wanx")
+    {
+        return "video";
+    }
+
+    // 4. 向量嵌入模型
+    if has_token("embedding")
+        || has_token("embeddings")
+        || has_token("embed")
+        || has_token("bge")
+        || lower.contains("embedding")
+    {
+        return "embedding";
+    }
+
+    // 5. 重排模型
+    if has_token("rerank") || has_token("reranker") || lower.contains("rerank") {
+        return "rerank";
+    }
+
+    // 6. 工具 / 检索 / OCR / 审核辅助模型（含 deepseek-tools-fetch / ocr / search）
+    if has_token("tools")
+        || has_token("ocr")
+        || has_token("fetch")
+        || has_token("moderation")
+        || lower.contains("-tool-")
+        || lower.ends_with("-tool")
+        || lower.starts_with("tool-")
+        || (has_token("search")
+            && (has_token("tool") || has_token("tools") || lower.starts_with("search-")))
+    {
+        return "tool";
+    }
+
+    // 7. 动态服务端输出模态校验（非 text 输出即视为专用非对话模型）
+    let out_mods: Vec<String> = output_modalities
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !out_mods.is_empty() {
+        let has_text_out = out_mods
+            .iter()
+            .any(|m| matches!(m.as_str(), "text" | "chat" | "code" | "markdown"));
+        if !has_text_out {
+            if out_mods.iter().any(|m| m.contains("image")) {
+                return "image";
+            }
+            if out_mods
+                .iter()
+                .any(|m| m.contains("audio") || m.contains("speech"))
+            {
+                return "audio";
+            }
+            if out_mods.iter().any(|m| m.contains("video")) {
+                return "video";
+            }
+            if out_mods.iter().any(|m| m.contains("embed")) {
+                return "embedding";
+            }
+            if out_mods.iter().any(|m| m.contains("rerank")) {
+                return "rerank";
+            }
+            return "tool";
+        }
+    }
+
+    // 8. 动态服务端输入模态校验（纯非 text 输入如纯音频 ASR 或纯图像 OCR）
+    let in_mods: Vec<String> = input_modalities
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !in_mods.is_empty() {
+        let has_text_in = in_mods
+            .iter()
+            .any(|m| matches!(m.as_str(), "text" | "chat" | "code" | "markdown"));
+        if !has_text_in {
+            if in_mods
+                .iter()
+                .any(|m| m.contains("audio") || m.contains("speech"))
+            {
+                return "audio";
+            }
+            if in_mods.iter().any(|m| m.contains("video")) {
+                return "video";
+            }
+            return "tool";
+        }
+    }
+
+    "chat"
+}
+
+/// 判断模型是否适用于对话/编程客户端（排除工具/生图/语音/视频/向量/重排模型）
+pub fn is_chat_capable_model(
+    model_id: &str,
+    input_modalities: &[String],
+    output_modalities: &[String],
+) -> bool {
+    classify_model_category(model_id, input_modalities, output_modalities) == "chat"
+}
+
+/// 在服务端未返回模态列表时（如 `public_meta` 或 `fallback`），按模型类别推导默认输入/输出模态
+pub fn infer_default_modalities(model_id: &str, category: &str) -> (Vec<String>, Vec<String>) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    match category {
+        "image" => (vec!["text".into()], vec!["image".into()]),
+        "video" => (vec!["text".into()], vec!["video".into()]),
+        "audio" => {
+            let is_asr = lower.contains("asr")
+                || lower.contains("whisper")
+                || lower.contains("transcribe")
+                || lower.contains("stt");
+            if is_asr {
+                (vec!["audio".into()], vec!["text".into()])
+            } else {
+                (vec!["text".into()], vec!["audio".into()])
+            }
+        }
+        "embedding" => (vec!["text".into()], vec!["embedding".into()]),
+        "rerank" => (vec!["text".into()], vec!["rerank".into()]),
+        "tool" => (vec!["text".into()], vec!["tool".into()]),
+        _ => (vec!["text".into()], vec!["text".into()]),
+    }
+}
+
+/// 当列表同时包含对话模型与工具/非对话模型时，仅保留对话模型；若全为非对话模型（如 `GPT生图`）则原样保留。
+pub fn filter_chat_models_if_any(models: &[String]) -> Vec<String> {
+    let chat_only: Vec<String> = models
+        .iter()
+        .filter(|m| is_chat_capable_model(m, &[], &[]))
+        .cloned()
+        .collect();
+    if chat_only.is_empty() {
+        models.to_vec()
+    } else {
+        chat_only
+    }
+}
+
 /// 构造内置兜底定价快照
 #[cfg(test)]
 pub fn fallback_pricing_snapshot() -> ZhudongPricingSnapshot {
@@ -2695,10 +2959,12 @@ pub fn fallback_pricing_snapshot() -> ZhudongPricingSnapshot {
     }
 }
 
-/// 依据单 Key 实测 `/v1/models` 返回的真实可用模型列表，校准用户所选分组并锁定该 Key 实测模型集合。
+/// 依据单 Key 实测 `/v1/models` 返回的真实可用模型列表，优先对照实时 `status-meta`（离线时才回退内置兜底目录）
+/// 校准用户所选分组并锁定该 Key 实测模型集合。
 pub fn resolve_quick_key_group_and_models(
     selected_group: Option<&str>,
     probed_models: &[String],
+    live_meta: Option<&Sub2StatusMeta>,
 ) -> (String, bool, String) {
     let selected = selected_group.map(str::trim).unwrap_or("");
     let mut cleaned_models: Vec<String> = Vec::new();
@@ -2718,29 +2984,25 @@ pub fn resolve_quick_key_group_and_models(
         return (fallback_group, false, String::new());
     }
 
-    let catalog = fallback_models();
-    let models_for_group = |group_name: &str| -> Vec<&str> {
-        catalog
-            .iter()
-            .filter(|m| m.groups.iter().any(|g| g.trim() == group_name))
-            .map(|m| m.id.as_str())
-            .collect()
-    };
+    // 若同时存在对话模型与工具模型（如 deepseek官key 的 deepseek-tools-*），匹配分组时以对话模型为准
+    let match_models = filter_chat_models_if_any(&cleaned_models);
 
-    let selected_known_models = if selected.is_empty() {
-        Vec::new()
-    } else {
-        models_for_group(selected)
-    };
+    // 优先使用实时 status-meta 的全量分组与配置模型，避免新上架/更名分组无法识别
+    let live_groups: Vec<(String, Vec<String>)> = live_meta
+        .filter(|m| !m.groups_meta.is_empty())
+        .map(|m| {
+            m.groups_meta
+                .iter()
+                .filter(|g| !g.name.trim().is_empty())
+                .map(|g| (g.name.trim().to_string(), g.configured_models.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let resolved_group = if !selected.is_empty()
-        && !selected_known_models.is_empty()
-        && cleaned_models
-            .iter()
-            .any(|pm| selected_known_models.iter().any(|gm| gm == pm))
-    {
-        selected.to_string()
+    let group_catalog: Vec<(String, Vec<String>)> = if !live_groups.is_empty() {
+        live_groups
     } else {
+        let catalog = fallback_models();
         let mut group_order: Vec<String> = fallback_groups().into_iter().map(|g| g.name).collect();
         for m in &catalog {
             for g in &m.groups {
@@ -2753,24 +3015,51 @@ pub fn resolve_quick_key_group_and_models(
                 }
             }
         }
+        group_order
+            .into_iter()
+            .filter(|name| name != "default")
+            .map(|group_name| {
+                let models = catalog
+                    .iter()
+                    .filter(|m| m.groups.iter().any(|g| g.trim() == group_name))
+                    .map(|m| m.id.clone())
+                    .collect();
+                (group_name, models)
+            })
+            .collect()
+    };
 
+    let selected_known_models: Vec<&str> = if selected.is_empty() {
+        Vec::new()
+    } else {
+        group_catalog
+            .iter()
+            .find(|(name, _)| name == selected)
+            .map(|(_, models)| models.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    };
+
+    let resolved_group = if !selected.is_empty()
+        && !selected_known_models.is_empty()
+        && match_models
+            .iter()
+            .any(|pm| selected_known_models.iter().any(|gm| *gm == pm.as_str()))
+    {
+        selected.to_string()
+    } else {
         let mut best_group: Option<(String, usize, usize, bool)> = None;
-        for group_name in &group_order {
-            if group_name == "default" {
+        for (group_name, gm) in &group_catalog {
+            if group_name == "default" || gm.is_empty() {
                 continue;
             }
-            let gm = models_for_group(group_name);
-            if gm.is_empty() {
-                continue;
-            }
-            let overlap = cleaned_models
+            let overlap = match_models
                 .iter()
-                .filter(|pm| gm.iter().any(|m| m == pm))
+                .filter(|pm| gm.iter().any(|m| m.as_str() == pm.as_str()))
                 .count();
             if overlap == 0 {
                 continue;
             }
-            let exact_subset = overlap == cleaned_models.len();
+            let exact_subset = overlap == match_models.len();
             let extra = gm.len().saturating_sub(overlap);
             let is_better = match &best_group {
                 None => true,
@@ -2795,7 +3084,7 @@ pub fn resolve_quick_key_group_and_models(
         }
     };
 
-    (resolved_group, true, cleaned_models.join(","))
+    (resolved_group, true, match_models.join(","))
 }
 
 #[cfg(test)]
@@ -2823,7 +3112,7 @@ mod tests {
         let ua = zhudong_user_agent();
         assert!(ua.starts_with("Mozilla/5.0 "));
         assert!(ua.contains("Chrome/134.0.0.0"));
-        assert!(ua.contains("ZhudongManager/0.2.0"));
+        assert!(ua.contains(concat!("ZhudongManager/", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]
@@ -3039,5 +3328,214 @@ mod tests {
         assert!(is_masked_api_key("sk-abcd••••gjTb"));
         assert!(!is_masked_api_key(""));
         assert!(!is_masked_api_key("sk-test-plain-key-1234"));
+    }
+
+    #[test]
+    fn model_classification_separates_chat_from_tools_audio_image_video_embedding() {
+        // DeepSeek tools / audio utility models must NEVER be classified as chat
+        assert_eq!(
+            classify_model_category("deepseek-tools-asr", &[], &[]),
+            "audio"
+        );
+        assert_eq!(
+            classify_model_category("deepseek-tools-tts", &[], &[]),
+            "audio"
+        );
+        assert_eq!(
+            classify_model_category("deepseek-tools-ocr", &[], &[]),
+            "tool"
+        );
+        assert_eq!(
+            classify_model_category("deepseek-tools-fetch", &[], &[]),
+            "tool"
+        );
+        assert_eq!(
+            classify_model_category("deepseek-tools-search", &[], &[]),
+            "tool"
+        );
+        for m in [
+            "deepseek-tools-asr",
+            "deepseek-tools-tts",
+            "deepseek-tools-ocr",
+            "deepseek-tools-fetch",
+            "deepseek-tools-search",
+            "gpt-image-2.6-sunburst",
+            "dall-e-3",
+            "whisper-1",
+            "text-embedding-3-large",
+            "bge-reranker-v2-m3",
+            "sora-2",
+        ] {
+            assert!(
+                !is_chat_capable_model(m, &[], &[]),
+                "{m} must not be chat-capable"
+            );
+        }
+
+        // Chat / reasoning / research LLMs (including future versions) must remain chat
+        for m in [
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro",
+            "deepseek-v5-pro",
+            "claude-sonnet-5-5",
+            "gpt-6.3-astra",
+            "glm-5.4",
+            "kimi-k3.1-pro",
+            "MiniMax-M4",
+            "诛冬",
+        ] {
+            assert_eq!(classify_model_category(m, &[], &[]), "chat", "{m}");
+            assert!(is_chat_capable_model(m, &[], &[]), "{m}");
+        }
+
+        // Dynamic server modalities: multimodal vision chat (text+image -> text) stays chat
+        assert_eq!(
+            classify_model_category(
+                "future-multimodal-llm",
+                &["text".into(), "image".into()],
+                &["text".into()]
+            ),
+            "chat"
+        );
+        // Dynamic server modalities: unknown non-text output models are classified accurately
+        assert_eq!(
+            classify_model_category("acme-paint-v3", &["text".into()], &["image".into()]),
+            "image"
+        );
+        assert_eq!(
+            classify_model_category("acme-voice-v2", &["text".into()], &["audio".into()]),
+            "audio"
+        );
+        assert_eq!(
+            classify_model_category("acme-transcribe-v1", &["audio".into()], &["text".into()]),
+            "audio"
+        );
+        assert_eq!(
+            classify_model_category("acme-scan-v1", &["image".into()], &["text".into()]),
+            "tool"
+        );
+    }
+
+    #[test]
+    fn resolve_quick_key_uses_live_status_meta_and_excludes_tools_from_mixed_models() {
+        let live_meta = Sub2StatusMeta {
+            peak_valley_state: None,
+            groups_meta: vec![
+                Sub2GroupMetaItem {
+                    group_id: 99,
+                    name: "DeepSeek V5 新专线".into(),
+                    group_name: "DeepSeek V5 新专线".into(),
+                    description: String::new(),
+                    platform: "deepseek".into(),
+                    rate_multiplier: 0.2,
+                    effective_multiplier: Some(0.2),
+                    subscription_type: "standard".into(),
+                    is_subscription: false,
+                    billing_type: "token".into(),
+                    billing_label: String::new(),
+                    ratio_label: "0.20x".into(),
+                    is_valley: None,
+                    is_peak: None,
+                    tags: Vec::new(),
+                    cache_applicable: true,
+                    online_accounts: 1,
+                    total_accounts: 1,
+                    online_channels: 1,
+                    total_channels: 1,
+                    configured_models: vec!["deepseek-v5-pro".into(), "deepseek-v5-flash".into()],
+                    vendor_cluster: "DeepSeek".into(),
+                    vendor: "deepseek".into(),
+                    sort_order: 1,
+                },
+                Sub2GroupMetaItem {
+                    group_id: 11,
+                    name: "GPT生图".into(),
+                    group_name: "GPT生图".into(),
+                    description: String::new(),
+                    platform: "openai".into(),
+                    rate_multiplier: 1.0,
+                    effective_multiplier: None,
+                    subscription_type: "standard".into(),
+                    is_subscription: false,
+                    billing_type: "per_call".into(),
+                    billing_label: "单张 ¥0.05-0.07".into(),
+                    ratio_label: "单张 ¥0.05-0.07".into(),
+                    is_valley: None,
+                    is_peak: None,
+                    tags: Vec::new(),
+                    cache_applicable: false,
+                    online_accounts: 1,
+                    total_accounts: 1,
+                    online_channels: 1,
+                    total_channels: 1,
+                    configured_models: vec!["gpt-image-2.6-sunburst".into()],
+                    vendor_cluster: "OpenAI".into(),
+                    vendor: "openai".into(),
+                    sort_order: 2,
+                },
+            ],
+            updated_at: None,
+        };
+
+        // Newly added group with mixed tool + chat models resolves to new group and keeps chat models
+        let probed = vec![
+            "deepseek-tools-asr".into(),
+            "deepseek-tools-ocr".into(),
+            "deepseek-v5-pro".into(),
+            "deepseek-v5-flash".into(),
+        ];
+        let (group, enabled, limits) =
+            resolve_quick_key_group_and_models(None, &probed, Some(&live_meta));
+        assert_eq!(group, "DeepSeek V5 新专线");
+        assert!(enabled);
+        assert_eq!(limits, "deepseek-v5-pro,deepseek-v5-flash");
+
+        // Pure non-chat group preserves its models so FE shows non-chat-only indicator
+        let img_probed = vec!["gpt-image-2.6-sunburst".into()];
+        let (img_group, img_enabled, img_limits) =
+            resolve_quick_key_group_and_models(None, &img_probed, Some(&live_meta));
+        assert_eq!(img_group, "GPT生图");
+        assert!(img_enabled);
+        assert_eq!(img_limits, "gpt-image-2.6-sunburst");
+    }
+
+    #[test]
+    fn fallback_groups_and_models_serialize_v021_camel_case_fields_without_fabricated_peak_hours() {
+        let snapshot = fallback_pricing_snapshot();
+        let pv = snapshot
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek官key")
+            .expect("deepseek官key fallback");
+        assert!(pv.peak_start.is_none());
+        assert!(pv.peak_end.is_none());
+        assert_eq!(pv.valley_rate_multiplier, Some(0.35));
+
+        let sub = snapshot
+            .groups
+            .iter()
+            .find(|g| g.name == "deepseek不限量卡专属")
+            .expect("subscription fallback");
+        assert!(sub.is_subscription);
+        assert!((sub.ratio - 0.0).abs() < 1e-6);
+        assert_eq!(sub.billing_label, "套餐不限量");
+        let sub_json = serde_json::to_value(sub).unwrap();
+        assert_eq!(sub_json["isSubscription"], serde_json::json!(true));
+        assert_eq!(sub_json["billingLabel"], serde_json::json!("套餐不限量"));
+        assert!(sub_json.get("isValley").is_some());
+        assert!(sub_json.get("isPeak").is_some());
+        assert!(sub_json.get("valleyRateMultiplier").is_some());
+
+        let img = snapshot
+            .models
+            .iter()
+            .find(|m| m.id == "gpt-image-2.6-sunburst")
+            .expect("gpt-image fallback");
+        assert_eq!(img.model_category, "image");
+        assert!(!img.is_chat_model);
+        let img_json = serde_json::to_value(img).unwrap();
+        assert_eq!(img_json["modelCategory"], serde_json::json!("image"));
+        assert_eq!(img_json["isChatModel"], serde_json::json!(false));
+        assert_eq!(img_json["outputModalities"], serde_json::json!(["image"]));
     }
 }

@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { settingsApi } from "@/lib/api/settings";
-import { parseZhudongError } from "@/lib/api/zhudong";
+import { isServerPricingSource, parseZhudongError } from "@/lib/api/zhudong";
 import {
   useZhudongLoginWith2fa,
   useZhudongLoginWithApiKey,
@@ -41,6 +41,7 @@ import {
   useZhudongSiteStatus,
 } from "@/hooks/useZhudong";
 import {
+  formatGroupRatioText,
   ZHUDONG_FALLBACK_GROUPS,
   ZHUDONG_FORGOT_PASSWORD_URL,
   ZHUDONG_KEYS_URL,
@@ -162,7 +163,7 @@ export function ZhudongLoginGate({
   const registrationEnabled = publicSettings?.registrationEnabled !== false;
   const passwordResetEnabled = publicSettings?.passwordResetEnabled !== false;
 
-  const hasLivePricing = pricingQuery.data?.source === "live";
+  const hasLivePricing = isServerPricingSource(pricingQuery.data?.source);
   const hasLiveGroupFilter =
     hasLivePricing ||
     Boolean(pricingQuery.data?.groups.some((g) => g.usable === false));
@@ -173,12 +174,7 @@ export function ZhudongLoginGate({
       for (const live of pricingQuery.data.groups) {
         const name = live.name?.trim();
         if (!name || live.usable === false) continue;
-        const ratioText =
-          live.ratioLabel?.trim() ||
-          (typeof live.ratio === "number" && live.ratio > 0
-            ? `${live.ratio.toFixed(2)}x`
-            : "标准倍率");
-        map.set(name, { name, ratioText });
+        map.set(name, { name, ratioText: formatGroupRatioText(live) });
       }
       if (map.size === 0) {
         map.set("default", { name: "default", ratioText: "标准倍率" });
@@ -189,12 +185,7 @@ export function ZhudongLoginGate({
     for (const live of pricingQuery.data?.groups ?? []) {
       const name = live.name?.trim();
       if (!name || live.usable === false) continue;
-      const ratioText =
-        live.ratioLabel?.trim() ||
-        (typeof live.ratio === "number" && live.ratio > 0
-          ? `${live.ratio.toFixed(2)}x`
-          : "标准倍率");
-      map.set(name, { name, ratioText });
+      map.set(name, { name, ratioText: formatGroupRatioText(live) });
     }
     if (!map.has("default")) {
       map.set("default", { name: "default", ratioText: "标准倍率" });

@@ -504,7 +504,7 @@ export function UsageCenterView({
     (isApiKeyMode && quickKeyBillingQuery.isFetching);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <AppPageHeader
         icon={
           <BarChart3 className="h-5 w-5 text-action-text" strokeWidth={1.7} />

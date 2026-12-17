@@ -8,6 +8,8 @@ import {
   isAccountAuthMode,
   isJwtAuthMode,
   isModelPlazaAuthMode,
+  isServerPricingSource,
+  isSubscriptionGroup,
   parseZhudongError,
   type ZhudongSessionSnapshot,
   type ZhudongUserProfile,
@@ -191,5 +193,33 @@ describe("parseZhudongError", () => {
       retryAfterSeconds: null,
       raw: "普通网络错误",
     });
+  });
+});
+
+describe("Sub2API live pricing source & subscription group helpers", () => {
+  it("treats both live and public_meta as authoritative server pricing sources", () => {
+    expect(isServerPricingSource("live")).toBe(true);
+    expect(isServerPricingSource("public_meta")).toBe(true);
+    expect(isServerPricingSource("fallback")).toBe(false);
+    expect(isServerPricingSource("")).toBe(false);
+    expect(isServerPricingSource(null)).toBe(false);
+    expect(isServerPricingSource(undefined)).toBe(false);
+  });
+
+  it("detects subscription-only groups regardless of rate_multiplier=1", () => {
+    expect(isSubscriptionGroup({ isSubscription: true })).toBe(true);
+    expect(isSubscriptionGroup({ billingType: "subscription" })).toBe(true);
+    expect(isSubscriptionGroup({ subscriptionType: "subscription" })).toBe(
+      true,
+    );
+    expect(
+      isSubscriptionGroup({
+        isSubscription: false,
+        billingType: "token",
+        subscriptionType: "standard",
+      }),
+    ).toBe(false);
+    expect(isSubscriptionGroup(null)).toBe(false);
+    expect(isSubscriptionGroup(undefined)).toBe(false);
   });
 });

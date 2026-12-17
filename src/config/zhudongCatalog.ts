@@ -1,5 +1,9 @@
 import type { AppId } from "@/lib/api/types";
-import type { ZhudongDesktopInstallerAppId } from "@/lib/api/zhudong";
+import {
+  isSubscriptionGroup,
+  type ZhudongDesktopInstallerAppId,
+  type ZhudongModelCategory,
+} from "@/lib/api/zhudong";
 import type { ToolName } from "@/components/apps/useToolManagement";
 
 export const ZHUDONG_SITE_HOST = "zdai.xyz";
@@ -256,6 +260,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "claude-sonnet-5-5",
       "claude-opus-5-5",
       "gpt-6.2-astra",
+      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
       "诛冬",
     ],
@@ -366,6 +371,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     defaultModel: "gpt-6.2-sol",
     suggestedModels: [
       "gpt-6.2-sol",
+      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
       "claude-sonnet-5-5",
       "kimi-k3.1-pro",
@@ -388,7 +394,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
       "填写根域名（GOOGLE_GEMINI_BASE_URL），支持本地代理路由与一键切回官方登录",
     recommendedGroups: ["default", "ChatGPTpro", "deepseek"],
     defaultModel: "gemini-2.5-pro",
-    suggestedModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    suggestedModels: [
+      "gemini-2.5-pro",
+      "gemini-2.5-flash",
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+    ],
     supportsOfficialSwitch: true,
     supportsLocalProxy: true,
     supportsTerminalLaunch: false,
@@ -406,7 +417,12 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     endpointNote: "推荐绑定高稳kimi-k3分组调用 kimi-k3.1-pro / kimi-k3",
     recommendedGroups: ["高稳kimi-k3", "deepseek"],
     defaultModel: "kimi-k3.1-pro",
-    suggestedModels: ["kimi-k3.1-pro", "kimi-k3"],
+    suggestedModels: [
+      "kimi-k3.1-pro",
+      "kimi-k3",
+      "deepseek-v4.1-flash",
+      "deepseek-v4-pro",
+    ],
     supportsOfficialSwitch: false,
     supportsLocalProxy: false,
     supportsTerminalLaunch: false,
@@ -431,6 +447,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     defaultModel: "gpt-6.2-sol",
     suggestedModels: [
       "gpt-6.2-sol",
+      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
       "claude-sonnet-5-5",
       "诛冬",
@@ -459,6 +476,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     suggestedModels: [
       "claude-sonnet-5-5",
       "claude-opus-5-5",
+      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
       "诛冬",
     ],
@@ -484,6 +502,7 @@ export const ZHUDONG_APPS: readonly ZhudongAppSpec[] = [
     defaultModel: "claude-sonnet-5-5",
     suggestedModels: [
       "claude-sonnet-5-5",
+      "deepseek-v4.1-flash",
       "deepseek-v4-pro",
       "gpt-6.2-sol",
       "诛冬",
@@ -500,15 +519,323 @@ export const ZHUDONG_APP_MAP: Partial<
   Record<ZhudongManagedAppId, ZhudongAppSpec>
 > = Object.fromEntries(ZHUDONG_APPS.map((app) => [app.id, app]));
 
-interface GroupModelCandidate {
+export interface ModelClassificationMeta {
+  inputModalities?: readonly string[] | null;
+  outputModalities?: readonly string[] | null;
+  modelCategory?: string | null;
+  isChatModel?: boolean | null;
+}
+
+export interface GroupModelCandidate extends ModelClassificationMeta {
   id: string;
   groups: readonly string[];
+}
+
+export interface LiveGroupRecommendationCandidate {
+  name: string;
+  platform?: string | null;
+  billingType?: string | null;
+  subscriptionType?: string | null;
+  isSubscription?: boolean | null;
+  usable?: boolean | null;
+  models?: readonly GroupModelCandidate[] | null;
 }
 
 interface TokenModelLimitsLike {
   modelLimitsEnabled?: boolean;
   modelLimits?: string | null;
   modelLimitsList?: readonly string[] | null;
+}
+
+const VALID_NON_CHAT_CATEGORIES = new Set<ZhudongModelCategory>([
+  "audio",
+  "image",
+  "video",
+  "embedding",
+  "rerank",
+  "tool",
+]);
+
+const AUDIO_MODEL_PATTERN =
+  /(?:^|[-_/.:])(?:asr|tts|whisper|speech|transcribe|realtime|audio-preview|cosyvoice|paraformer|sensevoice)(?:$|[-_/.:])|^gpt-(?:audio|realtime|tts|transcribe)/i;
+const IMAGE_MODEL_PATTERN =
+  /(?:^|[-_/.:])(?:gpt-image|dall-e|imagen|midjourney|flux|ideogram|recraft|kolors|cogview|seedream|sdxl|stable-diffusion|image-gen)(?:$|[-_/.:])|^gpt-image/i;
+const VIDEO_MODEL_PATTERN =
+  /(?:^|[-_/.:])(?:sora|veo|kling|seedance|cogvideo|hailuo-video|video)(?:$|[-_/.:])/i;
+const EMBEDDING_MODEL_PATTERN =
+  /(?:^|[-_/.:])(?:text-embedding|embedding|embeddings|bge-m3|bge-large|bge-base|bge-small|m3e)(?:$|[-_/.:])|^text-embedding/i;
+const RERANK_MODEL_PATTERN = /(?:^|[-_/.:])(?:rerank|reranker)(?:$|[-_/.:])/i;
+const TOOL_MODEL_PATTERN =
+  /(?:^|[-_/.:])(?:tools?-[a-z0-9]+|ocr|fetch|search|moderation)(?:$|[-_/.:])|^deepseek-tools-/i;
+const NON_CHAT_GROUP_NAME_PATTERN =
+  /生图|绘画|出图|画图|语音|视频生成|向量|重排|\b(?:image|audio|tts|asr|video|embedding|rerank)\b/i;
+
+/**
+ * 将模型按能力分类（与 Rust 后端 `classify_model_category` 保持一致优先级）：
+ * `audio` -> `image` -> `video` -> `embedding` -> `rerank` -> `tool` -> `chat`。
+ * 同时结合 Sub2API `model-plaza` 下发的 `outputModalities`（非 `text` 输出自动归为非对话类）
+ * 与模型命名规则，确保 `deepseek-tools-*` / `gpt-image-*` / 未来新增工具与媒体模型绝不混入对话编程客户端下拉框。
+ */
+export function classifyZhudongModel(
+  modelId: string,
+  meta?: ModelClassificationMeta | null,
+): ZhudongModelCategory {
+  const trimmed = modelId.trim();
+  const explicit = meta?.modelCategory?.trim().toLowerCase() as
+    | ZhudongModelCategory
+    | undefined;
+  if (explicit && VALID_NON_CHAT_CATEGORIES.has(explicit)) {
+    return explicit;
+  }
+
+  if (trimmed) {
+    if (AUDIO_MODEL_PATTERN.test(trimmed)) return "audio";
+    if (IMAGE_MODEL_PATTERN.test(trimmed)) return "image";
+    if (VIDEO_MODEL_PATTERN.test(trimmed)) return "video";
+    if (EMBEDDING_MODEL_PATTERN.test(trimmed)) return "embedding";
+    if (RERANK_MODEL_PATTERN.test(trimmed)) return "rerank";
+    if (TOOL_MODEL_PATTERN.test(trimmed)) return "tool";
+  }
+
+  const outMods = (meta?.outputModalities ?? [])
+    .map((m) => m.trim().toLowerCase())
+    .filter(Boolean);
+  if (outMods.length > 0 && !outMods.includes("text")) {
+    if (outMods.some((m) => m.includes("audio") || m.includes("speech"))) {
+      return "audio";
+    }
+    if (outMods.some((m) => m.includes("image"))) {
+      return "image";
+    }
+    if (outMods.some((m) => m.includes("video"))) {
+      return "video";
+    }
+    if (outMods.some((m) => m.includes("embed") || m.includes("vector"))) {
+      return "embedding";
+    }
+    return "tool";
+  }
+
+  if (meta?.isChatModel === false) {
+    return "tool";
+  }
+
+  return "chat";
+}
+
+export function isChatCapableModel(
+  modelId: string,
+  meta?: ModelClassificationMeta | null,
+): boolean {
+  return classifyZhudongModel(modelId, meta) === "chat";
+}
+
+export interface ModelCategoryDisplayMeta {
+  category: ZhudongModelCategory;
+  label: string;
+  filterBucket: "chat" | "image" | "tool";
+  isChat: boolean;
+}
+
+export function getModelCategoryMeta(
+  category: ZhudongModelCategory,
+): ModelCategoryDisplayMeta {
+  switch (category) {
+    case "image":
+      return {
+        category,
+        label: "生图",
+        filterBucket: "image",
+        isChat: false,
+      };
+    case "video":
+      return {
+        category,
+        label: "视频",
+        filterBucket: "image",
+        isChat: false,
+      };
+    case "audio":
+      return {
+        category,
+        label: "语音",
+        filterBucket: "tool",
+        isChat: false,
+      };
+    case "embedding":
+      return {
+        category,
+        label: "向量",
+        filterBucket: "tool",
+        isChat: false,
+      };
+    case "rerank":
+      return {
+        category,
+        label: "重排",
+        filterBucket: "tool",
+        isChat: false,
+      };
+    case "tool":
+      return {
+        category,
+        label: "工具能力",
+        filterBucket: "tool",
+        isChat: false,
+      };
+    case "chat":
+    default:
+      return {
+        category: "chat",
+        label: "对话编程",
+        filterBucket: "chat",
+        isChat: true,
+      };
+  }
+}
+
+interface ParsedModelSortInfo {
+  family: string;
+  major: number;
+  minor: number;
+  tierScore: number;
+  isLightweightOrAbliterated: boolean;
+}
+
+function parseModelSortInfo(modelId: string): ParsedModelSortInfo {
+  const raw = modelId.trim();
+  const lower = raw.toLowerCase();
+
+  let family = "";
+  let major = 0;
+  let minor = 0;
+
+  if (raw.includes("诛冬")) {
+    family = "zhudong";
+  } else if (lower.startsWith("claude")) {
+    family = "claude";
+    const m = /(?:^|[-_])(\d+)(?:[.-](\d+))?(?=$|[-_])/.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.startsWith("gpt")) {
+    family = "gpt";
+    const m = /^gpt[-_]?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (/^o(\d+)(?:$|[-_.])/.test(lower)) {
+    family = "openai-o";
+    const m = /^o(\d+)(?:\.(\d+))?/.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.includes("deepseek")) {
+    family = "deepseek";
+    const m = /deepseek[-_]?[vr]?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.includes("glm")) {
+    family = "glm";
+    const m = /glm[-_]?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.includes("kimi") || lower.includes("moonshot")) {
+    family = "kimi";
+    const m = /(?:kimi[-_]?k?|moonshot[-_]?v?)(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.includes("minimax")) {
+    family = "minimax";
+    const m = /minimax[-_]?m?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.startsWith("gemini")) {
+    family = "gemini";
+    const m = /gemini[-_]?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.startsWith("qwen")) {
+    family = "qwen";
+    const m = /qwen[-_]?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else if (lower.startsWith("grok")) {
+    family = "grok";
+    const m = /grok[-_]?(\d+)(?:\.(\d+))?/i.exec(lower);
+    if (m) {
+      major = Number.parseInt(m[1], 10) || 0;
+      minor = m[2] ? Number.parseInt(m[2], 10) || 0 : 0;
+    }
+  } else {
+    const generic = /(\d+)(?:\.(\d+))?/.exec(lower);
+    if (generic) {
+      major = Number.parseInt(generic[1], 10) || 0;
+      minor = generic[2] ? Number.parseInt(generic[2], 10) || 0 : 0;
+    }
+  }
+
+  let tierScore = 34;
+  let isLightweightOrAbliterated = false;
+
+  if (/(?:^|[-_])(sonnet|astra)(?:$|[-_])/.test(lower)) {
+    tierScore = 50;
+  } else if (
+    /(?:^|[-_])(opus|pro|max|ultra|coder|reasoner)(?:$|[-_])/.test(lower)
+  ) {
+    tierScore = 46;
+  } else if (/(?:^|[-_])(sol|plus|flagship)(?:$|[-_])/.test(lower)) {
+    tierScore = 42;
+  } else if (/(?:^|[-_])(fable)(?:$|[-_])/.test(lower)) {
+    tierScore = 38;
+  } else if (/(?:^|[-_])(flash|fast|turbo)(?:$|[-_])/.test(lower)) {
+    tierScore = 30;
+  } else if (
+    /(?:^|[-_])(haiku|mini|lite|nano|small|terra)(?:$|[-_])/.test(lower)
+  ) {
+    tierScore = 20;
+    isLightweightOrAbliterated = true;
+  }
+
+  if (/(?:^|[-_])abliterated(?:$|[-_])/.test(lower)) {
+    tierScore -= 8;
+    isLightweightOrAbliterated = true;
+  }
+
+  return { family, major, minor, tierScore, isLightweightOrAbliterated };
+}
+
+function compareVersionDesc(
+  a: Pick<ParsedModelSortInfo, "major" | "minor">,
+  b: Pick<ParsedModelSortInfo, "major" | "minor">,
+): number {
+  if (a.major !== b.major) return b.major - a.major;
+  return b.minor - a.minor;
+}
+
+function isStrictlyNewerVersion(
+  candidate: Pick<ParsedModelSortInfo, "major" | "minor">,
+  baseline: Pick<ParsedModelSortInfo, "major" | "minor">,
+): boolean {
+  if (candidate.major !== baseline.major) {
+    return candidate.major > baseline.major;
+  }
+  return candidate.minor > baseline.minor;
 }
 
 function parseTokenModelLimits(
@@ -546,44 +873,150 @@ function prioritizeAppModelsWithin(
   candidates: readonly string[],
   app: Pick<ZhudongAppSpec, "defaultModel" | "suggestedModels">,
 ): string[] {
-  const candidateSet = new Set(candidates);
-  const ordered: string[] = [];
-  const seen = new Set<string>();
-  const push = (id: string) => {
-    if (id && candidateSet.has(id) && !seen.has(id)) {
-      seen.add(id);
-      ordered.push(id);
+  const uniqueCandidates: string[] = [];
+  const seenCandidates = new Set<string>();
+  for (const raw of candidates) {
+    const id = raw.trim();
+    if (id && !seenCandidates.has(id)) {
+      seenCandidates.add(id);
+      uniqueCandidates.push(id);
+    }
+  }
+  if (uniqueCandidates.length <= 1) return uniqueCandidates;
+
+  const curatedList: string[] = [];
+  const curatedRank = new Map<string, number>();
+  const curatedMaxVersionByFamily = new Map<
+    string,
+    { major: number; minor: number }
+  >();
+  const appFamilies = new Set<string>();
+
+  const registerCurated = (raw: string) => {
+    const id = raw.trim();
+    if (!id) return;
+    if (!curatedRank.has(id)) {
+      curatedRank.set(id, curatedList.length);
+      curatedList.push(id);
+    }
+    const info = parseModelSortInfo(id);
+    if (info.family) {
+      appFamilies.add(info.family);
+      const prev = curatedMaxVersionByFamily.get(info.family);
+      if (!prev || isStrictlyNewerVersion(info, prev)) {
+        curatedMaxVersionByFamily.set(info.family, {
+          major: info.major,
+          minor: info.minor,
+        });
+      }
     }
   };
-  push(app.defaultModel);
+
+  registerCurated(app.defaultModel);
   for (const id of app.suggestedModels) {
-    push(id);
+    registerCurated(id);
   }
-  for (const id of candidates) {
-    push(id);
+
+  const primaryFamily = parseModelSortInfo(app.defaultModel).family;
+  const infoById = new Map<string, ParsedModelSortInfo>();
+  for (const id of uniqueCandidates) {
+    infoById.set(id, parseModelSortInfo(id));
   }
-  return ordered;
+
+  // Bucket 0: Brand-new future versions strictly newer than app's curated version for that family
+  //           (e.g. deepseek-v5-pro > deepseek-v4.1-flash, gpt-6.4-astra > gpt-6.3-astra, claude-sonnet-6 > claude-sonnet-5-5, glm-5.5 > glm-5.4)
+  // Bucket 1: Exact curated defaultModel / suggestedModels matches in app's curated preference order
+  // Bucket 2: Other live chat models matching app's families (version desc -> tier desc)
+  // Bucket 3: Remaining live chat models from other families (version desc -> tier desc)
+  const bucketOf = (id: string): number => {
+    const info = infoById.get(id)!;
+    if (
+      !curatedRank.has(id) &&
+      info.family &&
+      !info.isLightweightOrAbliterated
+    ) {
+      const baseline = curatedMaxVersionByFamily.get(info.family);
+      if (baseline && isStrictlyNewerVersion(info, baseline)) {
+        return 0;
+      }
+    }
+    if (curatedRank.has(id)) return 1;
+    if (info.family && appFamilies.has(info.family)) return 2;
+    return 3;
+  };
+
+  const originalIndex = new Map(uniqueCandidates.map((id, idx) => [id, idx]));
+  const familyFirstIndex = new Map<string, number>();
+  for (let i = 0; i < uniqueCandidates.length; i++) {
+    const fam = infoById.get(uniqueCandidates[i])!.family || `__other_${i}`;
+    if (!familyFirstIndex.has(fam)) {
+      familyFirstIndex.set(fam, i);
+    }
+  }
+
+  return [...uniqueCandidates].sort((a, b) => {
+    const ba = bucketOf(a);
+    const bb = bucketOf(b);
+    if (ba !== bb) return ba - bb;
+
+    if (ba === 1) {
+      return (curatedRank.get(a) ?? 9999) - (curatedRank.get(b) ?? 9999);
+    }
+
+    const ia = infoById.get(a)!;
+    const ib = infoById.get(b)!;
+
+    if (primaryFamily) {
+      const aPrimary = ia.family === primaryFamily ? 0 : 1;
+      const bPrimary = ib.family === primaryFamily ? 0 : 1;
+      if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+    }
+
+    // Keep distinct model families in server-first-seen order instead of comparing
+    // unrelated vendor version numbers (e.g. glm-5.3 vs qwen4 vs kimi-k3.1 vs gemini-2.5).
+    const fa =
+      familyFirstIndex.get(
+        ia.family || `__other_${originalIndex.get(a) ?? 0}`,
+      ) ?? 0;
+    const fb =
+      familyFirstIndex.get(
+        ib.family || `__other_${originalIndex.get(b) ?? 0}`,
+      ) ?? 0;
+    if (fa !== fb) return fa - fb;
+
+    const verCmp = compareVersionDesc(ia, ib);
+    if (verCmp !== 0) return verCmp;
+
+    if (ia.tierScore !== ib.tierScore) return ib.tierScore - ia.tierScore;
+
+    return (originalIndex.get(a) ?? 0) - (originalIndex.get(b) ?? 0);
+  });
 }
 
 export interface GroupModelResolution {
-  /** 严格可用的模型列表（所属分组可用模型 ∩ 令牌白名单），绝不泄露跨分组模型 */
+  /** 严格可用的对话/编程模型列表（所属分组可用对话模型 ∩ 令牌白名单），绝不泄露跨分组或非对话模型 */
   options: string[];
-  /** 所属分组本身支持的全部模型（未套用令牌白名单前） */
+  /** 所属分组本身支持的全部对话/编程模型（已过滤非对话工具/生图模型，未套用令牌白名单前） */
   groupModels: string[];
+  /** 所属分组中被过滤的非对话/工具/生图模型（如 deepseek-tools-asr、gpt-image-*） */
+  filteredNonChatModels: string[];
+  /** 分组内所有模型均为生图/工具/语音等非对话模型，不适用于对话编程客户端 */
+  isNonChatOnlyGroup: boolean;
   /** 令牌启用的模型白名单（未启用或为空时为 null） */
   tokenLimits: string[] | null;
-  /** 令牌白名单与所属分组可用模型零交集（分组有可用模型，但令牌白名单全部落在该分组之外） */
+  /** 令牌白名单与所属分组可用对话模型零交集（分组有可用对话模型，但令牌白名单全部落在该分组之外） */
   hasModelLimitsConflict: boolean;
-  /** 令牌白名单中不属于当前分组的无效模型（含完全冲突或部分越界） */
+  /** 令牌白名单中不属于当前分组可用对话模型的无效模型（含完全冲突或部分越界） */
   invalidTokenLimits: string[];
 }
 
 /**
- * 严格按令牌所在分组（及令牌自身模型白名单）解析可选模型列表与冲突诊断：
- * - 分组有匹配模型时，绝不混入其他分组或应用通用推荐模型；
- * - 令牌启用 `modelLimitsEnabled` 时，严格取「分组可用模型 ∩ 令牌白名单」，交集为空时返回空数组并标记 `hasModelLimitsConflict = true`（绝不把跨分组的无效白名单展示为可选项）；
- * - 实时目录确认某专属分组当前无任何可用模型时，同样返回空数组，不泄露无效白名单；
- * - 仅在未指定分组，或离线兜底目录未收录该自定义新分组时，才回退使用令牌白名单或应用通用推荐模型。
+ * 严格按令牌所在分组（及令牌自身模型白名单）解析可选对话/编程模型列表与冲突诊断：
+ * - 自动过滤非对话/工具/生图/语音/向量模型（`deepseek-tools-*`、`gpt-image-*`、非 `text` 输出模态等）；
+ * - 若分组仅含非对话模型（如 `GPT生图`），返回空 `options` 并标记 `isNonChatOnlyGroup = true`；
+ * - 分组有匹配对话模型时，绝不混入其他分组或应用通用推荐模型，且支持未来新版本模型自动置顶排序；
+ * - 令牌启用 `modelLimitsEnabled` 时，严格取「分组可用对话模型 ∩ 令牌白名单」，交集为空时返回空数组并标记 `hasModelLimitsConflict = true`；
+ * - 实时目录（`live` 或 `public_meta`）确认某专属分组当前无任何可用模型时，返回空数组，绝不复活离线兜底模型。
  */
 export function inspectGroupModelOptions(params: {
   app: Pick<ZhudongAppSpec, "defaultModel" | "suggestedModels">;
@@ -605,11 +1038,18 @@ export function inspectGroupModelOptions(params: {
   const trimmedGroup = group?.trim() || "";
   const tokenLimits = parseTokenModelLimits(token);
 
-  const collectGroupModels = (
+  const liveMetaById = new Map<string, GroupModelCandidate>();
+  for (const m of liveModels ?? []) {
+    if (m.id && !liveMetaById.has(m.id)) {
+      liveMetaById.set(m.id, m);
+    }
+  }
+
+  const collectGroupCandidates = (
     sources: readonly (readonly GroupModelCandidate[] | null | undefined)[],
-  ): string[] => {
+  ): GroupModelCandidate[] => {
     if (!trimmedGroup) return [];
-    const matched: string[] = [];
+    const matched: GroupModelCandidate[] = [];
     const seen = new Set<string>();
     for (const source of sources) {
       if (!source) continue;
@@ -620,7 +1060,7 @@ export function inspectGroupModelOptions(params: {
           !seen.has(m.id)
         ) {
           seen.add(m.id);
-          matched.push(m.id);
+          matched.push(m);
         }
       }
     }
@@ -628,13 +1068,37 @@ export function inspectGroupModelOptions(params: {
   };
 
   const resolveWithinGroup = (
-    rawGroupModels: string[],
+    rawCandidates: readonly GroupModelCandidate[],
   ): GroupModelResolution => {
-    const groupModels = prioritizeAppModelsWithin(rawGroupModels, app);
+    const chatIds: string[] = [];
+    const filteredNonChatModels: string[] = [];
+    for (const candidate of rawCandidates) {
+      if (isChatCapableModel(candidate.id, candidate)) {
+        chatIds.push(candidate.id);
+      } else {
+        filteredNonChatModels.push(candidate.id);
+      }
+    }
+
+    if (chatIds.length === 0 && filteredNonChatModels.length > 0) {
+      return {
+        options: [],
+        groupModels: [],
+        filteredNonChatModels,
+        isNonChatOnlyGroup: true,
+        tokenLimits,
+        hasModelLimitsConflict: false,
+        invalidTokenLimits: tokenLimits ? [...tokenLimits] : [],
+      };
+    }
+
+    const groupModels = prioritizeAppModelsWithin(chatIds, app);
     if (!tokenLimits) {
       return {
         options: groupModels,
         groupModels,
+        filteredNonChatModels,
+        isNonChatOnlyGroup: false,
         tokenLimits: null,
         hasModelLimitsConflict: false,
         invalidTokenLimits: [],
@@ -647,14 +1111,51 @@ export function inspectGroupModelOptions(params: {
     return {
       options: intersected,
       groupModels,
+      filteredNonChatModels,
+      isNonChatOnlyGroup: false,
       tokenLimits,
       hasModelLimitsConflict: intersected.length === 0,
       invalidTokenLimits,
     };
   };
 
+  const resolveTokenLimitsOnly = (
+    limits: readonly string[],
+  ): GroupModelResolution => {
+    const chatLimits: string[] = [];
+    const filteredNonChatModels: string[] = [];
+    for (const id of limits) {
+      const meta = liveMetaById.get(id);
+      if (isChatCapableModel(id, meta)) {
+        chatLimits.push(id);
+      } else {
+        filteredNonChatModels.push(id);
+      }
+    }
+    if (chatLimits.length === 0 && filteredNonChatModels.length > 0) {
+      return {
+        options: [],
+        groupModels: [],
+        filteredNonChatModels,
+        isNonChatOnlyGroup: true,
+        tokenLimits: [...limits],
+        hasModelLimitsConflict: false,
+        invalidTokenLimits: [...filteredNonChatModels],
+      };
+    }
+    return {
+      options: prioritizeAppModelsWithin(chatLimits, app),
+      groupModels: [],
+      filteredNonChatModels,
+      isNonChatOnlyGroup: false,
+      tokenLimits: [...limits],
+      hasModelLimitsConflict: false,
+      invalidTokenLimits: filteredNonChatModels,
+    };
+  };
+
   if (hasLivePricing && liveModels) {
-    const groupMatched = collectGroupModels([liveModels]);
+    const groupMatched = collectGroupCandidates([liveModels]);
     if (groupMatched.length > 0) {
       return resolveWithinGroup(groupMatched);
     }
@@ -663,6 +1164,8 @@ export function inspectGroupModelOptions(params: {
       return {
         options: [],
         groupModels: [],
+        filteredNonChatModels: [],
+        isNonChatOnlyGroup: false,
         tokenLimits,
         hasModelLimitsConflict: false,
         invalidTokenLimits: tokenLimits ? [...tokenLimits] : [],
@@ -670,17 +1173,33 @@ export function inspectGroupModelOptions(params: {
     }
 
     if (tokenLimits) {
+      return resolveTokenLimitsOnly(tokenLimits);
+    }
+
+    const liveChatModels: GroupModelCandidate[] = [];
+    const filteredNonChatModels: string[] = [];
+    for (const m of liveModels) {
+      if (!m.id) continue;
+      if (isChatCapableModel(m.id, m)) {
+        liveChatModels.push(m);
+      } else {
+        filteredNonChatModels.push(m.id);
+      }
+    }
+
+    if (liveChatModels.length === 0 && filteredNonChatModels.length > 0) {
       return {
-        options: prioritizeAppModelsWithin(tokenLimits, app),
+        options: [],
         groupModels: [],
-        tokenLimits,
+        filteredNonChatModels,
+        isNonChatOnlyGroup: true,
+        tokenLimits: null,
         hasModelLimitsConflict: false,
         invalidTokenLimits: [],
       };
     }
 
-    const liveIds = new Set(liveModels.map((m) => m.id).filter(Boolean));
-
+    const liveChatIds = new Set(liveChatModels.map((m) => m.id));
     const fallback: string[] = [];
     const seen = new Set<string>();
     const pushUnique = (id: string) => {
@@ -690,48 +1209,48 @@ export function inspectGroupModelOptions(params: {
       }
     };
     for (const id of app.suggestedModels) {
-      if (liveIds.has(id)) pushUnique(id);
+      if (liveChatIds.has(id)) pushUnique(id);
     }
     if (fallback.length === 0) {
-      for (const m of liveModels.slice(0, 20)) {
+      for (const m of liveChatModels.slice(0, 20)) {
         pushUnique(m.id);
       }
     }
     if (fallback.length === 0) {
       for (const id of app.suggestedModels) {
-        pushUnique(id);
+        if (isChatCapableModel(id)) pushUnique(id);
       }
     }
     return {
       options: prioritizeAppModelsWithin(fallback, app),
       groupModels: [],
+      filteredNonChatModels,
+      isNonChatOnlyGroup: false,
       tokenLimits: null,
       hasModelLimitsConflict: false,
       invalidTokenLimits: [],
     };
   }
 
-  const offlineMatched = collectGroupModels([liveModels, fallbackModels]);
+  const offlineMatched = collectGroupCandidates([liveModels, fallbackModels]);
   if (offlineMatched.length > 0) {
     return resolveWithinGroup(offlineMatched);
   }
 
   if (tokenLimits) {
-    return {
-      options: prioritizeAppModelsWithin(tokenLimits, app),
-      groupModels: [],
-      tokenLimits,
-      hasModelLimitsConflict: false,
-      invalidTokenLimits: [],
-    };
+    return resolveTokenLimitsOnly(tokenLimits);
   }
 
   return {
     options: prioritizeAppModelsWithin(
-      [app.defaultModel, ...app.suggestedModels],
+      [app.defaultModel, ...app.suggestedModels].filter((id) =>
+        isChatCapableModel(id),
+      ),
       app,
     ),
     groupModels: [],
+    filteredNonChatModels: [],
+    isNonChatOnlyGroup: false,
     tokenLimits: null,
     hasModelLimitsConflict: false,
     invalidTokenLimits: [],
@@ -750,6 +1269,145 @@ export function resolveGroupModelOptions(params: {
   fallbackModels?: readonly GroupModelCandidate[];
 }): string[] {
   return inspectGroupModelOptions(params).options;
+}
+
+function isGroupPureNonChat(group: LiveGroupRecommendationCandidate): boolean {
+  const models = group.models ?? [];
+  if (models.length > 0) {
+    return models.every((m) => !isChatCapableModel(m.id, m));
+  }
+  return NON_CHAT_GROUP_NAME_PATTERN.test(group.name.trim());
+}
+
+function matchesAppDynamically(
+  app: Pick<ZhudongAppSpec, "id" | "protocol">,
+  group: LiveGroupRecommendationCandidate,
+): boolean {
+  const name = group.name.trim();
+  const platform = (group.platform ?? "").trim().toLowerCase();
+  const chatModels = (group.models ?? []).filter((m) =>
+    isChatCapableModel(m.id, m),
+  );
+  const hasModels = chatModels.length > 0;
+
+  if (app.id === "claude" || app.id === "claude-desktop") {
+    if (hasModels) {
+      return chatModels.some((m) =>
+        m.id.trim().toLowerCase().startsWith("claude"),
+      );
+    }
+    return platform.includes("anthropic") || /claude/i.test(name);
+  }
+
+  if (app.id === "codex") {
+    if (hasModels) {
+      return chatModels.some((m) => isOpenAiResponsesModel(m.id));
+    }
+    return (
+      (platform.includes("openai") && /gpt|chatgpt|openai|codex/i.test(name)) ||
+      /gpt|chatgpt|codex/i.test(name)
+    );
+  }
+
+  if (app.id === "dsh" || app.id === "dsh-desktop") {
+    if (hasModels) {
+      return chatModels.some((m) => {
+        const lower = m.id.trim().toLowerCase();
+        return lower.includes("deepseek") || m.id.includes("诛冬");
+      });
+    }
+    return platform.includes("deepseek") || /deepseek|无审查|诛冬/i.test(name);
+  }
+
+  if (app.id === "kimi") {
+    if (hasModels) {
+      return chatModels.some((m) => {
+        const lower = m.id.trim().toLowerCase();
+        return lower.includes("kimi") || lower.includes("moonshot");
+      });
+    }
+    return (
+      platform.includes("kimi") ||
+      platform.includes("moonshot") ||
+      /kimi|moonshot/i.test(name)
+    );
+  }
+
+  if (app.id === "gemini") {
+    if (hasModels) {
+      return chatModels.some((m) =>
+        m.id.trim().toLowerCase().startsWith("gemini"),
+      );
+    }
+    return (
+      platform.includes("gemini") ||
+      platform.includes("google") ||
+      /gemini/i.test(name)
+    );
+  }
+
+  // OpenAI 兼容 / 双协议通用客户端（WorkBuddy、OpenCode、OpenClaw、Hermes、Pi、Oh My Pi）
+  // 兼容站内所有可用对话分组（自动排除纯生图/工具分组）
+  return true;
+}
+
+/**
+ * 动态解析应用推荐分组：
+ * - 在线目录生效时，先保留 `app.recommendedGroups` 中仍在站内上架且支持对话的分组（维持精选顺序）；
+ * - 再自动追加站内新增或改名且协议/模型兼容的对话分组（按常规分组优先、订阅专属组其次），始终排除 `GPT生图` 等纯非对话分组；
+ * - 离线无目录时回退到静态 `app.recommendedGroups`。
+ */
+export function resolveAppRecommendedGroups(params: {
+  app: Pick<ZhudongAppSpec, "id" | "protocol" | "recommendedGroups">;
+  liveGroups?: readonly LiveGroupRecommendationCandidate[] | null;
+  hasLiveGroups: boolean;
+}): string[] {
+  const { app, liveGroups, hasLiveGroups } = params;
+  if (!hasLiveGroups || !liveGroups || liveGroups.length === 0) {
+    return [...app.recommendedGroups];
+  }
+
+  const usableLive = liveGroups.filter(
+    (g) => Boolean(g.name?.trim()) && g.usable !== false,
+  );
+  const chatLive = usableLive.filter((g) => !isGroupPureNonChat(g));
+  const chatByName = new Map(chatLive.map((g) => [g.name.trim(), g]));
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const push = (name: string) => {
+    const trimmed = name.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  };
+
+  // 1. Curated order first (only if still present and chat-capable on live server)
+  for (const curated of app.recommendedGroups) {
+    if (chatByName.has(curated.trim())) {
+      push(curated);
+    }
+  }
+
+  // 2. Dynamically append any newly added / renamed compatible chat groups
+  //    (standard pay-as-you-go groups before subscription-only groups)
+  const dynamicStandard: string[] = [];
+  const dynamicSubscription: string[] = [];
+  for (const g of chatLive) {
+    const trimmed = g.name.trim();
+    if (seen.has(trimmed)) continue;
+    if (!matchesAppDynamically(app, g)) continue;
+    if (isSubscriptionGroup(g)) {
+      dynamicSubscription.push(trimmed);
+    } else {
+      dynamicStandard.push(trimmed);
+    }
+  }
+  for (const name of dynamicStandard) push(name);
+  for (const name of dynamicSubscription) push(name);
+
+  return result;
 }
 
 export interface FallbackGroupCatalogItem {
@@ -1635,6 +2293,50 @@ export function computeEffectiveModelPrice(
   };
 }
 
+export function formatGroupRatioText(group: {
+  ratio?: number | null;
+  rateMultiplier?: number | null;
+  userRateMultiplier?: number | null;
+  effectiveMultiplier?: number | null;
+  ratioLabel?: string | null;
+  billingLabel?: string | null;
+  billingType?: string | null;
+  subscriptionType?: string | null;
+  isSubscription?: boolean | null;
+}): string {
+  if (isSubscriptionGroup(group)) {
+    return (
+      group.billingLabel?.trim() || group.ratioLabel?.trim() || "套餐不限量"
+    );
+  }
+  const billingType = group.billingType?.trim().toLowerCase() || "";
+  if (billingType === "per_call") {
+    return group.billingLabel?.trim() || group.ratioLabel?.trim() || "按次计费";
+  }
+  const explicitLabel =
+    group.ratioLabel?.trim() || group.billingLabel?.trim() || "";
+  const eff =
+    group.userRateMultiplier ??
+    group.effectiveMultiplier ??
+    group.ratio ??
+    group.rateMultiplier;
+  if (
+    typeof group.userRateMultiplier === "number" &&
+    Number.isFinite(group.userRateMultiplier) &&
+    group.userRateMultiplier > 0
+  ) {
+    return `${group.userRateMultiplier.toFixed(2)}x`;
+  }
+  if (explicitLabel) {
+    return explicitLabel;
+  }
+  if (typeof eff === "number" && Number.isFinite(eff)) {
+    if (eff === 0) return "套餐计费";
+    if (eff > 0) return `${eff.toFixed(2)}x`;
+  }
+  return "标准倍率";
+}
+
 export function getGroupRatioBadge(
   groupName: string | null | undefined,
 ): string {
@@ -1643,12 +2345,9 @@ export function getGroupRatioBadge(
   return found?.ratioText ?? "标准倍率";
 }
 
-const NON_CHAT_CODEX_MODEL_PATTERN =
-  /^(?:gpt-(?:image|audio|realtime|tts|transcribe)|dall-e|imagen|whisper|text-embedding)/i;
-
 function isOpenAiResponsesModel(model: string): boolean {
   const lower = model.trim().toLowerCase();
-  if (!lower || NON_CHAT_CODEX_MODEL_PATTERN.test(lower)) return false;
+  if (!lower || !isChatCapableModel(lower)) return false;
   return (
     lower.startsWith("gpt") ||
     lower.startsWith("o1") ||
@@ -1659,9 +2358,9 @@ function isOpenAiResponsesModel(model: string): boolean {
 }
 
 /**
- * 为 Codex 生成 `modelCatalog` 附加模型清单（主选模型居首，按同协议保留同分组可用模型），
+ * 为 Codex 生成 `modelCatalog` 附加模型清单（主选模型居首，按同协议保留同分组可用对话模型），
  * 确保写入 `~/.codex/cc-switch-model-catalog.json` 后，主选模型（如 `gpt-6.3-astra`）及同分组其他模型
- * 均可直接在 Codex 模型选择器中切换。
+ * 均可直接在 Codex 模型选择器中切换，并自动剔除工具/生图等非对话模型。
  */
 export function deriveCodexCatalogExtraModels(
   primaryModel: string,
@@ -1677,7 +2376,7 @@ export function deriveCodexCatalogExtraModels(
     result.push(trimmed);
   };
 
-  if (trimmedPrimary) {
+  if (trimmedPrimary && isChatCapableModel(trimmedPrimary)) {
     pushUnique(trimmedPrimary);
   }
 
@@ -1688,7 +2387,7 @@ export function deriveCodexCatalogExtraModels(
   for (const raw of modelOptions) {
     const candidate = raw.trim();
     if (!candidate || seen.has(candidate)) continue;
-    if (NON_CHAT_CODEX_MODEL_PATTERN.test(candidate)) continue;
+    if (!isChatCapableModel(candidate)) continue;
     const lowerCandidate = candidate.toLowerCase();
     if (primaryIsClaude) {
       if (!lowerCandidate.startsWith("claude")) continue;
