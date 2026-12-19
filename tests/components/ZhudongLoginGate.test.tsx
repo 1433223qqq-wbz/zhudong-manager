@@ -227,4 +227,36 @@ describe("ZhudongLoginGate (Sub2API 3-mode auth)", () => {
     });
     expect(onAuthenticated).toHaveBeenCalled();
   });
+
+  it("clears transient 2FA state and credentials when switching away from password tab", async () => {
+    mocks.passwordLogin.mockResolvedValueOnce({
+      requires2fa: true,
+      session: null,
+      tempToken: "tmp_tok_sensitive",
+      userEmailMasked: "a***@example.com",
+      requiredFactors: ["totp"],
+      passedFactors: ["password"],
+      nextFactor: "totp",
+    });
+
+    render(<ZhudongLoginGate open onOpenChange={vi.fn()} />);
+
+    fireEvent.change(screen.getByPlaceholderText("输入注册邮箱或用户名"), {
+      target: { value: "alice@example.com" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("输入账号密码"), {
+      target: { value: "secret-pass" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /安全登录诛冬账户/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText("两步验证（2FA TOTP）")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "个人接口密钥" }));
+    fireEvent.click(screen.getByRole("button", { name: /账密登录/ }));
+
+    expect(screen.queryByText("两步验证（2FA TOTP）")).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText("输入账号密码")).toBeInTheDocument();
+  });
 });

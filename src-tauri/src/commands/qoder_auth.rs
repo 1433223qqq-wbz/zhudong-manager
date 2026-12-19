@@ -321,7 +321,7 @@ async fn stop_child(child: &mut Child) {
     if let Some(pid) = child.id() {
         #[cfg(target_os = "windows")]
         {
-            let mut kill = Command::new("taskkill");
+            let mut kill = Command::new(crate::zhudong::node_runtime::system32_exe("taskkill.exe"));
             kill.args(["/PID", &pid.to_string(), "/T", "/F"])
                 .creation_flags(0x08000000)
                 .stdout(Stdio::null())

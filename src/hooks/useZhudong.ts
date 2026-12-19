@@ -33,6 +33,7 @@ import { providersApi } from "@/lib/api/providers";
 import { proxyKeys } from "@/lib/query/proxy";
 import { CLAUDE_DESKTOP_STATUS_QUERY_KEY } from "@/lib/query/queries";
 import { subscribeWindowFocus } from "@/lib/windowActivity";
+import { flushPendingSecretClipboardClear } from "@/lib/clipboard";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
 export const zhudongKeys = {
@@ -76,6 +77,7 @@ export const zhudongKeys = {
   verificationFactors: ["zhudong", "verificationFactors"] as const,
   tokenModelLimits: (id: number) =>
     ["zhudong", "tokenModelLimits", id] as const,
+  tokenModelLimitsRoot: ["zhudong", "tokenModelLimits"] as const,
   keyRotationGate: ["zhudong", "keyRotationGate"] as const,
   boosts: ["zhudong", "boosts"] as const,
   plans: ["zhudong", "plans"] as const,
@@ -86,6 +88,7 @@ export const zhudongKeys = {
   paymentOrdersRoot: ["zhudong", "paymentOrders"] as const,
   paymentOrder: (orderId: number) =>
     ["zhudong", "paymentOrder", orderId] as const,
+  paymentOrderRoot: ["zhudong", "paymentOrder"] as const,
   redeemHistory: (page: number, pageSize: number, redeemType?: string) =>
     ["zhudong", "redeemHistory", page, pageSize, redeemType || "all"] as const,
   redeemHistoryRoot: ["zhudong", "redeemHistory"] as const,
@@ -141,6 +144,7 @@ export const zhudongKeys = {
 async function clearZhudongAccountCaches(queryClient: QueryClient) {
   await queryClient.cancelQueries({ queryKey: zhudongKeys.all });
   queryClient.removeQueries({ queryKey: zhudongKeys.tokensRoot });
+  queryClient.removeQueries({ queryKey: zhudongKeys.tokenModelLimitsRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.logsRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.usageSnapshotRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.quickKeyBilling });
@@ -154,9 +158,12 @@ async function clearZhudongAccountCaches(queryClient: QueryClient) {
   queryClient.removeQueries({ queryKey: zhudongKeys.subscriptions });
   queryClient.removeQueries({ queryKey: zhudongKeys.paymentConfig });
   queryClient.removeQueries({ queryKey: zhudongKeys.paymentOrdersRoot });
+  queryClient.removeQueries({ queryKey: zhudongKeys.paymentOrderRoot });
   queryClient.removeQueries({ queryKey: zhudongKeys.redeemHistoryRoot });
-  void queryClient.invalidateQueries({ queryKey: zhudongKeys.pricing });
+  // Remove pricing so account A's personalized userRateMultiplier discounts never flash for account B or logged-out state
+  queryClient.removeQueries({ queryKey: zhudongKeys.pricing });
   void queryClient.invalidateQueries({ queryKey: zhudongKeys.syncStatusRoot });
+  flushPendingSecretClipboardClear();
 }
 
 let authApplySeq = 0;
@@ -194,6 +201,8 @@ function getSessionAccountFingerprint(
     snapshot.authMode ?? "",
     snapshot.baseUrl ?? "",
     snapshot.user?.id ?? "",
+    snapshot.user?.username ?? "",
+    snapshot.user?.email ?? "",
     snapshot.quickApiKeyMasked ?? "",
     snapshot.personalApiKeyPrefix ?? "",
   ].join("|");
@@ -500,9 +509,17 @@ export function useZhudongAutoSync(
       }
       inFlightRef.current = true;
       lastProfileSyncAtRef.current = now;
+      const startMutationSeq = authMutationSeq;
+      const startAccountKey = getSessionAccountFingerprint(current);
       try {
         const snapshot = await zhudongApi.refreshProfile();
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          startMutationSeq !== authMutationSeq ||
+          getSessionAccountFingerprint(sessionRef.current) !== startAccountKey
+        ) {
+          return;
+        }
         await applyZhudongSessionSnapshot(queryClient, snapshot);
       } catch (error) {
         console.debug(
@@ -1255,6 +1272,7 @@ function subscribeDesktopInstaller(listener: () => void) {
   desktopInstallerListeners.add(listener);
   return () => {
     desktopInstallerListeners.delete(listener);
+    teardownDesktopInstallerListenerIfIdle();
   };
 }
 
@@ -1286,12 +1304,37 @@ function applyDesktopInstallerProgress(
 }
 
 let desktopInstallerListenerPromise: Promise<void> | null = null;
+let desktopInstallerUnlisten: (() => void) | null = null;
+let desktopInstallerListenerDisposed = false;
+
+function teardownDesktopInstallerListenerIfIdle() {
+  if (
+    desktopInstallerListeners.size > 0 ||
+    desktopInstallerState.busyApps.size > 0
+  ) {
+    return;
+  }
+  desktopInstallerListenerDisposed = true;
+  const unlisten = desktopInstallerUnlisten;
+  desktopInstallerUnlisten = null;
+  desktopInstallerListenerPromise = null;
+  unlisten?.();
+}
+
 function ensureDesktopInstallerListener(): Promise<void> {
+  desktopInstallerListenerDisposed = false;
   desktopInstallerListenerPromise ??= zhudongApi
     .onInstallerProgress((payload) => {
       applyDesktopInstallerProgress(payload);
     })
-    .then(() => undefined)
+    .then((unlisten) => {
+      if (desktopInstallerListenerDisposed) {
+        unlisten();
+        return;
+      }
+      desktopInstallerUnlisten?.();
+      desktopInstallerUnlisten = unlisten;
+    })
     .catch((error) => {
       desktopInstallerListenerPromise = null;
       console.debug(
@@ -1318,6 +1361,7 @@ function clearDesktopInstallerApp(app: string) {
       progressByApp: nextProgress,
     });
   }
+  teardownDesktopInstallerListenerIfIdle();
 }
 
 export function useZhudongDesktopInstaller(enabled = true) {

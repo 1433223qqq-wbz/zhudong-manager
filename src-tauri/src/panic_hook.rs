@@ -4,11 +4,81 @@
 //! 便于用户和开发者诊断闪退问题。
 
 use crate::sync_utils::MutexExt;
+use regex::Regex;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+/// 对崩溃日志中的敏感凭据做脱敏（API Key、JWT、Bearer/Cookie/Header、URL 凭据、敏感字段），
+/// 防止用户粘贴或上传 `crash.log` 时意外泄露密钥。
+fn redact_crash_text(input: &str) -> String {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let specs: &[(&str, &str)] = &[
+            (
+                r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}",
+                "${1}[REDACTED]",
+            ),
+            (
+                r#"(?i)\b((?:authorization|cookie|set-cookie|x-api-key|api-key)\s*[:=]\s*)[^\r\n"',;}{)\]]+"#,
+                "${1}[REDACTED]",
+            ),
+            (
+                r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+                "[REDACTED_JWT]",
+            ),
+            (
+                r"\b(?:sk-[A-Za-z0-9_-]{12,}|uak_[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{20,})\b",
+                "[REDACTED_KEY]",
+            ),
+            (
+                r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@",
+                "${1}${2}:[REDACTED]@",
+            ),
+            (
+                r#"(?i)\b([a-z0-9_-]*(?:api_?key|access_?token|refresh_?token|session_?token|id_?token|temp_?token|password|secret|token)\s*=\s*)[^&\s"',;}{)\]]+"#,
+                "${1}[REDACTED]",
+            ),
+            (
+                r#"(?i)("[a-z0-9_-]*(?:api_?key|access_?token|refresh_?token|session_?token|id_?token|temp_?token|password|secret|token)"\s*:\s*")[^"]+(")"#,
+                "${1}[REDACTED]${2}",
+            ),
+        ];
+        specs
+            .iter()
+            .filter_map(|(pattern, replacement)| {
+                Regex::new(pattern).ok().map(|re| (re, *replacement))
+            })
+            .collect()
+    });
+
+    let mut out = input.to_string();
+    for (re, replacement) in rules {
+        if let std::borrow::Cow::Owned(replaced) = re.replace_all(&out, *replacement) {
+            out = replaced;
+        }
+    }
+    out
+}
+
+fn open_crash_log_append(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
 
 /// 应用版本号（从 Cargo.toml 读取）
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -157,8 +227,8 @@ pub fn setup_panic_hook() {
         let system_info = std::panic::catch_unwind(get_system_info)
             .unwrap_or_else(|_| "Failed to get system info".to_string());
 
-        // 获取 panic 消息（尝试多种方式提取）
-        let message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+        // 获取 panic 消息（尝试多种方式提取）并做敏感信息脱敏
+        let raw_message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
             s.to_string()
         } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
             s.clone()
@@ -166,6 +236,8 @@ pub fn setup_panic_hook() {
             // 尝试使用 Display trait
             format!("{panic_info}")
         };
+        let message = std::panic::catch_unwind(|| redact_crash_text(&raw_message))
+            .unwrap_or_else(|_| "[panic message redacted]".to_string());
 
         // 获取位置信息
         let location = if let Some(loc) = panic_info.location() {
@@ -179,9 +251,11 @@ pub fn setup_panic_hook() {
             "Unknown location".to_string()
         };
 
-        // 捕获 backtrace（完整调用栈）
+        // 捕获 backtrace（完整调用栈）并脱敏
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let backtrace_str = format!("{backtrace}");
+        let raw_backtrace = format!("{backtrace}");
+        let backtrace_str = std::panic::catch_unwind(|| redact_crash_text(&raw_backtrace))
+            .unwrap_or_else(|_| "[backtrace redacted]".to_string());
 
         // 格式化日志条目
         let separator = "=".repeat(80);
@@ -217,14 +291,13 @@ Stack Trace (Backtrace)
         // 时两个 hook 竞争 rename 而丢失归档。
         let crash_log_guard = CRASH_LOG_LOCK.lock_recover();
         let _ = rotate_crash_log_if_needed(&log_path);
-        let saved =
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                let _ = file.write_all(crash_entry.as_bytes());
-                let _ = file.flush();
-                true
-            } else {
-                false
-            };
+        let saved = if let Ok(mut file) = open_crash_log_append(&log_path) {
+            let _ = file.write_all(crash_entry.as_bytes());
+            let _ = file.flush();
+            true
+        } else {
+            false
+        };
         drop(crash_log_guard);
 
         if saved {
@@ -293,5 +366,43 @@ mod tests {
             b"second"
         );
         assert!(!rotated_crash_log_path(&path, 3).exists());
+    }
+
+    #[test]
+    fn redact_crash_text_scrubs_secrets_and_preserves_context() {
+        let sample = concat!(
+            "Panic while calling https://alice:s3cr3tPass@zdai.xyz/api?api_key=abc123456&token=xyz999 ",
+            "with Authorization: Bearer tok_super_secret_987654321 ",
+            "and key sk-zhudong1234567890abcdef and personal uak_1234567890abcdef ",
+            "and jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c ",
+            "Cookie: session=topsecretcookie\n",
+            "current_password=oldPwd123 client_secret=cs_999 ",
+            "payload={\"refresh_token\":\"rt_secret_value_123\",\"newPassword\":\"newPwd456\",\"id_token\":\"idt_789\",\"ok\":true}"
+        );
+        let redacted = redact_crash_text(sample);
+        for leaked in [
+            "s3cr3tPass",
+            "abc123456",
+            "xyz999",
+            "tok_super_secret_987654321",
+            "sk-zhudong1234567890abcdef",
+            "uak_1234567890abcdef",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "topsecretcookie",
+            "oldPwd123",
+            "cs_999",
+            "rt_secret_value_123",
+            "newPwd456",
+            "idt_789",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret '{leaked}' leaked in redacted output: {redacted}"
+            );
+        }
+        assert!(redacted.contains("https://alice:[REDACTED]@zdai.xyz/api"));
+        assert!(redacted.contains("[REDACTED_JWT]"));
+        assert!(redacted.contains("[REDACTED_KEY]"));
+        assert!(redacted.contains("\"ok\":true"));
     }
 }

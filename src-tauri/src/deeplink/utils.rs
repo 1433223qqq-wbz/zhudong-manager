@@ -21,6 +21,10 @@ pub fn validate_url(url_str: &str, field_name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 单个深链接 Base64 参数允许的最大编码长度（1 MiB）与解码长度（768 KiB），防恶意巨型链接 OOM。
+const MAX_BASE64_PARAM_BYTES: usize = 1024 * 1024;
+const MAX_DECODED_PARAM_BYTES: usize = 768 * 1024;
+
 /// Decode a Base64 parameter from deep link URL
 ///
 /// This function handles common issues with Base64 in URLs:
@@ -31,6 +35,12 @@ pub fn decode_base64_param(field: &str, raw: &str) -> Result<Vec<u8>, AppError> 
     let mut candidates: Vec<String> = Vec::new();
     // Keep spaces (to restore `+`), but remove newlines
     let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n');
+    if trimmed.len() > MAX_BASE64_PARAM_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "{field} 参数超过最大允许长度（{} 字节）",
+            MAX_BASE64_PARAM_BYTES
+        )));
+    }
 
     // First try restoring spaces to "+"
     if trimmed.contains(' ') {
@@ -67,7 +77,15 @@ pub fn decode_base64_param(field: &str, raw: &str) -> Result<Vec<u8>, AppError> 
             &BASE64_URL_SAFE_NO_PAD,
         ] {
             match engine.decode(&candidate) {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    if bytes.len() > MAX_DECODED_PARAM_BYTES {
+                        return Err(AppError::InvalidInput(format!(
+                            "{field} 参数解码后超过最大允许长度（{} 字节）",
+                            MAX_DECODED_PARAM_BYTES
+                        )));
+                    }
+                    return Ok(bytes);
+                }
                 Err(err) => last_error = Some(err.to_string()),
             }
         }
@@ -96,4 +114,18 @@ pub fn infer_homepage_from_endpoint(endpoint: &str) -> Option<String> {
         .unwrap_or(host);
 
     Some(format!("https://{clean_host}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_base64_param_rejects_oversized_payload_and_decodes_valid() {
+        let valid = decode_base64_param("config", "aGVsbG8=").unwrap();
+        assert_eq!(valid, b"hello");
+
+        let huge = "A".repeat(MAX_BASE64_PARAM_BYTES + 4);
+        assert!(decode_base64_param("config", &huge).is_err());
+    }
 }

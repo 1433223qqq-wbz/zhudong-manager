@@ -1099,6 +1099,10 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
         };
       }
 
+      if (!mountedRef.current || speedTestRunIdRef.current !== runId) {
+        return;
+      }
+
       const [statusRes, probeRes] = await Promise.allSettled([
         siteStatusQuery.refetch(),
         shouldProbeKey
@@ -1333,7 +1337,9 @@ export function ModelsAndSpeedView({ onJumpToApp }: ModelsAndSpeedViewProps) {
                             ? " / 上游临时异常"
                             : speedResult.keyDiagnostic.severity === "info"
                               ? " / 网关正常"
-                              : ` / HTTP ${speedResult.keyDiagnostic.httpStatus ?? "异常"}`
+                              : speedResult.keyDiagnostic.httpStatus != null
+                                ? ` / HTTP ${speedResult.keyDiagnostic.httpStatus}`
+                                : " / 探测异常"
                           : ""}
                     </div>
                   </div>

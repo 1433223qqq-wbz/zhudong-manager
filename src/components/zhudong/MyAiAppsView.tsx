@@ -60,6 +60,7 @@ import {
   inspectGroupModelOptions,
   isChatCapableModel,
   resolveAppRecommendedGroups,
+  resolveZhudongExternalUrl,
   ZHUDONG_APPS,
   ZHUDONG_DOCS_URL,
   ZHUDONG_FALLBACK_GROUPS,
@@ -126,7 +127,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { copyText } from "@/lib/clipboard";
+import { copySecretText, copyText } from "@/lib/clipboard";
 import { isUpdateAvailable } from "@/lib/version";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { cn } from "@/lib/utils";
@@ -457,8 +458,12 @@ export function MyAiAppsView({
     ZHUDONG_SITE_PATHS.keyUsage,
   );
   const siteStatusQuery = useZhudongSiteStatus(activeBaseUrl, true);
-  const docsUrl =
-    siteStatusQuery.data?.status?.docsLink?.trim() || ZHUDONG_DOCS_URL;
+  const docsUrl = resolveZhudongExternalUrl(
+    siteStatusQuery.data?.status?.publicSettings?.docUrl ||
+      siteStatusQuery.data?.status?.docsLink,
+    activeBaseUrl,
+    ZHUDONG_DOCS_URL,
+  );
   const qqGroup =
     siteStatusQuery.data?.status?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
 
@@ -570,6 +575,8 @@ export function MyAiAppsView({
     ReadonlySet<AppId>
   >(() => new Set());
 
+  const mountedRef = useRef(true);
+  const accountRunIdRef = useRef(0);
   const userTouchedProxyAppsRef = useRef<Set<AppId>>(new Set());
   const deletingRef = useRef(false);
   const createSubmittingRef = useRef(false);
@@ -583,8 +590,16 @@ export function MyAiAppsView({
   const clearingLimitTokenIdsRef = useRef<Set<number>>(new Set());
   const probingGatewayAppsRef = useRef<Set<AppId>>(new Set());
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   // Clear per-account ephemeral selections and targets whenever user / auth state changes
   useEffect(() => {
+    accountRunIdRef.current += 1;
     setSelectedModels({});
     setDeleteTarget(null);
     setSaveSecretTarget(null);
@@ -592,8 +607,10 @@ export function MyAiAppsView({
     setRotateTarget(null);
     setRotateVerifySecret("");
     setEditTarget(null);
+    setCreateOpen(false);
     setCreateVerifySecret("");
     setWriteForbiddenNotice(null);
+    setBatchOpen(false);
     setBatchTokenByApp({});
     userTouchedProxyAppsRef.current.clear();
   }, [
@@ -602,6 +619,13 @@ export function MyAiAppsView({
     session?.user?.id,
     session?.quickApiKeyMasked,
   ]);
+
+  // Clear stale 403 write-permission notice as soon as write access is enabled
+  useEffect(() => {
+    if (canWriteKeys) {
+      setWriteForbiddenNotice(null);
+    }
+  }, [canWriteKeys]);
 
   const verificationFactors = verificationFactorsQuery.data;
   const requiresKeyVerification = Boolean(
@@ -1468,6 +1492,7 @@ export function MyAiAppsView({
           ? [...newTokenExtraGroupIds]
           : undefined;
 
+    const runId = accountRunIdRef.current;
     createSubmittingRef.current = true;
     const targetApp = selectedApp;
     const shouldInject = injectAfterCreate;
@@ -1486,6 +1511,7 @@ export function MyAiAppsView({
         ...(expiresInDays !== undefined ? { expiresInDays } : {}),
         ...(verification ? { verification } : {}),
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       toast.success(`已创建管家托管密钥「${created.name}」`, {
         description: "完整明文已自动加密保存至本机安全库，可随时一键注入客户端",
       });
@@ -1497,12 +1523,18 @@ export function MyAiAppsView({
         ? created
         : { ...created, group: resolvedGroup };
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       handleKeyWriteError("创建密钥失败", error);
     } finally {
       createSubmittingRef.current = false;
     }
 
-    if (createdToken && shouldInject) {
+    if (
+      createdToken &&
+      shouldInject &&
+      mountedRef.current &&
+      accountRunIdRef.current === runId
+    ) {
       const resolution = getModelResolutionFor(
         targetApp,
         resolvedGroup,
@@ -1549,18 +1581,22 @@ export function MyAiAppsView({
         return;
       }
     }
+    const runId = accountRunIdRef.current;
+    const target = saveSecretTarget;
     saveSecretSubmittingRef.current = true;
     try {
       await saveLocalSecretMutation.mutateAsync({
-        id: saveSecretTarget.id,
+        id: target.id,
         apiKey: cleaned,
       });
-      toast.success(`已为「${saveSecretTarget.name}」补录本地加密明文`, {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
+      toast.success(`已为「${target.name}」补录本地加密明文`, {
         description: "现在可以直接一键注入到 AI 客户端或复制明文",
       });
       setSaveSecretTarget(null);
       setSaveSecretInput("");
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       toast.error("补录本地明文失败", {
         description: extractErrorMessage(error) || undefined,
       });
@@ -1605,6 +1641,7 @@ export function MyAiAppsView({
         return;
       }
     }
+    const runId = accountRunIdRef.current;
     const target = rotateTarget;
     rotateSubmittingRef.current = true;
     try {
@@ -1613,6 +1650,7 @@ export function MyAiAppsView({
         regenerateKey: true,
         ...(verification ? { verification } : {}),
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       setWriteForbiddenNotice(null);
       setRotateTarget(null);
       setRotateVerifySecret("");
@@ -1623,6 +1661,7 @@ export function MyAiAppsView({
           : "新明文已自动加密保存至本机安全库，旧密钥已失效。",
       });
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       handleKeyWriteError("轮换密钥失败", error);
     } finally {
       rotateSubmittingRef.current = false;
@@ -1687,6 +1726,7 @@ export function MyAiAppsView({
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const runId = accountRunIdRef.current;
     const target = editTarget;
     editSubmittingRef.current = true;
     try {
@@ -1700,15 +1740,18 @@ export function MyAiAppsView({
         quotaCny: editUnlimited ? 0 : quotaCny,
         ...(expiresInDays !== undefined ? { expiresInDays } : {}),
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       await updateModelLimitsMutation.mutateAsync({
         id: target.id,
         enabled: editModelLimitsEnabled,
         models: editModelLimitsEnabled ? parsedLimitModels : [],
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       setWriteForbiddenNotice(null);
       setEditTarget(null);
       toast.success(`已更新密钥「${trimmedName}」配置与模型限制`);
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       handleKeyWriteError("更新密钥配置失败", error);
     } finally {
       editSubmittingRef.current = false;
@@ -1750,6 +1793,7 @@ export function MyAiAppsView({
     ) {
       return;
     }
+    const runId = accountRunIdRef.current;
     quickCreatingRef.current = true;
     setQuickCreating(true);
     try {
@@ -1761,6 +1805,7 @@ export function MyAiAppsView({
         unlimitedQuota: true,
         quotaCny: 0,
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       const group = created.group || primaryRecommendedGroup;
       const resolution = getModelResolutionFor(targetApp, group, created);
       const modelOptions = resolution.options;
@@ -1794,16 +1839,20 @@ export function MyAiAppsView({
         activate: true,
         enableProxyRoute: supportsLocalProxy ? localProxyEnabled : false,
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
         result.configSummary ||
           `已自动创建「${primaryRecommendedGroup}」密钥并启用到 ${targetApp.name}`,
       );
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       handleKeyWriteError("一键创建并接入失败", error);
     } finally {
       quickCreatingRef.current = false;
-      setQuickCreating(false);
+      if (mountedRef.current) {
+        setQuickCreating(false);
+      }
     }
   };
 
@@ -1852,6 +1901,7 @@ export function MyAiAppsView({
       targetConfigAppId === "codex"
         ? deriveCodexCatalogExtraModels(trimmedModel, modelOptions)
         : undefined;
+    const runId = accountRunIdRef.current;
     injectingKeysRef.current.add(keyId);
     setInjectingKeys((prev) => {
       const next = new Set(prev);
@@ -1874,23 +1924,27 @@ export function MyAiAppsView({
           ? targetLocalProxyEnabled
           : false,
       });
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       userTouchedProxyAppsRef.current.delete(targetConfigAppId);
       toast.success(
         result.configSummary ||
           `已将「${token.name}」同步并启用至 ${targetApp.name}`,
       );
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       toast.error(`写入 ${targetApp.name} 配置失败`, {
         description: extractErrorMessage(error) || undefined,
       });
     } finally {
       injectingKeysRef.current.delete(keyId);
-      setInjectingKeys((prev) => {
-        if (!prev.has(keyId)) return prev;
-        const next = new Set(prev);
-        next.delete(keyId);
-        return next;
-      });
+      if (mountedRef.current) {
+        setInjectingKeys((prev) => {
+          if (!prev.has(keyId)) return prev;
+          const next = new Set(prev);
+          next.delete(keyId);
+          return next;
+        });
+      }
     }
   };
 
@@ -2180,9 +2234,11 @@ export function MyAiAppsView({
       return;
     }
 
+    const runId = accountRunIdRef.current;
     batchSubmittingRef.current = true;
     try {
       const results = await batchInjectMutation.mutateAsync(requests);
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       for (const req of requests) {
         userTouchedProxyAppsRef.current.delete(req.app);
       }
@@ -2202,6 +2258,7 @@ export function MyAiAppsView({
       );
       setBatchOpen(false);
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       toast.error("一键全家桶配置失败", {
         description: extractErrorMessage(error) || undefined,
       });
@@ -2282,6 +2339,7 @@ export function MyAiAppsView({
   ) => {
     if (!isAccountLoggedIn || token.id <= 0) return;
     if (clearingLimitTokenIdsRef.current.has(token.id)) return;
+    const runId = accountRunIdRef.current;
     clearingLimitTokenIdsRef.current.add(token.id);
     setClearingLimitTokenIds((prev) => {
       const next = new Set(prev);
@@ -2290,6 +2348,7 @@ export function MyAiAppsView({
     });
     try {
       await clearModelLimitsMutation.mutateAsync(token.id);
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       const tokenSuffix = `:tok-${token.id}`;
       setSelectedModels((prev) => {
         let changed = false;
@@ -2314,30 +2373,38 @@ export function MyAiAppsView({
         `已解除密钥「${token.name}」的模型限制${modelsHint}${activeHint}`,
       );
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       handleKeyWriteError("解除令牌模型限制失败", error);
     } finally {
       clearingLimitTokenIdsRef.current.delete(token.id);
-      setClearingLimitTokenIds((prev) => {
-        if (!prev.has(token.id)) return prev;
-        const next = new Set(prev);
-        next.delete(token.id);
-        return next;
-      });
+      if (mountedRef.current) {
+        setClearingLimitTokenIds((prev) => {
+          if (!prev.has(token.id)) return prev;
+          const next = new Set(prev);
+          next.delete(token.id);
+          return next;
+        });
+      }
     }
   };
 
   const handleDeleteToken = async () => {
     if (!deleteTarget || deletingRef.current) return;
+    const runId = accountRunIdRef.current;
     const target = deleteTarget;
     deletingRef.current = true;
     try {
       await deleteTokenMutation.mutateAsync(target.id);
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       toast.success(`已删除密钥「${target.name}」`);
     } catch (error) {
+      if (!mountedRef.current || accountRunIdRef.current !== runId) return;
       handleKeyWriteError("删除密钥失败", error);
     } finally {
       deletingRef.current = false;
-      setDeleteTarget(null);
+      if (mountedRef.current) {
+        setDeleteTarget(null);
+      }
     }
   };
 
@@ -3646,6 +3713,7 @@ export function MyAiAppsView({
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      const runId = accountRunIdRef.current;
                                       void (async () => {
                                         let rawKey = token.key;
                                         if (
@@ -3660,6 +3728,12 @@ export function MyAiAppsView({
                                             );
                                         }
                                         if (
+                                          !mountedRef.current ||
+                                          accountRunIdRef.current !== runId
+                                        ) {
+                                          return;
+                                        }
+                                        if (
                                           !rawKey ||
                                           rawKey.includes("*") ||
                                           rawKey.includes("•")
@@ -3668,11 +3742,27 @@ export function MyAiAppsView({
                                             "本地安全库暂无此密钥明文，请先补录明文或轮换密钥",
                                           );
                                         }
-                                        await copyText(rawKey);
+                                        await copySecretText(rawKey);
+                                        if (
+                                          !mountedRef.current ||
+                                          accountRunIdRef.current !== runId
+                                        ) {
+                                          return;
+                                        }
                                         toast.success(
                                           `已复制密钥「${token.name}」`,
+                                          {
+                                            description:
+                                              "为保护密钥安全，若剪贴板未变更将在 60 秒后尝试自动清理。",
+                                          },
                                         );
                                       })().catch((error) => {
+                                        if (
+                                          !mountedRef.current ||
+                                          accountRunIdRef.current !== runId
+                                        ) {
+                                          return;
+                                        }
                                         const parsed = parseZhudongError(error);
                                         if (
                                           parsed.code ===
@@ -4045,6 +4135,9 @@ export function MyAiAppsView({
         onOpenChange={(nextOpen) => {
           if (!nextOpen && createTokenMutation.isPending) return;
           setCreateOpen(nextOpen);
+          if (!nextOpen) {
+            setCreateVerifySecret("");
+          }
         }}
       >
         <DialogContent
@@ -4282,7 +4375,10 @@ export function MyAiAppsView({
                 type="button"
                 variant="neutral"
                 disabled={createTokenMutation.isPending}
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  setCreateOpen(false);
+                  setCreateVerifySecret("");
+                }}
               >
                 取消
               </Button>

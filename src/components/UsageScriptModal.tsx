@@ -1457,7 +1457,14 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          settingsApi.openExternal(VOLCENGINE_KEY_CONSOLE_URL)
+                          void settingsApi
+                            .openExternal(VOLCENGINE_KEY_CONSOLE_URL)
+                            .catch((error) =>
+                              toast.error(
+                                extractErrorMessage(error) ||
+                                  t("common.error", "操作失败"),
+                              ),
+                            )
                         }
                         className="inline-flex items-center gap-1 text-fg-1 hover:text-fg-1 transition-colors break-all align-baseline underline-offset-2 hover:underline"
                       >
@@ -1548,7 +1555,14 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          settingsApi.openExternal(ZHIPU_TEAM_USAGE_URL)
+                          void settingsApi
+                            .openExternal(ZHIPU_TEAM_USAGE_URL)
+                            .catch((error) =>
+                              toast.error(
+                                extractErrorMessage(error) ||
+                                  t("common.error", "操作失败"),
+                              ),
+                            )
                         }
                         className="inline-flex items-center gap-1 text-fg-1 hover:text-fg-1 transition-colors break-all align-baseline underline-offset-2 hover:underline"
                       >

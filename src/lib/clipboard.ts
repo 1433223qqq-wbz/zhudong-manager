@@ -33,3 +33,71 @@ export async function copyText(text: string): Promise<void> {
     }
   }
 }
+
+let pendingSecretClearTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSecretValue: string | null = null;
+
+export function cancelPendingSecretClipboardClear(): void {
+  if (pendingSecretClearTimer !== null) {
+    clearTimeout(pendingSecretClearTimer);
+    pendingSecretClearTimer = null;
+  }
+  pendingSecretValue = null;
+}
+
+/**
+ * Immediately clears the clipboard if a pending secret copy matches the
+ * current clipboard contents (e.g., on account logout/switch).
+ */
+export function flushPendingSecretClipboardClear(): void {
+  const expected = pendingSecretValue;
+  cancelPendingSecretClipboardClear();
+  if (!expected) return;
+  const readText = navigator.clipboard?.readText;
+  if (typeof readText !== "function") return;
+  void readText
+    .call(navigator.clipboard)
+    .then((current) => {
+      if (current === expected) {
+        return copyText("").catch(() => undefined);
+      }
+      return undefined;
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Copy a sensitive secret (such as an `sk-` API Key) to the clipboard and
+ * schedule a best-effort auto-clear after `clearAfterMs` (default 60s).
+ * Only clears the clipboard if `navigator.clipboard.readText()` confirms the
+ * clipboard still holds the exact copied secret, so unrelated user clipboard
+ * data is never overwritten.
+ */
+export async function copySecretText(
+  text: string,
+  clearAfterMs = 60_000,
+): Promise<void> {
+  await copyText(text);
+  cancelPendingSecretClipboardClear();
+  if (!text || clearAfterMs <= 0) {
+    return;
+  }
+  pendingSecretValue = text;
+  pendingSecretClearTimer = setTimeout(() => {
+    const expected = pendingSecretValue;
+    pendingSecretClearTimer = null;
+    pendingSecretValue = null;
+    if (!expected) return;
+    const readText = navigator.clipboard?.readText;
+    if (typeof readText !== "function") return;
+    void readText
+      .call(navigator.clipboard)
+      .then((current) => {
+        if (current === expected) {
+          return copyText("").catch(() => undefined);
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  }, clearAfterMs);
+}

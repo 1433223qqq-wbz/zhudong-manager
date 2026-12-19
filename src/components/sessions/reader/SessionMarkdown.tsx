@@ -110,12 +110,42 @@ const stripAngleBrackets = (value: string) => {
     : trimmed;
 };
 
+const hasControlChars = (value: string) => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
 const safeExternalUrl = (value: string) => {
-  const url = stripAngleBrackets(value);
-  if (/^(https?:|mailto:)/i.test(url)) return url;
-  if (/^www\./i.test(url)) return `https://${url}`;
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(url)) return `mailto:${url}`;
-  return null;
+  const raw = stripAngleBrackets(value);
+  if (!raw || hasControlChars(raw)) return null;
+
+  let candidate: string | null = null;
+  if (/^https?:\/\//i.test(raw)) {
+    candidate = raw;
+  } else if (/^mailto:/i.test(raw)) {
+    candidate = raw;
+  } else if (/^www\./i.test(raw)) {
+    candidate = `https://${raw}`;
+  } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
+    candidate = `mailto:${raw}`;
+  }
+  if (!candidate) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.hostname ? candidate : null;
+    }
+    if (parsed.protocol === "mailto:") {
+      return parsed.pathname.includes("@") ? candidate : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 };
 
 const safeRemoteImageUrl = (value: string) => {
@@ -336,7 +366,11 @@ const HIDDEN_TEXT_NODES = new Set([
   "TableDelimiter",
 ]);
 
+const SINGLE_HTML_ENTITY_RE =
+  /^&(?:#\d{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});$/i;
+
 const decodeEntityText = (raw: string) => {
+  if (!SINGLE_HTML_ENTITY_RE.test(raw)) return raw;
   const element = document.createElement("textarea");
   element.innerHTML = raw;
   return element.value;
@@ -578,9 +612,13 @@ export const hasHighlightableMarkdownMatch = (
 // 交互：链接打开、路径显示、远程图片加载。经 Context 下发，回调变化不触发重新渲染整棵树。
 // ---------------------------------------------------------------------------
 
-/** 默认的外链打开：后端 `open_external` 只放行 http/https/mailto */
+/** 默认的外链打开：前后端双重白名单校验，仅放行合法的 http/https/mailto */
 export const openSessionLink = async (url: string) => {
-  await invoke("open_external", { url });
+  const safeUrl = safeExternalUrl(url);
+  if (!safeUrl) {
+    throw new Error("Unsupported or unsafe external link");
+  }
+  await invoke("open_external", { url: safeUrl });
 };
 
 interface MarkdownActions {

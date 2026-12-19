@@ -1,6 +1,8 @@
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import type { DeepLinkImportRequest } from "@/lib/api/deeplink";
 import { decodeBase64Utf8 } from "@/lib/utils/base64";
+import { redactFrontendLogText } from "@/lib/frontendLogger";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { isSensitiveConfigKey, maskSensitiveValue } from "@/utils/deeplinkRisk";
 
 export interface ParsedDeepLinkConfig {
@@ -29,11 +31,17 @@ const maskPlainTextSecrets = (raw: string): string =>
       if (match && isSensitiveConfigKey(match[2])) {
         return `${match[1]}${match[3]}${maskSensitiveValue(match[4])}${match[3]}${match[5]}`;
       }
-      return line.replace(
-        /\b(Bearer\s+)([^\s"',;]+)/gi,
-        (_whole, prefix: string, secret: string) =>
-          `${prefix}${maskSensitiveValue(secret)}`,
-      );
+      return line
+        .replace(
+          /\b(Bearer\s+)([^\s"',;]+)/gi,
+          (_whole, prefix: string, secret: string) =>
+            `${prefix}${maskSensitiveValue(secret)}`,
+        )
+        .replace(
+          /(^|[^A-Za-z0-9])((?:sk-|uak_)[A-Za-z0-9._~+/-]{6,})/g,
+          (_whole, lead: string, secret: string) =>
+            `${lead}${maskSensitiveValue(secret)}`,
+        );
     })
     .join("\n");
 
@@ -215,7 +223,10 @@ export function parseDeepLinkConfigPreview(
       rawPreview: maskPlainTextSecrets(decoded),
     };
   } catch (error) {
-    console.error("Failed to parse deep link config preview:", error);
+    console.error(
+      "Failed to parse deep link config preview:",
+      redactFrontendLogText(extractErrorMessage(error)),
+    );
     return null;
   }
 }

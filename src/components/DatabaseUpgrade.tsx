@@ -13,6 +13,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { settingsApi } from "@/lib/api/settings";
 
 const RELEASES_URL = "https://zdai.xyz/client/";
 
@@ -53,6 +54,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const unlistenRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
 
   const dbVersion = payload.db_version;
   const supportedVersion = payload.supported_version;
@@ -83,8 +85,11 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       unlistenRef.current?.();
+      unlistenRef.current = null;
     };
   }, []);
 
@@ -94,14 +99,25 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
     setErrorMsg(null);
     try {
       unlistenRef.current?.();
-      unlistenRef.current = await listen<DownloadProgress>(
+      unlistenRef.current = null;
+      const off = await listen<DownloadProgress>(
         "update-download-progress",
-        (e) => setProgress(e.payload),
+        (e) => {
+          if (mountedRef.current) {
+            setProgress(e.payload);
+          }
+        },
       );
+      if (!mountedRef.current) {
+        off();
+        return;
+      }
+      unlistenRef.current = off;
       // 成功时后端会下载+安装+重启，不会返回；返回 false 表示无可用更新。
       const updating = await invoke<boolean>("install_update_and_restart");
       unlistenRef.current?.();
       unlistenRef.current = null;
+      if (!mountedRef.current) return;
       if (!updating) {
         // 竞态：检查时有更新、安装时已无 → 按不兼容处理
         setPhase("incompatible");
@@ -110,6 +126,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
     } catch (e) {
       unlistenRef.current?.();
       unlistenRef.current = null;
+      if (!mountedRef.current) return;
       setErrorMsg(e instanceof Error ? e.message : String(e));
       setPhase("error");
     }
@@ -266,7 +283,9 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
               variant="outline"
               className="gap-2"
               onClick={() =>
-                void invoke("open_external", { url: RELEASES_URL })
+                void settingsApi
+                  .openExternal(RELEASES_URL)
+                  .catch(() => undefined)
               }
             >
               <ExternalLink className="h-4 w-4" />
@@ -277,7 +296,9 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
           <Button
             variant="outline"
             className="gap-2"
-            onClick={() => void invoke("open_app_config_folder")}
+            onClick={() =>
+              void invoke("open_app_config_folder").catch(() => undefined)
+            }
             disabled={phase === "updating"}
           >
             <FolderOpen className="h-4 w-4" />

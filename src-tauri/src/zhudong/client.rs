@@ -111,20 +111,23 @@ impl ZhudongAuth {
         match self {
             ZhudongAuth::Jwt { access_token } => {
                 let bearer = format!("Bearer {}", access_token.trim());
-                let val = HeaderValue::from_str(&bearer)
+                let mut val = HeaderValue::from_str(&bearer)
                     .map_err(|_| "JWT Access Token 包含非法请求头字符".to_string())?;
+                val.set_sensitive(true);
                 req = req.header(AUTHORIZATION, val);
             }
             ZhudongAuth::PersonalApiKey { api_key } => {
-                let val = HeaderValue::from_str(api_key.trim())
+                let mut val = HeaderValue::from_str(api_key.trim())
                     .map_err(|_| "个人接口密钥包含非法请求头字符".to_string())?;
+                val.set_sensitive(true);
                 // Sub2API 个人接口密钥走 X-API-Key，绝不附带 New-Api-User
                 req = req.header(X_API_KEY_HEADER, val);
             }
             ZhudongAuth::LegacyPat { token, user_id } => {
                 let bearer = format!("Bearer {}", token.trim());
-                let val = HeaderValue::from_str(&bearer)
+                let mut val = HeaderValue::from_str(&bearer)
                     .map_err(|_| "历史 Access Token 包含非法请求头字符".to_string())?;
+                val.set_sensitive(true);
                 req = req.header(AUTHORIZATION, val);
                 if let Some(uid) = user_id.filter(|&id| id > 0) {
                     req = req.header(NEW_API_USER_HEADER, uid.to_string());
@@ -331,10 +334,14 @@ async fn read_response_text(resp: reqwest::Response) -> Result<(u16, HeaderMap, 
 
 /// 对上游返回的错误文本与非 JSON 片段做严格脱敏：
 /// 1. 精确抹除当前请求携带的全部活跃密钥（`crate::redact_known_secrets_strict`）；
-/// 2. 兜底抹除 `sk-...`、`uak_...`、`Bearer <token>` 形态的凭据回显。
+/// 2. 兜底抹除 `sk-...`、`uak_...`、JWT（`eyJ...`）与 `Bearer <token>` 形态的凭据回显。
 pub(crate) fn sanitize_upstream_text(raw: &str, active_secrets: &[&str]) -> String {
     static RE_SK_KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?-u:\b)(?:sk-|uak_)[A-Za-z0-9_-]{8,}").expect("valid key redaction regex")
+    });
+    static RE_JWT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?-u:\b)")
+            .expect("valid JWT redaction regex")
     });
     static RE_BEARER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)(?-u:\b)Bearer\s+[^\s"',;()\[\]{}<>]+"#)
@@ -353,9 +360,8 @@ pub(crate) fn sanitize_upstream_text(raw: &str, active_secrets: &[&str]) -> Stri
 
     let after_known = crate::redact_known_secrets_strict(raw, &known);
     let after_bearer = RE_BEARER.replace_all(&after_known, "Bearer [REDACTED]");
-    RE_SK_KEY
-        .replace_all(&after_bearer, "[REDACTED]")
-        .into_owned()
+    let after_jwt = RE_JWT.replace_all(&after_bearer, "[REDACTED_JWT]");
+    RE_SK_KEY.replace_all(&after_jwt, "[REDACTED]").into_owned()
 }
 
 /// 提取 Sub2API 响应体中的机器原因码（兼容 `reason`、字符串型 `code`、`error.code`、`error.type`）
@@ -2438,6 +2444,30 @@ fn parse_subscription_item(v: &Value) -> Sub2SubscriptionItem {
     }
 }
 
+fn sanitize_payment_url(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        log::warn!("[ZhudongClient] 忽略无效的支付跳转链接格式");
+        return None;
+    };
+    if parsed.scheme() != "https"
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        log::warn!(
+            "[ZhudongClient] 拒绝非 HTTPS 或包含凭据的支付跳转链接 (scheme={})",
+            parsed.scheme()
+        );
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
 fn parse_payment_order_item(v: &Value) -> Sub2PaymentOrderResult {
     Sub2PaymentOrderResult {
         order_id: i64_field(v, &["order_id", "orderId", "id"]),
@@ -2448,7 +2478,7 @@ fn parse_payment_order_item(v: &Value) -> Sub2PaymentOrderResult {
         result_type: str_field(v, &["result_type", "resultType"]),
         payment_type: str_field(v, &["payment_type", "paymentType"]),
         out_trade_no: str_field(v, &["out_trade_no", "outTradeNo"]),
-        pay_url: opt_str_field(v, &["pay_url", "payUrl"]),
+        pay_url: sanitize_payment_url(opt_str_field(v, &["pay_url", "payUrl"])),
         qr_code: opt_str_field(v, &["qr_code", "qrCode"]),
         currency: {
             let c = str_field(v, &["currency"]);
@@ -3911,13 +3941,26 @@ impl ZhudongClient {
                 .collect()
         });
         if token.id > 0 && input.model_limits_enabled == Some(true) && !models_to_apply.is_empty() {
-            if let Ok((limits, _)) =
-                Self::update_key_model_limits(base_url, auth, token.id, true, &models_to_apply)
-                    .await
+            match Self::update_key_model_limits(base_url, auth, token.id, true, &models_to_apply)
+                .await
             {
-                token.model_limits_enabled = limits.model_limits_enabled;
-                token.model_limits = limits.model_limits.join(",");
-                token.model_limits_list = limits.model_limits;
+                Ok((limits, _)) => {
+                    token.model_limits_enabled = limits.model_limits_enabled;
+                    token.model_limits = limits.model_limits.join(",");
+                    token.model_limits_list = limits.model_limits;
+                }
+                Err(err) => {
+                    // 绝不丢弃新建密钥唯一一次返回的明文 sk-，但必须明确重置白名单状态并记告警日志，
+                    // 防止 DS7982 服务端模型白名单复检拒绝时客户端误以为限制已生效。
+                    log::warn!(
+                        "[ZhudongClient] 新建密钥 id={} 成功，但应用单 Key 模型白名单失败（当前未启用模型白名单限制）: {}",
+                        token.id,
+                        sanitize_upstream_text(&err, &active_secrets)
+                    );
+                    token.model_limits_enabled = false;
+                    token.model_limits.clear();
+                    token.model_limits_list.clear();
+                }
             }
         }
 
@@ -5416,8 +5459,9 @@ impl ZhudongClient {
         if key.is_empty() {
             return Err("缺少有效的 API Key".to_string());
         }
-        let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| "API Key 包含非法请求头字符".to_string())?;
+        bearer.set_sensitive(true);
         let page = normalize_page_number(query.page);
         let page_size = query.page_size.unwrap_or(50).clamp(1, 200);
         let mut url = url::Url::parse(&format!(
@@ -5599,8 +5643,9 @@ impl ZhudongClient {
         if is_masked_api_key(&key) {
             return Err("检测到脱敏密钥（含 * 号），请粘贴完整的 sk- API Key".to_string());
         }
-        let bearer = HeaderValue::from_str(&format!("Bearer {key}"))
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| "API Key 包含非法请求头字符".to_string())?;
+        bearer.set_sensitive(true);
         let base = base_url.trim_end_matches('/');
 
         let mut active_secrets = vec![key.as_str()];
@@ -7119,5 +7164,32 @@ mod tests {
         assert_eq!(select_key_ids_by_token_name(&keys, "workbuddy"), vec![1]);
         assert_eq!(select_key_ids_by_token_name(&keys, "buddy"), vec![1, 2]);
         assert!(select_key_ids_by_token_name(&keys, "missing").is_empty());
+    }
+
+    #[test]
+    fn sanitize_upstream_text_redacts_jwt_and_sanitize_payment_url_enforces_https() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let scrubbed = sanitize_upstream_text(&format!("upstream rejected token {jwt}"), &[]);
+        assert!(!scrubbed.contains(jwt));
+        assert!(scrubbed.contains("[REDACTED_JWT]"));
+
+        assert_eq!(
+            sanitize_payment_url(Some("https://pay.zdai.xyz/order/123".to_string())).as_deref(),
+            Some("https://pay.zdai.xyz/order/123")
+        );
+        for bad in [
+            "http://pay.zdai.xyz/order/123",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@pay.zdai.xyz/order/123",
+            "https://pay.zdai.xyz/order\n123",
+            "   ",
+        ] {
+            assert_eq!(
+                sanitize_payment_url(Some(bad.to_string())),
+                None,
+                "must reject unsafe payment url: {bad:?}"
+            );
+        }
     }
 }

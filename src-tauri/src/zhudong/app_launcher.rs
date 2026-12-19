@@ -37,6 +37,7 @@ const DSH_DESKTOP_GITHUB_LATEST_API: &str =
     "https://api.github.com/repos/anywhere-labs/dsh-desktop/releases/latest";
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_INSTALLER_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(25 * 60);
@@ -2552,11 +2553,104 @@ fn parse_kimi_latest_yaml(
     })
 }
 
+/// 严格校验 Claude Desktop 下载地址：仅允许 `https://` 且域名必须为
+/// `storage.googleapis.com`、`claude.ai` / `*.claude.ai` 或 `anthropic.com` / `*.anthropic.com`。
+fn validate_claude_desktop_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Claude Desktop 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Claude Desktop 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Claude Desktop 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("Claude Desktop 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "storage.googleapis.com"
+        || host == "claude.ai"
+        || host.ends_with(".claude.ai")
+        || host == "anthropic.com"
+        || host.ends_with(".anthropic.com");
+    if !allowed {
+        return Err(format!(
+            "拒绝从非官方域名下载 Claude Desktop 安装包: {host}"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// 严格校验 OpenCode 桌面端下载地址：仅允许 `https://` 且域名必须为
+/// GitHub 官方发布域名或 `opencode.ai` / `*.opencode.ai`。
+fn validate_opencode_download_url(raw_url: &str) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("OpenCode 安装包地址无效: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("OpenCode 安装包地址必须使用 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("OpenCode 安装包地址禁止包含凭据".to_string());
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err("OpenCode 安装包地址必须使用受信任的官方域名".to_string());
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+        || host == "opencode.ai"
+        || host.ends_with(".opencode.ai");
+    if !allowed {
+        return Err(format!("拒绝从非官方域名下载 OpenCode 安装包: {host}"));
+    }
+    Ok(parsed)
+}
+
+/// 按应用 ID 统一校验安装包初始地址与每次重定向目标地址，防止开放重定向逃逸官方白名单。
+fn validate_installer_download_url(app_id: &str, raw_url: &str) -> Result<url::Url, String> {
+    match app_id {
+        "workbuddy" => validate_workbuddy_download_url(raw_url),
+        "dsh" => validate_dsh_download_url(raw_url),
+        "dsh-desktop" => validate_dsh_desktop_download_url(raw_url),
+        "codex" => validate_codex_download_url(raw_url),
+        "kimi" => validate_kimi_download_url(raw_url),
+        "claude-desktop" => validate_claude_desktop_download_url(raw_url),
+        "opencode" => validate_opencode_download_url(raw_url),
+        _ => Err(format!("不支持从未知应用下载安装包: {app_id}")),
+    }
+}
+
+async fn read_bounded_utf8_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("{label}体积超过安全上限（{len} 字节）"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("读取{label}失败: {err}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label}体积超过安全上限（>{max_bytes} 字节）"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|err| format!("{label}编码无效: {err}"))
+}
+
 async fn resolve_kimi_installer() -> Result<ResolvedInstallerSpec, String> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let yaml_file = kimi_latest_yaml_filename(os)?;
-    let client = crate::proxy::http_client::get();
+    let client = crate::proxy::http_client::https_only()?;
     let mut last_error = String::new();
 
     for base in KIMI_UPDATE_BASE_URLS {
@@ -2586,10 +2680,12 @@ async fn resolve_kimi_installer() -> Result<ResolvedInstallerSpec, String> {
             }
         };
 
-        let body = match resp.text().await {
+        let body = match read_bounded_utf8_body(resp, MAX_INSTALLER_METADATA_BYTES, "官方更新响应")
+            .await
+        {
             Ok(body) => body,
             Err(err) => {
-                last_error = format!("读取官方更新响应失败: {err}");
+                last_error = err;
                 continue;
             }
         };
@@ -2896,7 +2992,7 @@ async fn resolve_dsh_desktop_installer() -> Result<ResolvedInstallerSpec, String
     }
 
     // 2. 自动回退 GitHub Releases 官方最新稳定版（anywhere-labs/dsh-desktop）
-    let client = crate::proxy::http_client::get();
+    let client = crate::proxy::http_client::https_only()?;
     let resp = client
         .get(DSH_DESKTOP_GITHUB_LATEST_API)
         .timeout(METADATA_TIMEOUT)
@@ -2912,14 +3008,12 @@ async fn resolve_dsh_desktop_installer() -> Result<ResolvedInstallerSpec, String
         .map_err(|err| {
             format!("获取 DSH Desktop 官方安装包地址失败（官网: {last_error}；GitHub: {err}）")
         })?;
-    let body = resp
-        .text()
-        .await
-        .map_err(|err| format!("读取 DSH Desktop 发布清单失败: {err}"))?;
+    let body =
+        read_bounded_utf8_body(resp, MAX_INSTALLER_METADATA_BYTES, "DSH Desktop 发布清单").await?;
     let (mut spec, asset_name, sha256sums_url) = parse_dsh_desktop_github_release(&body, os, arch)?;
 
     if let Some(sums_url) = sha256sums_url {
-        if let Ok(sums_client) = build_installer_download_client(&sums_url) {
+        if let Ok(sums_client) = build_installer_download_client("dsh-desktop", &sums_url) {
             if let Ok(sums_resp) = sums_client
                 .get(&sums_url)
                 .timeout(METADATA_TIMEOUT)
@@ -2928,7 +3022,13 @@ async fn resolve_dsh_desktop_installer() -> Result<ResolvedInstallerSpec, String
                 .await
             {
                 if let Ok(ok_resp) = sums_resp.error_for_status() {
-                    if let Ok(sums_text) = ok_resp.text().await {
+                    if let Ok(sums_text) = read_bounded_utf8_body(
+                        ok_resp,
+                        MAX_INSTALLER_METADATA_BYTES,
+                        "DSH Desktop 校验清单",
+                    )
+                    .await
+                    {
                         spec.expected_sha256 = parse_sha256sums_for_file(&sums_text, &asset_name);
                     }
                 }
@@ -2999,7 +3099,7 @@ fn normalize_optional_sha256(raw: Option<String>) -> Result<Option<String>, Stri
 
 async fn resolve_workbuddy_installer() -> Result<ResolvedInstallerSpec, String> {
     let platform = workbuddy_platform_param(std::env::consts::OS, std::env::consts::ARCH)?;
-    let client = crate::proxy::http_client::get();
+    let client = crate::proxy::http_client::https_only()?;
     let mut last_error = String::new();
 
     for endpoint in WORKBUDDY_UPDATE_ENDPOINTS {
@@ -3029,10 +3129,12 @@ async fn resolve_workbuddy_installer() -> Result<ResolvedInstallerSpec, String> 
             }
         };
 
-        let body = match resp.text().await {
+        let body = match read_bounded_utf8_body(resp, MAX_INSTALLER_METADATA_BYTES, "官方更新响应")
+            .await
+        {
             Ok(body) => body,
             Err(err) => {
-                last_error = format!("读取官方更新响应失败: {err}");
+                last_error = err;
                 continue;
             }
         };
@@ -3235,16 +3337,15 @@ fn resolve_installer_download_dir() -> Result<PathBuf, String> {
     Ok(fallback)
 }
 
-fn build_installer_download_client(url: &str) -> Result<reqwest::Client, String> {
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+fn build_installer_download_client(app_id: &str, url: &str) -> Result<reqwest::Client, String> {
+    validate_installer_download_url(app_id, url)?;
+    let allowed_app_id = app_id.to_string();
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("安装包下载链接重定向次数过多");
         }
-        if attempt.url().scheme() != "https" {
-            return attempt.error("拒绝重定向到非 HTTPS 下载地址");
-        }
-        if !attempt.url().username().is_empty() || attempt.url().password().is_some() {
-            return attempt.error("拒绝包含凭据的重定向下载地址");
+        if let Err(err) = validate_installer_download_url(&allowed_app_id, attempt.url().as_str()) {
+            return attempt.error(err);
         }
         attempt.follow()
     });
@@ -3270,11 +3371,9 @@ async fn stream_download_installer(
     spec: &ResolvedInstallerSpec,
     part_path: &Path,
 ) -> Result<String, String> {
-    if !spec.url.starts_with("https://") {
-        return Err("拒绝从非 HTTPS 链接下载安装包".to_string());
-    }
+    validate_installer_download_url(app_id, &spec.url)?;
 
-    let client = build_installer_download_client(&spec.url)?;
+    let client = build_installer_download_client(app_id, &spec.url)?;
     let mut response = client
         .get(&spec.url)
         .header(ACCEPT_ENCODING, "identity")
@@ -3284,9 +3383,8 @@ async fn stream_download_installer(
         .error_for_status()
         .map_err(|e| format!("下载 {} 安装包返回异常状态: {e}", spec.display_name))?;
 
-    if response.url().scheme() != "https" {
-        return Err("安装包下载链接被重定向到非 HTTPS 协议，已中止".to_string());
-    }
+    validate_installer_download_url(app_id, response.url().as_str())
+        .map_err(|e| format!("安装包下载链接被重定向到未受信任地址，已中止: {e}"))?;
 
     if response
         .headers()
@@ -3599,18 +3697,118 @@ impl Drop for TempFilesCleanupGuard {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_uri(uri: &str) -> Result<&str, String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err("Windows URI 不能为空".to_string());
+    }
+    let allowed_scheme =
+        trimmed.starts_with("ms-windows-store://") || trimmed.starts_with("https://");
+    if !allowed_scheme {
+        return Err("仅允许打开 ms-windows-store:// 或 https:// 链接".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';'
+            )
+    }) {
+        return Err("Windows URI 包含非法字符".to_string());
+    }
+    Ok(trimmed)
+}
+
 #[cfg(target_os = "windows")]
 fn open_windows_uri(uri: &str) {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let _ = Command::new(super::node_runtime::system32_exe("cmd.exe"))
-        .args(["/D", "/C", "start", "", uri])
+    let Ok(valid_uri) = validate_windows_uri(uri) else {
+        log::warn!("[app_launcher] 拒绝打开不安全的 Windows URI");
+        return;
+    };
+
+    if Command::new(windows_root_exe("explorer.exe"))
+        .arg(valid_uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return;
+    }
+
+    let _ = Command::new(windows_powershell_exe())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Process -FilePath $env:ZHUDONG_OPEN_URI",
+        ])
+        .env("ZHUDONG_OPEN_URI", valid_uri)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// 构造无临时 `.ps1` 文件落盘的提权 MSIX 安装脚本并通过 UTF-16LE Base64 编码：
+/// 1. 路径以 UTF-8 Base64 内嵌解码，彻底规避 PowerShell 引号/非 ASCII 代码页解析歧义；
+/// 2. 直接通过 `-EncodedCommand` 传给 `Start-Process -Verb RunAs`，消除 `%TEMP%` 脚本 TOCTOU 提权风险；
+/// 3. `0x80073CF0` 回退拷贝使用不可预测的随机 GUID 文件名而非可预测 `$PID`。
+#[cfg(any(target_os = "windows", test))]
+fn build_elevated_msix_encoded_command(
+    msix_path: &Path,
+    status_path: &Path,
+) -> Result<String, String> {
+    use base64::Engine;
+
+    let msix_str = msix_path.to_string_lossy();
+    let status_str = status_path.to_string_lossy();
+    if msix_str.is_empty() || msix_str.chars().any(char::is_control) {
+        return Err("MSIX 安装包路径包含非法控制字符".to_string());
+    }
+    if status_str.is_empty() || status_str.chars().any(char::is_control) {
+        return Err("MSIX 状态文件路径包含非法控制字符".to_string());
+    }
+
+    let msix_b64 = base64::engine::general_purpose::STANDARD.encode(msix_str.as_bytes());
+    let status_b64 = base64::engine::general_purpose::STANDARD.encode(status_str.as_bytes());
+
+    let script = format!(
+        "\
+$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'\r\n\
+$MsixPath=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{msix_b64}'))\r\n\
+$StatusFile=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{status_b64}'))\r\n\
+try{{\r\n\
+if($MsixPath -like '*Codex*' -or $MsixPath -like '*ChatGPT*'){{\r\n\
+Stop-Service -Name 'CodexSandboxService.OpenAI.Codex' -Force -ErrorAction SilentlyContinue\r\n\
+Get-Process -ErrorAction SilentlyContinue|Where-Object{{$_.Path -and $_.Path -like '*\\WindowsApps\\OpenAI.Codex_*'}}|Stop-Process -Force -ErrorAction SilentlyContinue\r\n\
+}}\r\n\
+Unblock-File -LiteralPath $MsixPath -ErrorAction SilentlyContinue\r\n\
+try{{\r\n\
+Add-AppxPackage -Path $MsixPath -ForceApplicationShutdown -ErrorAction Stop\r\n\
+}}catch{{\r\n\
+if($_.Exception.Message -match '0x80073CF0'){{\r\n\
+$ext=[IO.Path]::GetExtension($MsixPath);if(-not $ext){{$ext='.msix'}}\r\n\
+$tempCopy=Join-Path $env:TEMP ('zhudong-msix-copy-'+[Guid]::NewGuid().ToString('N')+$ext)\r\n\
+try{{Copy-Item -LiteralPath $MsixPath -Destination $tempCopy -Force;Unblock-File -LiteralPath $tempCopy -ErrorAction SilentlyContinue;Add-AppxPackage -Path $tempCopy -ForceApplicationShutdown -ErrorAction Stop}}finally{{Remove-Item -LiteralPath $tempCopy -Force -ErrorAction SilentlyContinue}}\r\n\
+}}else{{throw}}\r\n\
+}}\r\n\
+[IO.File]::WriteAllText($StatusFile,'OK',[Text.UTF8Encoding]::new($false));exit 0\r\n\
+}}catch{{\r\n\
+$msg=$_.Exception.Message\r\n\
+if($_.ErrorDetails -and $_.ErrorDetails.Message){{$msg=\"$msg | $($_.ErrorDetails.Message)\"}}\r\n\
+[IO.File]::WriteAllText($StatusFile,\"ERR:$msg\",[Text.UTF8Encoding]::new($false));exit 1\r\n\
+}}\r\n"
+    );
+
+    Ok(encode_powershell_utf16le_base64(&script))
 }
 
 #[cfg(target_os = "windows")]
@@ -3670,53 +3868,10 @@ async fn install_windows_msix_package(
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let temp_dir = std::env::temp_dir();
-        let script_path = temp_dir.join(format!("zhudong-msix-install-{run_id}.ps1"));
         let status_path = temp_dir.join(format!("zhudong-msix-status-{run_id}.txt"));
-        let _cleanup = TempFilesCleanupGuard(vec![script_path.clone(), status_path.clone()]);
+        let _cleanup = TempFilesCleanupGuard(vec![status_path.clone()]);
 
-        // 纯 ASCII 脚本，避免 Windows PowerShell 5.1 在中文代码页下的编码解析歧义
-        const ELEVATED_SCRIPT: &str = "\
-param([string]$MsixPath, [string]$StatusFile)\r\n\
-$ErrorActionPreference = 'Stop'\r\n\
-$ProgressPreference = 'SilentlyContinue'\r\n\
-try {\r\n\
-  if ($MsixPath -like '*Codex*' -or $MsixPath -like '*ChatGPT*') {\r\n\
-    Stop-Service -Name 'CodexSandboxService.OpenAI.Codex' -Force -ErrorAction SilentlyContinue\r\n\
-    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like '*\\WindowsApps\\OpenAI.Codex_*' } | Stop-Process -Force -ErrorAction SilentlyContinue\r\n\
-  }\r\n\
-  Unblock-File -LiteralPath $MsixPath -ErrorAction SilentlyContinue\r\n\
-  try {\r\n\
-    Add-AppxPackage -Path $MsixPath -ForceApplicationShutdown -ErrorAction Stop\r\n\
-  } catch {\r\n\
-    $firstErr = $_.Exception.Message\r\n\
-    if ($firstErr -match '0x80073CF0') {\r\n\
-      $ext = [System.IO.Path]::GetExtension($MsixPath)\r\n\
-      if (-not $ext) { $ext = '.msix' }\r\n\
-      $tempCopy = Join-Path $env:TEMP ('zhudong-msix-copy-' + $PID + $ext)\r\n\
-      try {\r\n\
-        Copy-Item -LiteralPath $MsixPath -Destination $tempCopy -Force\r\n\
-        Unblock-File -LiteralPath $tempCopy -ErrorAction SilentlyContinue\r\n\
-        Add-AppxPackage -Path $tempCopy -ForceApplicationShutdown -ErrorAction Stop\r\n\
-      } finally {\r\n\
-        Remove-Item -LiteralPath $tempCopy -Force -ErrorAction SilentlyContinue\r\n\
-      }\r\n\
-    } else {\r\n\
-      throw\r\n\
-    }\r\n\
-  }\r\n\
-  [System.IO.File]::WriteAllText($StatusFile, 'OK', [System.Text.UTF8Encoding]::new($false))\r\n\
-  exit 0\r\n\
-} catch {\r\n\
-  $msg = $_.Exception.Message\r\n\
-  if ($_.ErrorDetails -and $_.ErrorDetails.Message) {\r\n\
-    $msg = \"$msg | $($_.ErrorDetails.Message)\"\r\n\
-  }\r\n\
-  [System.IO.File]::WriteAllText($StatusFile, \"ERR:$msg\", [System.Text.UTF8Encoding]::new($false))\r\n\
-  exit 1\r\n\
-}\r\n";
-
-        std::fs::write(&script_path, ELEVATED_SCRIPT.as_bytes())
-            .map_err(|e| format!("写入临时安装脚本失败: {e}"))?;
+        let encoded_elevated = build_elevated_msix_encoded_command(&stage2_path, &status_path)?;
         let _ = std::fs::write(&status_path, b"");
 
         let ps_exe = windows_powershell_exe();
@@ -3724,9 +3879,8 @@ try {\r\n\
 $ErrorActionPreference = 'Stop'\r\n\
 $ProgressPreference = 'SilentlyContinue'\r\n\
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
-$q = { param([string]$s) '\"' + $s.Replace('\"', '\\\"') + '\"' }\r\n\
 try {\r\n\
-  $argList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',(& $q $env:ZHUDONG_SCRIPT_PATH),'-MsixPath',(& $q $env:ZHUDONG_MSIX_PATH),'-StatusFile',(& $q $env:ZHUDONG_STATUS_FILE))\r\n\
+  $argList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand',$env:ZHUDONG_ELEVATED_CMD)\r\n\
   $p = Start-Process -FilePath $env:ZHUDONG_PS_EXE -ArgumentList $argList -Verb RunAs -PassThru -Wait\r\n\
   if ($null -eq $p.ExitCode) { exit 2 } else { exit $p.ExitCode }\r\n\
 } catch {\r\n\
@@ -3746,9 +3900,7 @@ try {\r\n\
             &encoded_launcher,
         ])
         .env("ZHUDONG_PS_EXE", &ps_exe)
-        .env("ZHUDONG_SCRIPT_PATH", &script_path)
-        .env("ZHUDONG_MSIX_PATH", &stage2_path)
-        .env("ZHUDONG_STATUS_FILE", &status_path)
+        .env("ZHUDONG_ELEVATED_CMD", &encoded_elevated)
         .creation_flags(CREATE_NO_WINDOW);
 
         let Some(out) = run_helper_command_with_timeout(cmd, MSIX_STAGE2_TIMEOUT) else {
@@ -3810,9 +3962,14 @@ fn launch_installer_file(installer_path: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    Command::new(super::node_runtime::system32_exe("cmd.exe"))
-        .args(["/D", "/C", "start", ""])
-        .arg(installer_path)
+    Command::new(windows_powershell_exe())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Process -FilePath $env:ZHUDONG_INSTALLER_PATH",
+        ])
+        .env("ZHUDONG_INSTALLER_PATH", installer_path)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -4824,5 +4981,97 @@ files:\n\
             macos_bundle_process_pattern(Path::new("/Applications/DSH NEXT.app")),
             r"/Applications/DSH NEXT\.app/Contents/MacOS/"
         );
+    }
+
+    #[test]
+    fn elevated_msix_encoded_command_embeds_base64_paths_uses_guid_and_rejects_control_chars() {
+        use base64::Engine;
+
+        let msix = Path::new(r"C:\Users\O'Brien ‘张三’\Downloads\Codex-Desktop-x64.msix");
+        let status = Path::new(r"C:\Temp\zhudong-msix-status-abc.txt");
+        let encoded = build_elevated_msix_encoded_command(msix, status).unwrap();
+        assert!(encoded.is_ascii());
+        assert!(
+            encoded.len() < 8000,
+            "encoded command should stay well under Windows command-line limits: {}",
+            encoded.len()
+        );
+
+        let raw_utf16 = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .unwrap();
+        assert_eq!(raw_utf16.len() % 2, 0);
+        let u16s: Vec<u16> = raw_utf16
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let script = String::from_utf16(&u16s).unwrap();
+        assert!(script.contains("[Guid]::NewGuid().ToString('N')"));
+        assert!(!script.contains("+$PID") && !script.contains("+ $PID"));
+        assert!(script.contains("FromBase64String('"));
+        assert!(!script.contains("O'Brien"));
+
+        assert!(
+            build_elevated_msix_encoded_command(Path::new("C:\\bad\npath.msix"), status).is_err()
+        );
+        assert!(
+            build_elevated_msix_encoded_command(msix, Path::new("C:\\bad\0status.txt")).is_err()
+        );
+    }
+
+    #[test]
+    fn installer_download_url_validator_covers_all_apps_and_rejects_untrusted_redirects() {
+        for (app_id, ok_url) in [
+            ("workbuddy", "https://cdn.workbuddy.cn/setup.exe"),
+            ("dsh", "https://download.deepseek.com/desktop/dsh.exe"),
+            ("dsh-desktop", "https://cdn-lfs-cn-1.modelscope.cn/pkg.exe"),
+            (
+                "codex",
+                "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+            ),
+            ("kimi", "https://code.kimi.com/kimi-code/desktop/Kimi.exe"),
+            (
+                "claude-desktop",
+                "https://storage.googleapis.com/osprey/Claude.exe",
+            ),
+            (
+                "opencode",
+                "https://objects.githubusercontent.com/release/opencode.exe",
+            ),
+        ] {
+            assert!(
+                validate_installer_download_url(app_id, ok_url).is_ok(),
+                "{app_id} should accept {ok_url}"
+            );
+            assert!(
+                validate_installer_download_url(app_id, "https://evil.attacker.example/setup.exe")
+                    .is_err(),
+                "{app_id} must reject untrusted redirect host"
+            );
+            assert!(
+                validate_installer_download_url(app_id, "http://download.deepseek.com/setup.exe")
+                    .is_err(),
+                "{app_id} must reject http downgrade"
+            );
+            assert!(
+                validate_installer_download_url(app_id, "https://127.0.0.1/setup.exe").is_err(),
+                "{app_id} must reject loopback IP literal"
+            );
+        }
+        assert!(validate_installer_download_url("unknown-app", "https://github.com/a").is_err());
+
+        assert!(validate_windows_uri("ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS").is_ok());
+        assert!(validate_windows_uri("https://zdai.xyz/client/").is_ok());
+        for bad_uri in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-windows-store://pdp/?ProductId=1&calc.exe",
+            "https://zdai.xyz/?a=1|calc",
+            "https://zdai.xyz/%PATH%",
+            "https://zdai.xyz/\ncalc",
+        ] {
+            assert!(validate_windows_uri(bad_uri).is_err(), "bad_uri={bad_uri}");
+        }
     }
 }

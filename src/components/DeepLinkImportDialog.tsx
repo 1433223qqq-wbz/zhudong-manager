@@ -31,6 +31,8 @@ import {
   riskI18nKey,
 } from "@/utils/deeplinkRisk";
 import { decodeBase64Utf8 } from "@/lib/utils/base64";
+import { redactFrontendLogText } from "@/lib/frontendLogger";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { Switch } from "@/components/ui/switch";
 import { getAppLabel } from "@/config/appConfig";
 import { normalizeIconDataUri } from "@/utils/customIcon";
@@ -135,7 +137,10 @@ export function DeepLinkImportDialog() {
     const showPending = async (pending: PendingDeepLink): Promise<boolean> => {
       if (pending.kind === "error") {
         if (disposed) return false;
-        console.error("Deep link error:", pending);
+        console.error(
+          "Deep link error:",
+          redactFrontendLogText(pending.error || "Unknown deep link error"),
+        );
         toast.error(tRef.current("deeplink.parseError"), {
           description: pending.error,
         });
@@ -150,7 +155,10 @@ export function DeepLinkImportDialog() {
           next = await deeplinkApi.mergeDeeplinkConfig(incoming);
         } catch (error) {
           if (disposed) return false;
-          console.error("Failed to merge config:", error);
+          console.error(
+            "Failed to merge config:",
+            redactFrontendLogText(extractErrorMessage(error)),
+          );
           toast.error(tRef.current("deeplink.configMergeError"), {
             description: error instanceof Error ? error.message : String(error),
           });
@@ -181,7 +189,10 @@ export function DeepLinkImportDialog() {
         // 处理期间若来了新链接，后端编号已变，这次确认不会清掉它，下一轮读取会显示它
         await deeplinkApi.ackPendingDeeplink(entry.id);
       } catch (error) {
-        console.error("Failed to process pending deep link:", error);
+        console.error(
+          "Failed to process pending deep link:",
+          redactFrontendLogText(extractErrorMessage(error)),
+        );
       }
     };
 
@@ -335,7 +346,10 @@ export function DeepLinkImportDialog() {
         setLinkIcon(undefined);
       }
     } catch (error) {
-      console.error("Failed to import from deep link:", error);
+      console.error(
+        "Failed to import from deep link:",
+        redactFrontendLogText(extractErrorMessage(error)),
+      );
       toast.error(t("deeplink.importError"), {
         description: error instanceof Error ? error.message : String(error),
       });

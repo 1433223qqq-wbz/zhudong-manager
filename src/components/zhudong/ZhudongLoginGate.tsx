@@ -409,6 +409,14 @@ export function ZhudongLoginGate({
       onOpenChange(false);
     } catch (error) {
       const parsed = applyRateLimitCooldown(error);
+      if (
+        parsed.code === "SESSION_BINDING_MISMATCH" ||
+        parsed.code === "TEMP_TOKEN_EXPIRED" ||
+        parsed.code === "UNAUTHORIZED"
+      ) {
+        setTwoFactorState(null);
+        setTotpCode("");
+      }
       toast.error("两步验证失败", {
         description: parsed.message || extractErrorMessage(error) || undefined,
       });
@@ -696,6 +704,10 @@ export function ZhudongLoginGate({
                         if (isAuthSubmitting) return;
                         setTab(item.id);
                         setAuthNotice(null);
+                        if (item.id !== "password") {
+                          setTwoFactorState(null);
+                          setTotpCode("");
+                        }
                       }}
                       className={cn(
                         "flex items-center justify-center gap-1 rounded-[7px] px-2 py-2 text-[12.5px] font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50",

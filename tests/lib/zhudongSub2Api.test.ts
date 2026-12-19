@@ -193,6 +193,17 @@ describe("parseZhudongError", () => {
       retryAfterSeconds: null,
       raw: "普通网络错误",
     });
+
+    expect(
+      parseZhudongError({
+        message: "[INSUFFICIENT_BALANCE] 账户余额不足 (HTTP 400)",
+      }),
+    ).toEqual({
+      code: "INSUFFICIENT_BALANCE",
+      message: "账户余额不足 (HTTP 400)",
+      retryAfterSeconds: null,
+      raw: "[INSUFFICIENT_BALANCE] 账户余额不足 (HTTP 400)",
+    });
   });
 });
 

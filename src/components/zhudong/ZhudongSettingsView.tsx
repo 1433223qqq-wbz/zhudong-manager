@@ -40,6 +40,7 @@ import {
 } from "@/hooks/useZhudong";
 import {
   buildZhudongSiteUrl,
+  resolveZhudongExternalUrl,
   ZHUDONG_DOCS_URL,
   ZHUDONG_QQ_GROUP,
   ZHUDONG_SITE_HOST,
@@ -89,7 +90,7 @@ interface ZhudongSettingsViewProps {
   onSwitchToExpert: () => void;
 }
 
-const DEFAULT_APP_VERSION = "0.2.0";
+const DEFAULT_APP_VERSION = "0.2.2";
 const UPSTREAM_GITHUB_URL = "https://github.com/farion1231/cc-switch";
 
 let cachedZhudongVersion: string | null = null;
@@ -306,10 +307,11 @@ export function ZhudongSettingsView({
       return ZHUDONG_SITE_HOST;
     }
   })();
-  const docsUrl =
-    siteStatus?.status?.publicSettings?.docUrl?.trim() ||
-    siteStatus?.status?.docsLink?.trim() ||
-    ZHUDONG_DOCS_URL;
+  const docsUrl = resolveZhudongExternalUrl(
+    siteStatus?.status?.publicSettings?.docUrl || siteStatus?.status?.docsLink,
+    activeBaseUrl,
+    ZHUDONG_DOCS_URL,
+  );
   const qqGroup = siteStatus?.status?.qqGroup?.trim() || ZHUDONG_QQ_GROUP;
   const profileUrl = buildZhudongSiteUrl(
     activeBaseUrl,

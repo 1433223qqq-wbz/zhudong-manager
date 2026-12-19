@@ -11,6 +11,7 @@ import {
   createCollapsedMarkdownPreview,
   hasHighlightableMarkdownMatch,
   MARKDOWN_PARSE_LIMIT,
+  openSessionLink,
   SessionMarkdown,
   SessionPlainText,
 } from "@/components/sessions/reader/SessionMarkdown";
@@ -712,6 +713,30 @@ describe("SessionMarkdown", () => {
       } finally {
         parseSpy.mockRestore();
       }
+    });
+    it("blocks malformed or non-allowlisted link schemes in markdown and openSessionLink", async () => {
+      renderMarkdown(
+        "[bad1](https:javascript:alert(1)) [bad2](data:text/html,hi) [ok](https://example.com)",
+      );
+
+      expect(screen.queryByRole("link", { name: "bad1" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "bad2" })).toBeNull();
+      expect(screen.getByRole("link", { name: "ok" })).toHaveAttribute(
+        "href",
+        "https://example.com",
+      );
+
+      await expect(openSessionLink("javascript:alert(1)")).rejects.toThrow();
+      await expect(
+        openSessionLink("https:javascript:alert(1)"),
+      ).rejects.toThrow();
+      await expect(openSessionLink("file:///etc/passwd")).rejects.toThrow();
+      expect(invokeMock).not.toHaveBeenCalled();
+
+      await openSessionLink("https://example.com/docs");
+      expect(invokeMock).toHaveBeenCalledWith("open_external", {
+        url: "https://example.com/docs",
+      });
     });
   });
 });

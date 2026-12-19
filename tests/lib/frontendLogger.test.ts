@@ -324,4 +324,77 @@ describe("frontendLogger", () => {
     target.dispatchEvent(errorEvent);
     expect(writeErrorLog).toHaveBeenCalledTimes(2);
   });
+
+  it("redacts Sub2API uak_ keys, 2FA/captcha secrets, verification payloads, and proxy URL credentials", () => {
+    const text = redactFrontendLogText(
+      "failed with uak_live_personal_secret_987654\n" +
+        "X-Zhudong-Captcha-Pass: pass-secret-123\n" +
+        "X-Goog-Api-Key: goog-secret-456\n" +
+        "socks5://proxyuser:proxypass@127.0.0.1:1080\n" +
+        "wss://wsuser:wspass@relay.example/ws\n" +
+        '{"totpCode":"654321","tempToken":"tmp-abc-123","totpEnabled":true}',
+    );
+    expect(text).not.toContain("uak_live_personal_secret_987654");
+    expect(text).not.toContain("pass-secret-123");
+    expect(text).not.toContain("goog-secret-456");
+    expect(text).not.toContain("proxyuser:proxypass");
+    expect(text).not.toContain("wsuser:wspass");
+    expect(text).not.toContain("654321");
+    expect(text).not.toContain("tmp-abc-123");
+    expect(text).toContain('"totpEnabled":true');
+
+    reportFrontendError("unhandledrejection", {
+      personalApiKey: "uak_obj_secret_123456",
+      tempToken: "tmp_token_xyz",
+      totpCode: "123456",
+      verification: { password: "my-login-pass", totpCode: "654321" },
+      publicSettings: { totpEnabled: true },
+    });
+    const [message] = writeErrorLog.mock.calls[0];
+    expect(message).not.toContain("uak_obj_secret_123456");
+    expect(message).not.toContain("tmp_token_xyz");
+    expect(message).not.toContain("123456");
+    expect(message).not.toContain("my-login-pass");
+    expect(message).not.toContain("654321");
+    expect(message).toContain('"verification":"[REDACTED]"');
+    expect(message).toContain('"totpEnabled":true');
+  });
+
+  it("redacts compound password/secret/token keys in both plain text and structured errors", () => {
+    const text = redactFrontendLogText(
+      'current_password="cur-pass-1" currentPassword="cur-pass-2" ' +
+        "new_password=new-pass-3 old_password=old-pass-4 " +
+        'client_secret="cli-sec-5" verifySecret="ver-sec-6" ' +
+        "session_token=ses-tok-7 id_token=id-tok-8 totp=112233",
+    );
+    for (const leaked of [
+      "cur-pass-1",
+      "cur-pass-2",
+      "new-pass-3",
+      "old-pass-4",
+      "cli-sec-5",
+      "ver-sec-6",
+      "ses-tok-7",
+      "id-tok-8",
+      "112233",
+    ]) {
+      expect(text).not.toContain(leaked);
+    }
+
+    reportFrontendError("unhandledrejection", {
+      currentPassword: "cur-obj-password",
+      newPassword: "new-obj-password",
+      verifySecret: "verify-obj-secret",
+      currentPasswords: ["arr-pass-1"],
+      monkey: ["keep-monkey"],
+      totpEnabled: true,
+    });
+    const [message] = writeErrorLog.mock.calls[0];
+    expect(message).not.toContain("cur-obj-password");
+    expect(message).not.toContain("new-obj-password");
+    expect(message).not.toContain("verify-obj-secret");
+    expect(message).not.toContain("arr-pass-1");
+    expect(message).toContain("keep-monkey");
+    expect(message).toContain('"totpEnabled":true');
+  });
 });

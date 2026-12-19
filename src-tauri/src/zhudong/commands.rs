@@ -1,6 +1,7 @@
 //! 诛冬AI管家 Sub2API v2.4.63-zhudong 全量 Tauri IPC 命令入口。
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use tauri::{AppHandle, Emitter, State};
 
@@ -8,7 +9,7 @@ use crate::store::AppState;
 
 use super::auth::{
     login_with_2fa, login_with_api_key, login_with_password, login_with_personal_api_key, logout,
-    refresh_profile, with_account_auth, with_jwt_auth,
+    refresh_profile, with_account_auth, with_account_auth_ctx, with_jwt_auth,
 };
 use super::bridge::{
     deactivate_provider, get_apps_sync_status, inject_provider, migrate_legacy_domain_providers,
@@ -458,34 +459,42 @@ pub async fn zhudong_list_tokens(
         });
     }
 
-    let mut list = with_account_auth(&app, zhudong.inner(), move |base_url, auth| {
-        let search = search.clone();
-        let status = status.clone();
-        async move {
-            ZhudongClient::list_keys(
-                &base_url,
-                &auth,
-                req_page,
-                req_size,
-                search.as_deref(),
-                status.as_deref(),
-                group_id,
-            )
-            .await
-        }
-    })
-    .await?;
+    let (mut list, base_for_vault, expected_gen) =
+        with_account_auth_ctx(&app, zhudong.inner(), move |base_url, auth| {
+            let search = search.clone();
+            let status = status.clone();
+            async move {
+                ZhudongClient::list_keys(
+                    &base_url,
+                    &auth,
+                    req_page,
+                    req_size,
+                    search.as_deref(),
+                    status.as_deref(),
+                    group_id,
+                )
+                .await
+            }
+        })
+        .await?;
 
-    // 叠加本地加密明文库（绝不调用已废弃的 POST /api/token/batch/keys）
+    // 叠加本地加密明文库（绝不调用已废弃的 POST /api/token/batch/keys），
+    // 并校验 session_generation 防止登出/切换账号竞态把旧账号列表与新账号本地密钥库混拼。
     let store_vault = zhudong.store.clone();
-    let base_for_vault = snapshot.base_url.clone();
+    let session_gen_arc = zhudong.session_generation.clone();
     let local_map = tauri::async_runtime::spawn_blocking(move || {
-        store_vault
-            .get_local_api_key_secrets_map(&base_for_vault)
-            .unwrap_or_default()
+        if session_gen_arc.load(Ordering::SeqCst) != expected_gen {
+            return None;
+        }
+        Some(
+            store_vault
+                .get_local_api_key_secrets_map(&base_for_vault)
+                .unwrap_or_default(),
+        )
     })
     .await
-    .unwrap_or_default();
+    .map_err(|e| format!("读取本地密钥库任务失败: {e}"))?
+    .ok_or_else(|| "登录状态已变更，请重试".to_string())?;
 
     for item in &mut list.items {
         if let Some(plain) = local_map.get(&item.id) {
@@ -517,41 +526,55 @@ pub async fn zhudong_create_token(
     zhudong: State<'_, ZhudongState>,
     input: ZhudongCreateTokenInput,
 ) -> Result<ZhudongToken, String> {
-    let base_url_for_vault = resolve_target_base_url(zhudong.inner(), None).await?;
-    let token = with_account_auth(&app, zhudong.inner(), move |base_url, auth| {
-        let input = input.clone();
-        async move {
-            let (avail_res, meta_res) = tokio::join!(
-                ZhudongClient::list_available_groups(&base_url, &auth),
-                ZhudongClient::get_status_meta(&base_url, None),
-            );
-            let groups = avail_res.map(|(g, _)| g).unwrap_or_default();
-            let meta = meta_res.ok();
-            let mut group_name_map: HashMap<i64, String> = HashMap::new();
-            if let Some(ref m) = meta {
-                for gm in &m.groups_meta {
-                    if gm.group_id > 0 && !gm.name.trim().is_empty() {
-                        group_name_map.insert(gm.group_id, gm.name.clone());
+    let (token, base_url_for_vault, expected_gen) =
+        with_account_auth_ctx(&app, zhudong.inner(), move |base_url, auth| {
+            let input = input.clone();
+            async move {
+                let (avail_res, meta_res) = tokio::join!(
+                    ZhudongClient::list_available_groups(&base_url, &auth),
+                    ZhudongClient::get_status_meta(&base_url, None),
+                );
+                let groups = avail_res.map(|(g, _)| g).unwrap_or_default();
+                let meta = meta_res.ok();
+                let mut group_name_map: HashMap<i64, String> = HashMap::new();
+                if let Some(ref m) = meta {
+                    for gm in &m.groups_meta {
+                        if gm.group_id > 0 && !gm.name.trim().is_empty() {
+                            group_name_map.insert(gm.group_id, gm.name.clone());
+                        }
                     }
                 }
-            }
-            for g in &groups {
-                if g.id > 0 && !g.name.trim().is_empty() {
-                    group_name_map.insert(g.id, g.name.clone());
+                for g in &groups {
+                    if g.id > 0 && !g.name.trim().is_empty() {
+                        group_name_map.insert(g.id, g.name.clone());
+                    }
                 }
-            }
-            let resolved_group_id = resolve_create_token_group_id(&input, &groups, meta.as_ref())?;
-            ZhudongClient::create_key(&base_url, &auth, &input, resolved_group_id, &group_name_map)
+                let resolved_group_id =
+                    resolve_create_token_group_id(&input, &groups, meta.as_ref())?;
+                ZhudongClient::create_key(
+                    &base_url,
+                    &auth,
+                    &input,
+                    resolved_group_id,
+                    &group_name_map,
+                )
                 .await
-        }
-    })
-    .await?;
+            }
+        })
+        .await?;
 
     if token.id > 0 && token.has_plaintext && !token.key.trim().is_empty() {
         let store = zhudong.store.clone();
+        let session_gen_arc = zhudong.session_generation.clone();
         let save_key = token.key.clone();
         let tid = token.id;
         if let Err(err) = tauri::async_runtime::spawn_blocking(move || {
+            if session_gen_arc.load(Ordering::SeqCst) != expected_gen {
+                log::warn!(
+                    "[ZhudongCommands] 会话已切换，跳过将新建密钥 id={tid} 写入当前本地密钥库"
+                );
+                return Ok(());
+            }
             store.save_local_api_key_secret(&base_url_for_vault, tid, &save_key)
         })
         .await
@@ -572,22 +595,29 @@ pub async fn zhudong_update_token(
     zhudong: State<'_, ZhudongState>,
     input: ZhudongUpdateTokenInput,
 ) -> Result<ZhudongToken, String> {
-    let base_url_for_vault = resolve_target_base_url(zhudong.inner(), None).await?;
-    let mut token = with_account_auth(&app, zhudong.inner(), move |base_url, auth| {
-        let input = input.clone();
-        async move {
-            let group_name_map = ZhudongClient::fetch_group_name_map(&base_url, &auth).await;
-            ZhudongClient::update_key(&base_url, &auth, &input, &group_name_map).await
-        }
-    })
-    .await?;
+    let (mut token, base_url_for_vault, expected_gen) =
+        with_account_auth_ctx(&app, zhudong.inner(), move |base_url, auth| {
+            let input = input.clone();
+            async move {
+                let group_name_map = ZhudongClient::fetch_group_name_map(&base_url, &auth).await;
+                ZhudongClient::update_key(&base_url, &auth, &input, &group_name_map).await
+            }
+        })
+        .await?;
 
     if token.id > 0 && token.has_plaintext && !token.key.trim().is_empty() {
         let store = zhudong.store.clone();
+        let session_gen_arc = zhudong.session_generation.clone();
         let save_key = token.key.clone();
         let tid = token.id;
         let base_save = base_url_for_vault.clone();
         if let Err(err) = tauri::async_runtime::spawn_blocking(move || {
+            if session_gen_arc.load(Ordering::SeqCst) != expected_gen {
+                log::warn!(
+                    "[ZhudongCommands] 会话已切换，跳过将轮换密钥 id={tid} 写入当前本地密钥库"
+                );
+                return Ok(());
+            }
             store.save_local_api_key_secret(&base_save, tid, &save_key)
         })
         .await
@@ -597,10 +627,14 @@ pub async fn zhudong_update_token(
             log::warn!("[ZhudongCommands] 轮换密钥写入本地加密库失败 (id={tid}): {err}");
         }
     } else if token.id > 0 {
-        // 普通编辑（非轮换）时保留已有本地明文状态
+        // 普通编辑（非轮换）时保留已有本地明文状态（需会话代际未变更）
         let store = zhudong.store.clone();
+        let session_gen_arc = zhudong.session_generation.clone();
         let tid = token.id;
         if let Ok(Ok(Some(plain))) = tauri::async_runtime::spawn_blocking(move || {
+            if session_gen_arc.load(Ordering::SeqCst) != expected_gen {
+                return Ok(None);
+            }
             store.get_local_api_key_secret(&base_url_for_vault, tid)
         })
         .await
@@ -621,15 +655,18 @@ pub async fn zhudong_delete_token(
     zhudong: State<'_, ZhudongState>,
     id: i64,
 ) -> Result<bool, String> {
-    let base_url_for_vault = resolve_target_base_url(zhudong.inner(), None).await?;
-    let deleted = with_account_auth(&app, zhudong.inner(), move |base_url, auth| async move {
-        ZhudongClient::delete_key(&base_url, &auth, id).await
-    })
-    .await?;
+    let (deleted, base_url_for_vault, expected_gen) =
+        with_account_auth_ctx(&app, zhudong.inner(), move |base_url, auth| async move {
+            ZhudongClient::delete_key(&base_url, &auth, id).await
+        })
+        .await?;
     if deleted {
         let store = zhudong.store.clone();
+        let session_gen_arc = zhudong.session_generation.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            let _ = store.delete_local_api_key_secret(&base_url_for_vault, id);
+            if session_gen_arc.load(Ordering::SeqCst) == expected_gen {
+                let _ = store.delete_local_api_key_secret(&base_url_for_vault, id);
+            }
         })
         .await;
     }
@@ -650,15 +687,21 @@ pub async fn zhudong_save_local_token_secret(
     if is_masked_api_key(&normalized) {
         return Err("检测到打码脱敏密钥，请粘贴完整的明文 sk- API Key".to_string());
     }
+    let expected_gen = zhudong.current_session_generation();
     let base_url = resolve_target_base_url(zhudong.inner(), None).await?;
     let store = zhudong.store.clone();
+    let session_gen_arc = zhudong.session_generation.clone();
     let save_key = normalized.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        store.save_local_api_key_secret(&base_url, id, &save_key)
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if session_gen_arc.load(Ordering::SeqCst) != expected_gen {
+            return Err("登录状态已变更，请重试".to_string());
+        }
+        store
+            .save_local_api_key_secret(&base_url, id, &save_key)
+            .map_err(|e| format!("保存本地密钥失败: {e}"))
     })
     .await
-    .map_err(|e| format!("保存本地密钥任务失败: {e}"))?
-    .map_err(|e| format!("保存本地密钥失败: {e}"))?;
+    .map_err(|e| format!("保存本地密钥任务失败: {e}"))??;
 
     Ok(ZhudongLocalSecretResult {
         id,

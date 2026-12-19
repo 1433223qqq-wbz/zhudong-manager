@@ -240,3 +240,16 @@ it("shows the effective Copilot credential and ordered model IDs after overrides
     model: "two, one",
   });
 });
+
+it("masks standalone sk- and uak_ tokens in plain-text config previews", () => {
+  const plainConfig =
+    "note: test with sk-live-secret-token-123 and uak_personal_secret_987";
+  const preview = parseDeepLinkConfigPreview({
+    app: "opencode",
+    config: encodeBase64(plainConfig),
+    configFormat: "yaml",
+  });
+  expect(preview?.type).toBe("generic");
+  expect(preview?.rawPreview).not.toContain("sk-live-secret-token-123");
+  expect(preview?.rawPreview).not.toContain("uak_personal_secret_987");
+});

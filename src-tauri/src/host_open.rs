@@ -16,32 +16,79 @@
 //! 所以 AppImage 内自己起宿主 xdg-open，清理后的环境只交给子进程，主进程照旧
 //! 用挂载点里的库。deb / rpm、macOS、Windows 没有这层污染，仍然交给插件。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
+/// 严格校验要交给系统浏览器打开的 URL：
+/// 仅允许 `http:` / `https:` / `mailto:` 协议，拒绝控制字符及非法目标。
+pub(crate) fn validate_open_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("链接不能为空".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("链接包含非法控制字符".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("无效的链接格式: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if parsed.host().is_none() {
+                return Err("HTTP(S) 链接缺少有效主机名".to_string());
+            }
+        }
+        "mailto" => {}
+        scheme => {
+            return Err(format!(
+                "拒绝打开非受信任协议的链接: {scheme}（仅允许 http / https / mailto）"
+            ));
+        }
+    }
+    Ok(trimmed)
+}
+
+/// 校验并规范化交给系统文件管理器打开的本地路径：
+/// 拒绝空路径和控制字符；对以 `-` 开头的相对路径补 `./` 前缀，避免被 `xdg-open` 误解析为参数选项。
+pub(crate) fn validate_open_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("目录路径不能为空".to_string());
+    }
+    let lossy = path.to_string_lossy();
+    if lossy.chars().any(char::is_control) {
+        return Err("目录路径包含非法控制字符".to_string());
+    }
+    if path.is_relative() && lossy.starts_with('-') {
+        return Ok(Path::new(".").join(path));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// 用系统浏览器打开 `http:` / `https:` / `mailto:` 链接。
 pub fn open_url(app: &AppHandle, url: &str) -> Result<(), String> {
+    let valid_url = validate_open_url(url)?;
+
     #[cfg(target_os = "linux")]
     if let Some(root) = appimage::mount_root() {
-        return appimage::open_with_host_launcher(std::ffi::OsStr::new(url), &root);
+        return appimage::open_with_host_launcher(std::ffi::OsStr::new(valid_url), &root);
     }
 
     app.opener()
-        .open_url(url, None::<String>)
+        .open_url(valid_url, None::<String>)
         .map_err(|e| e.to_string())
 }
 
 /// 用系统文件管理器打开目录（调用方负责保证目录已存在）。
 pub fn open_path(app: &AppHandle, path: &Path) -> Result<(), String> {
+    let valid_path = validate_open_path(path)?;
+
     #[cfg(target_os = "linux")]
     if let Some(root) = appimage::mount_root() {
-        return appimage::open_with_host_launcher(path.as_os_str(), &root);
+        return appimage::open_with_host_launcher(valid_path.as_os_str(), &root);
     }
 
     app.opener()
-        .open_path(path.to_string_lossy().to_string(), None::<String>)
+        .open_path(valid_path.to_string_lossy().to_string(), None::<String>)
         .map_err(|e| e.to_string())
 }
 
@@ -427,5 +474,47 @@ mod appimage {
             assert_eq!(env_of(&cmd, "GDK_BACKEND"), Some(None));
             assert_eq!(env_of(&cmd, "GTK_THEME"), Some(None));
         }
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn validate_open_url_allows_safe_schemes_and_blocks_dangerous_ones() {
+        for ok in [
+            "https://zdai.xyz/client/",
+            "http://127.0.0.1:9119/chat",
+            "mailto:support@zdai.xyz",
+        ] {
+            assert!(validate_open_url(ok).is_ok(), "should allow: {ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-msdt:/id PCWDiagnostic",
+            "https://zdai.xyz/\nX-Inject: 1",
+            "http://",
+        ] {
+            assert!(validate_open_url(bad).is_err(), "must reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn validate_open_path_rejects_control_chars_and_prefixes_leading_dash() {
+        assert!(validate_open_path(Path::new("")).is_err());
+        assert!(validate_open_path(Path::new("bad\npath")).is_err());
+        assert_eq!(
+            validate_open_path(Path::new("-leading-dash")).unwrap(),
+            PathBuf::from(".").join("-leading-dash")
+        );
+        assert_eq!(
+            validate_open_path(Path::new("/tmp/safe")).unwrap(),
+            PathBuf::from("/tmp/safe")
+        );
     }
 }

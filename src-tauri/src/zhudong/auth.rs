@@ -329,15 +329,13 @@ async fn maybe_mark_legacy_pat_deprecated(
     }
 }
 
-/// 统一执行需要管理面账号鉴权的 Sub2API 接口调用：
-/// - `password_jwt` 临期自动预续期，遇管理面 401 触发一次单飞强制刷新并无感重试；
-/// - 响应头携带 `X-Zhudong-Legacy-PAT-Deprecated: true` 时自动打标并广播前端升级横幅；
-/// - `personal_api_key` (`uak_`) 与 `legacy_pat` 透传执行，不走刷新流程。
-pub async fn with_account_auth<T, F, Fut>(
+/// 与 [`with_account_auth`] 相同，但额外返回本次请求对应的 `(base_url, session_generation)`，
+/// 供调用方在请求返回后执行本地加密密钥库读写前核验会话代际，防止跨账号竞态串库。
+pub async fn with_account_auth_ctx<T, F, Fut>(
     app: &AppHandle,
     state: &ZhudongState,
     mut op: F,
-) -> Result<T, String>
+) -> Result<(T, String, u64), String>
 where
     F: FnMut(String, ZhudongAuth) -> Fut,
     Fut: Future<Output = Result<(T, bool), String>>,
@@ -346,7 +344,7 @@ where
     match op(base_url.clone(), auth.clone()).await {
         Ok((val, deprecated)) => {
             maybe_mark_legacy_pat_deprecated(app, state, session_gen, deprecated).await;
-            Ok(val)
+            Ok((val, base_url, session_gen))
         }
         Err(err) if auth.is_jwt() && is_unauthorized_error(&err) => {
             let refreshed_auth = ensure_jwt_auth(
@@ -359,12 +357,30 @@ where
                 None,
             )
             .await?;
-            let (val, deprecated) = op(base_url, refreshed_auth).await?;
+            let (val, deprecated) = op(base_url.clone(), refreshed_auth).await?;
             maybe_mark_legacy_pat_deprecated(app, state, session_gen, deprecated).await;
-            Ok(val)
+            Ok((val, base_url, session_gen))
         }
         Err(err) => Err(err),
     }
+}
+
+/// 统一执行需要管理面账号鉴权的 Sub2API 接口调用：
+/// - `password_jwt` 临期自动预续期，遇管理面 401 触发一次单飞强制刷新并无感重试；
+/// - 响应头携带 `X-Zhudong-Legacy-PAT-Deprecated: true` 时自动打标并广播前端升级横幅；
+/// - `personal_api_key` (`uak_`) 与 `legacy_pat` 透传执行，不走刷新流程。
+pub async fn with_account_auth<T, F, Fut>(
+    app: &AppHandle,
+    state: &ZhudongState,
+    op: F,
+) -> Result<T, String>
+where
+    F: FnMut(String, ZhudongAuth) -> Fut,
+    Fut: Future<Output = Result<(T, bool), String>>,
+{
+    with_account_auth_ctx(app, state, op)
+        .await
+        .map(|(val, _, _)| val)
 }
 
 /// 仅允许 `password_jwt` 账密登录态调用的敏感接口（卡密兑换、余额直购、易支付下单、管理个人接口密钥）。

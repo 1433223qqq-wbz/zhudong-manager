@@ -46,6 +46,8 @@ import {
 } from "@/lib/api/zhudong";
 import {
   buildZhudongSiteUrl,
+  isSafeQrImageSource,
+  isSafeZhudongPaymentUrl,
   ZHUDONG_QQ_GROUP,
   ZHUDONG_SITE_ORIGIN,
   ZHUDONG_SITE_PATHS,
@@ -199,10 +201,7 @@ function getPaymentMethodLabel(type: string, name?: string): string {
 }
 
 function isRenderableQrImage(qrCode: string | null | undefined): boolean {
-  if (!qrCode) return false;
-  const trimmed = qrCode.trim();
-  if (trimmed.startsWith("data:image/")) return true;
-  return /^https?:\/\/.*\.(png|jpg|jpeg|svg|webp)(\?.*)?$/i.test(trimmed);
+  return isSafeQrImageSource(qrCode);
 }
 
 function formatBalancePayError(error: unknown): {
@@ -260,12 +259,35 @@ function formatBalancePayError(error: unknown): {
           "个人接口密钥（uak_）无法执行余额扣款与购买操作，请切换为账密登录后再试。",
         requiresJwt: true,
       };
+    case "UNAUTHORIZED":
+    case "TOKEN_REVOKED":
+    case "SESSION_BINDING_MISMATCH":
+      return {
+        title: "登录状态已失效",
+        description:
+          parsed.message ||
+          "登录会话已过期或被重置，请重新使用账密登录后再试。",
+        requiresJwt: true,
+      };
+    case "INSUFFICIENT_BALANCE":
     case "INSUFFICIENT_QUOTA":
       return {
         title: "账户余额不足",
         description:
           parsed.message ||
           "可用余额不足以购买此套餐，请先在线充值或核销卡密。",
+      };
+    case "RATE_LIMITED":
+      return {
+        title: "操作过于频繁",
+        description:
+          parsed.message || "请求触发服务端限流保护，请稍候数秒再试。",
+      };
+    case "UPSTREAM_ERROR":
+      return {
+        title: "服务网关临时波动",
+        description:
+          parsed.message || "上游服务暂时不可用，未扣款前请稍后重试。",
       };
     default:
       return {
@@ -447,6 +469,13 @@ export function WalletAndBillingView({
     session?.user?.id,
     session?.quickApiKeyMasked,
   ]);
+
+  // Refresh reference clock whenever boosts data changes so newly purchased boosts show accurate countdown immediately
+  useEffect(() => {
+    if (boostsQuery.data) {
+      setNowMs(Date.now());
+    }
+  }, [boostsQuery.data]);
 
   // Tick every second while active boost cards exist so countdown updates live
   const hasActiveBoosts = Boolean(
@@ -688,6 +717,16 @@ export function WalletAndBillingView({
     }
   };
 
+  const handleOpenPaymentUrl = async (payUrl: string) => {
+    if (!isSafeZhudongPaymentUrl(payUrl)) {
+      toast.error("支付链接安全校验未通过", {
+        description: "仅允许打开 HTTPS 协议的安全支付页面。",
+      });
+      return;
+    }
+    await handleOpenExternal(payUrl);
+  };
+
   const handleRefresh = async () => {
     try {
       await refreshMutation.mutateAsync();
@@ -735,9 +774,11 @@ export function WalletAndBillingView({
       return;
     }
     const targetPlan = confirmPlan;
+    const runId = probeRunIdRef.current;
     balancePayingRef.current = true;
     try {
       const result = await balancePayMutation.mutateAsync(targetPlan.id);
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       toast.success(
         result.isBoost
           ? `已成功购买并发加速卡「${result.planName || targetPlan.name}」`
@@ -749,6 +790,7 @@ export function WalletAndBillingView({
       setConfirmPlan(null);
       void refreshMutation.mutateAsync().catch(() => undefined);
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       const mapped = formatBalancePayError(error);
       toast.error(mapped.title, {
         description: mapped.description,
@@ -788,6 +830,7 @@ export function WalletAndBillingView({
     const paymentType =
       selectedPaymentType || enabledPaymentMethods[0]?.type || "alipay";
 
+    const runId = probeRunIdRef.current;
     creatingOrderRef.current = true;
     try {
       const order = await createOrderMutation.mutateAsync({
@@ -796,18 +839,26 @@ export function WalletAndBillingView({
         paymentType,
         isMobile: false,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       setOrderPollTimedOut(false);
       setActiveOrderTitle(`账户余额充值 ${formatCny(order.amount, 2)}`);
       setActiveOrder(order);
       if (order.payUrl && !order.qrCode) {
-        void handleOpenExternal(order.payUrl);
+        void handleOpenPaymentUrl(order.payUrl);
       }
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       const parsed = parseZhudongError(error);
-      if (parsed.code === "PERSONAL_API_KEY_FORBIDDEN") {
-        toast.warning("发起支付订单需使用账密登录（JWT）", {
-          description: "个人接口密钥（uak_）不支持创建支付订单。",
+      if (
+        parsed.code === "PERSONAL_API_KEY_FORBIDDEN" ||
+        parsed.code === "UNAUTHORIZED" ||
+        parsed.code === "TOKEN_REVOKED" ||
+        parsed.code === "SESSION_BINDING_MISMATCH"
+      ) {
+        toast.warning("发起支付订单需使用有效的账密登录（JWT）", {
+          description:
+            parsed.message ||
+            "个人接口密钥（uak_）或过期会话不支持创建支付订单。",
         });
         onOpenLogin();
       } else {
@@ -830,6 +881,7 @@ export function WalletAndBillingView({
     }
     const paymentType =
       selectedPaymentType || enabledPaymentMethods[0]?.type || "alipay";
+    const runId = probeRunIdRef.current;
     creatingOrderRef.current = true;
     try {
       const order = await createOrderMutation.mutateAsync({
@@ -838,14 +890,15 @@ export function WalletAndBillingView({
         paymentType,
         isMobile: false,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       setOrderPollTimedOut(false);
       setActiveOrderTitle(`购买「${plan.name}」`);
       setActiveOrder(order);
       if (order.payUrl && !order.qrCode) {
-        void handleOpenExternal(order.payUrl);
+        void handleOpenPaymentUrl(order.payUrl);
       }
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       const parsed = parseZhudongError(error);
       toast.error("创建套餐支付订单失败", {
         description: parsed.message || extractErrorMessage(error) || undefined,
@@ -857,12 +910,16 @@ export function WalletAndBillingView({
 
   const handleManualVerifyOrder = async () => {
     if (!activeOrder || verifyOrderMutation.isPending) return;
+    const runId = probeRunIdRef.current;
+    const targetOrderId = activeOrder.orderId;
     try {
       const latest = await verifyOrderMutation.mutateAsync(
         activeOrder.outTradeNo,
       );
-      if (!mountedRef.current) return;
-      setActiveOrder(latest);
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
+      setActiveOrder((current) =>
+        current && current.orderId === targetOrderId ? latest : current,
+      );
       if (isOrderCompleted(latest.status)) {
         toast.success("核验通过，支付已到账");
         void refreshMutation.mutateAsync().catch(() => undefined);
@@ -872,6 +929,7 @@ export function WalletAndBillingView({
         toast.info("暂未检测到支付回调，请完成扫码支付后稍候重试");
       }
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       toast.error("手动核验订单失败", {
         description: extractErrorMessage(error) || undefined,
       });
@@ -880,13 +938,18 @@ export function WalletAndBillingView({
 
   const handleCancelActiveOrder = async () => {
     if (!activeOrder || cancelOrderMutation.isPending) return;
+    const runId = probeRunIdRef.current;
+    const targetOrderId = activeOrder.orderId;
     try {
-      await cancelOrderMutation.mutateAsync(activeOrder.orderId);
-      if (!mountedRef.current) return;
+      await cancelOrderMutation.mutateAsync(targetOrderId);
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       toast.info("已取消该支付订单");
-      setActiveOrder(null);
+      setActiveOrder((current) =>
+        current && current.orderId === targetOrderId ? null : current,
+      );
       setOrderPollTimedOut(false);
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       toast.error("取消订单失败", {
         description: extractErrorMessage(error) || undefined,
       });
@@ -910,9 +973,11 @@ export function WalletAndBillingView({
       toast.error("请输入兑换码");
       return;
     }
+    const runId = probeRunIdRef.current;
     redeemingRef.current = true;
     try {
       const result = await redeemMutation.mutateAsync(cleaned);
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       if (result.success) {
         const addedLabel =
           result.amountCny > 0 ? `到账 ${formatCny(result.amountCny, 2)}` : "";
@@ -924,19 +989,24 @@ export function WalletAndBillingView({
         toast.success(result.message || "兑换码核销成功", {
           description: desc || undefined,
         });
-        if (mountedRef.current) {
-          setRedeemKey("");
-        }
+        setRedeemKey("");
         void refreshMutation.mutateAsync().catch(() => undefined);
       } else {
         toast.warning(result.message || "兑换未能完成，请检查兑换码状态");
       }
     } catch (error) {
+      if (!mountedRef.current || probeRunIdRef.current !== runId) return;
       const parsed = parseZhudongError(error);
-      if (parsed.code === "PERSONAL_API_KEY_FORBIDDEN") {
-        toast.warning("需使用账密登录（JWT）核销兑换码", {
+      if (
+        parsed.code === "PERSONAL_API_KEY_FORBIDDEN" ||
+        parsed.code === "UNAUTHORIZED" ||
+        parsed.code === "TOKEN_REVOKED" ||
+        parsed.code === "SESSION_BINDING_MISMATCH"
+      ) {
+        toast.warning("需使用有效的账密登录（JWT）核销兑换码", {
           description:
-            "个人接口密钥（uak_）无法调用卡密兑换接口，请切换为账密登录。",
+            parsed.message ||
+            "个人接口密钥（uak_）或过期会话无法调用卡密兑换接口，请重新账密登录。",
         });
         onOpenLogin();
       } else {
@@ -2491,6 +2561,7 @@ export function WalletAndBillingView({
                           <img
                             src={activeOrder.qrCode}
                             alt="支付二维码"
+                            referrerPolicy="no-referrer"
                             className="h-44 w-44 object-contain"
                           />
                           <span className="text-[11.5px] text-neutral-600">
@@ -2501,20 +2572,21 @@ export function WalletAndBillingView({
                         </div>
                       )}
 
-                    {activeOrder.payUrl && (
-                      <Button
-                        type="button"
-                        variant="solid"
-                        size="regular"
-                        className="w-full"
-                        onClick={() =>
-                          void handleOpenExternal(activeOrder.payUrl!)
-                        }
-                      >
-                        <ExternalLink className="h-4 w-4" />
-                        在系统浏览器打开支付页
-                      </Button>
-                    )}
+                    {activeOrder.payUrl &&
+                      isSafeZhudongPaymentUrl(activeOrder.payUrl) && (
+                        <Button
+                          type="button"
+                          variant="solid"
+                          size="regular"
+                          className="w-full"
+                          onClick={() =>
+                            void handleOpenPaymentUrl(activeOrder.payUrl!)
+                          }
+                        >
+                          <ExternalLink className="h-4 w-4" />
+                          在系统浏览器打开支付页
+                        </Button>
+                      )}
 
                     {activeOrder.qrCode &&
                       !isRenderableQrImage(activeOrder.qrCode) && (

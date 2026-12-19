@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Search,
 } from "lucide-react";
+import { toast } from "@/lib/toast";
 import { settingsApi } from "@/lib/api/settings";
 import {
   formatCny,
@@ -52,6 +53,18 @@ type BillingRangeMode = "day" | "3d" | "7d";
 
 const MAX_DAY_OFFSET = 6;
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
+
+function resolveLocalTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim();
+    if (tz && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(tz)) {
+      return tz;
+    }
+  } catch {
+    // Fall back to default timezone when Intl metadata is unavailable
+  }
+  return DEFAULT_TIMEZONE;
+}
 const WEEKDAY_LABELS = [
   "周日",
   "周一",
@@ -366,12 +379,14 @@ export function UsageCenterView({
     isApiKeyMode ? ZHUDONG_SITE_PATHS.keyUsage : ZHUDONG_SITE_PATHS.usage,
   );
 
+  const effectiveTimezone = useMemo(() => resolveLocalTimezone(), []);
+
   // Primary dashboard aggregate via single cached /api/v1/usage/dashboard/snapshot-v2 (45s cache)
   const snapshotQuery = useZhudongUsageSnapshot(
     {
       startDate: activeWindow.startDate,
       endDate: activeWindow.endDate,
-      timezone: DEFAULT_TIMEZONE,
+      timezone: effectiveTimezone,
     },
     subTab === "site" && isAccountLoggedIn,
   );
@@ -385,7 +400,7 @@ export function UsageCenterView({
       tokenName: appliedToken || undefined,
       startDate: activeWindow.startDate,
       endDate: activeWindow.endDate,
-      timezone: DEFAULT_TIMEZONE,
+      timezone: effectiveTimezone,
       startTimestamp: activeWindow.startTimestamp,
       endTimestamp: activeWindow.endTimestamp,
     },
@@ -520,7 +535,11 @@ export function UsageCenterView({
                 onClick={() => {
                   void settingsApi
                     .openExternal(usageConsoleUrl)
-                    .catch(() => undefined);
+                    .catch((error) => {
+                      toast.error("打开官网明细失败", {
+                        description: extractErrorMessage(error) || undefined,
+                      });
+                    });
                 }}
               >
                 官网明细
@@ -686,7 +705,7 @@ export function UsageCenterView({
                       </div>
                     </div>
                     <span className="font-mono text-[11.5px] tabular-nums text-fg-3">
-                      {activeWindow.windowCaption} ({DEFAULT_TIMEZONE})
+                      {activeWindow.windowCaption} ({effectiveTimezone})
                     </span>
                   </div>
 

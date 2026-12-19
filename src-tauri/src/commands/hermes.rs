@@ -87,6 +87,42 @@ pub fn set_hermes_memory_enabled(
 /// against `/api/status` returning **either 200 or 401** confirms the server
 /// is live. The session token lives only in the Hermes process memory and is
 /// injected into the returned HTML via `window.__HERMES_SESSION_TOKEN__`, so
+fn build_hermes_web_ui_url(port: u16, path: Option<&str>) -> Result<String, String> {
+    let base = format!("http://127.0.0.1:{port}");
+    let target = match path {
+        Some(p) => {
+            if p.chars().any(char::is_control) {
+                return Err("Hermes Web UI 路径包含非法控制字符".to_string());
+            }
+            if p.starts_with("//") || p.starts_with("\\\\") || p.contains('\\') || p.contains('@') {
+                return Err("Hermes Web UI 路径格式无效".to_string());
+            }
+            if p.is_empty() {
+                format!("{base}/")
+            } else if p.starts_with('/') {
+                format!("{base}{p}")
+            } else {
+                format!("{base}/{p}")
+            }
+        }
+        None => format!("{base}/"),
+    };
+
+    let parsed =
+        url::Url::parse(&target).map_err(|e| format!("Hermes Web UI 目标地址无效: {e}"))?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port() != Some(port)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Hermes Web UI 仅允许打开本机 127.0.0.1 对应端口页面".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+/// Open the Hermes Web UI in the system browser after verifying the local
+/// server is reachable. The token is stored in the browser's own session, so
 /// there is no need (and no way) for CC Switch to inject it — we just open
 /// the URL and let Hermes handle auth.
 #[tauri::command]
@@ -96,6 +132,7 @@ pub async fn open_hermes_web_ui(app: AppHandle, path: Option<String>) -> Result<
         .and_then(|raw| raw.trim().parse::<u16>().ok())
         .unwrap_or(9119);
 
+    let target = build_hermes_web_ui_url(port, path.as_deref())?;
     let base = format!("http://127.0.0.1:{port}");
 
     // Probe /api/status with a short timeout. Hermes returns 200 when open or
@@ -113,12 +150,6 @@ pub async fn open_hermes_web_ui(app: AppHandle, path: Option<String>) -> Result<
         Err(_) => return Err(HERMES_WEB_OFFLINE_ERROR.to_string()),
     }
 
-    let target = match path.as_deref() {
-        Some(p) if p.starts_with('/') => format!("{base}{p}"),
-        Some(p) if !p.is_empty() => format!("{base}/{p}"),
-        _ => format!("{base}/"),
-    };
-
     crate::host_open::open_url(&app, &target)
         .map_err(|e| format!("failed to open Hermes Web UI: {e}"))
 }
@@ -135,4 +166,37 @@ pub async fn launch_hermes_dashboard() -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("launch task join error: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_hermes_web_ui_url_enforces_loopback_origin() {
+        assert_eq!(
+            build_hermes_web_ui_url(9119, None).unwrap(),
+            "http://127.0.0.1:9119/"
+        );
+        assert_eq!(
+            build_hermes_web_ui_url(9119, Some("chat")).unwrap(),
+            "http://127.0.0.1:9119/chat"
+        );
+        assert_eq!(
+            build_hermes_web_ui_url(9119, Some("/settings?tab=1")).unwrap(),
+            "http://127.0.0.1:9119/settings?tab=1"
+        );
+        for bad in [
+            "//evil.example/phish",
+            "\\\\evil.example\\share",
+            "@evil.example/",
+            "/ok\nhttps://evil.example",
+            "/ok\\evil",
+        ] {
+            assert!(
+                build_hermes_web_ui_url(9119, Some(bad)).is_err(),
+                "must reject hostile hermes path: {bad:?}"
+            );
+        }
+    }
 }

@@ -686,6 +686,27 @@ fn claude_account_terminal_launch(config_dir: Option<PathBuf>) -> ProviderLaunch
 /// Key 卡用它的私有 `--gemini_dir`，Key 和地址只经环境变量传给这一个进程。
 fn agy_terminal_launch(provider: &crate::provider::Provider) -> Result<ProviderLaunch, String> {
     let launch = crate::services::provider::agy_direct::terminal_launch(provider)?;
+    if launch
+        .model
+        .as_deref()
+        .is_some_and(|model| model.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "「{}」的模型名里有换行等控制字符，不能用来启动",
+            provider.name
+        ));
+    }
+    if cfg!(target_os = "windows")
+        && launch
+            .model
+            .as_deref()
+            .is_some_and(|model| model.contains(['"', '%', '^']))
+    {
+        return Err(format!(
+            "「{}」的模型名里有 Windows 终端传不过去的字符（\" % ^）",
+            provider.name
+        ));
+    }
     let Some(dir) = launch.gemini_dir else {
         let (args, batch_command, batch_vars) = match launch.model {
             Some(model) => (
@@ -772,6 +793,31 @@ fn card_env_keys(provider: &crate::provider::Provider) -> impl Iterator<Item = &
         .flat_map(|env| env.keys().map(String::as_str))
 }
 
+fn attach_agy_resume_conversation(
+    launch: &mut ProviderLaunch,
+    conversation: &str,
+) -> Result<(), String> {
+    let trimmed = conversation.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Err("会话 ID 包含非法字符，无法在终端中恢复".to_string());
+    }
+    launch.args.push(format!("--conversation={trimmed}"));
+    launch
+        .batch_vars
+        .push((AGY_CONVERSATION_BATCH_VAR, trimmed.to_string()));
+    launch.batch_command = format!(
+        "{} \"--conversation=%{AGY_CONVERSATION_BATCH_VAR}%\"",
+        launch.batch_command
+    );
+    Ok(())
+}
+
 /// 恢复 Antigravity 第三方 Key 模式的会话：和「打开终端」同样带私有目录和 Key，再接上
 /// `--conversation`。卡上已经没有 Key 时私有目录对不上，直接报错，不退回官方登录。
 pub(crate) fn open_agy_resume_terminal(
@@ -793,9 +839,7 @@ pub(crate) fn open_agy_resume_terminal(
             provider.name
         ));
     }
-    let resume = format!("--conversation={conversation}");
-    launch.args.push(resume.clone());
-    launch.batch_command = format!("{} {resume}", launch.batch_command);
+    attach_agy_resume_conversation(&mut launch, conversation)?;
     let cwd = resolve_launch_cwd(cwd)?;
     launch_provider_terminal(&launch, cwd.as_deref()).map_err(|e| format!("启动终端失败: {e}"))
 }
@@ -916,6 +960,8 @@ const COPILOT_MODEL_BATCH_VAR: &str = "CC_SWITCH_COPILOT_MODEL";
 const AGY_DIR_BATCH_VAR: &str = "CC_SWITCH_AGY_DIR";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const AGY_MODEL_BATCH_VAR: &str = "CC_SWITCH_AGY_MODEL";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const AGY_CONVERSATION_BATCH_VAR: &str = "CC_SWITCH_AGY_CONVERSATION";
 
 /// macOS / Linux 的启动脚本里，环境变量先以这个前缀的名字读进来，再由 `env` 改名交给
 /// 程序：用户 shell 的 rc 文件在中间执行，直接用原名会被 rc 里的 export 覆盖。
@@ -1132,8 +1178,6 @@ fn write_unix_launcher(
     launch: &ProviderLaunch,
     cwd: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), String> {
-    use std::os::unix::fs::PermissionsExt;
-
     let shell = get_user_shell();
     let script_file = unique_temp_path("cc_switch_launcher", "sh");
     let env_file = unique_temp_path("cc_switch_launch_env", "sh");
@@ -1150,9 +1194,7 @@ fn write_unix_launcher(
         &script_file,
         has_env.then_some(env_file.as_path()),
     );
-    std::fs::write(&script_file, &script_content).map_err(|e| format!("写入启动脚本失败: {e}"))?;
-    std::fs::set_permissions(&script_file, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("设置脚本权限失败: {e}"))?;
+    write_private_script(&script_file, &script_content)?;
     Ok((script_file, env_file))
 }
 
@@ -1561,8 +1603,8 @@ fn launch_macos_warp(script_file: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Linux: 根据用户首选终端启动
-#[cfg(target_os = "linux")]
+/// Linux: 根据用户首选终端启动（严格限制在已知受信任终端白名单内，防止借配置项执行任意二进制）
+#[cfg(any(target_os = "linux", test))]
 fn linux_terminal_candidates(preferred: Option<&str>) -> Vec<(String, Vec<&'static str>)> {
     let default_terminals = [
         ("gnome-terminal", vec!["--"]),
@@ -1577,16 +1619,12 @@ fn linux_terminal_candidates(preferred: Option<&str>) -> Vec<(String, Vec<&'stat
         ("xdg-terminal-exec", vec!["--"]),
     ];
 
-    if let Some(preferred) = preferred {
-        let pref_args = default_terminals
-            .iter()
-            .find(|(name, _)| *name == preferred)
-            .map(|(_, args)| args.to_vec())
-            .unwrap_or_else(|| vec!["-e"]);
-
-        let mut list = vec![(preferred.to_string(), pref_args)];
+    if let Some((pref_name, pref_args)) =
+        preferred.and_then(|pref| default_terminals.iter().find(|(name, _)| *name == pref))
+    {
+        let mut list = vec![((*pref_name).to_string(), pref_args.to_vec())];
         for (name, args) in &default_terminals {
-            if *name != preferred {
+            if name != pref_name {
                 list.push(((*name).to_string(), args.to_vec()));
             }
         }
@@ -1657,7 +1695,7 @@ fn launch_windows_terminal(launch: &ProviderLaunch, cwd: Option<&Path>) -> Resul
         .map(|value| (WINDOWS_CWD_ENV.to_string(), value))
         .into_iter()
         .collect();
-    let (set_lines, extra_env) = build_windows_launch_env(launch);
+    let (set_lines, extra_env) = build_windows_launch_env(launch)?;
     launch_env.extend(extra_env);
     let launch_env: Vec<(&str, &str)> = launch_env
         .iter()
@@ -1722,10 +1760,26 @@ fn is_windows_unc_path(path: &str) -> bool {
     path.starts_with(r"\\")
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn validate_windows_batch_env_entry(name: &str, value: &str) -> Result<(), String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("Windows 启动环境变量名无效: {name}"));
+    }
+    if value.contains('"') || value.chars().any(char::is_control) {
+        return Err(format!(
+            "Windows 启动环境变量「{name}」包含双引号或控制字符，已拒绝写入批处理脚本"
+        ));
+    }
+    Ok(())
+}
+
 /// .bat 里 `setlocal` 段的 `set` 行，以及要经启动进程环境传入的变量。纯 ASCII 的值直接
 /// 写进文件（`%` 双写）；含非 ASCII 的按 #8034 的办法经环境变量转一手，免得按代码页乱码。
+/// 所有值均禁止包含双引号与控制字符，防止破坏 `set "NAME=VALUE"` 引号边界造成命令注入。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn build_windows_launch_env(launch: &ProviderLaunch) -> (String, Vec<(String, String)>) {
+fn build_windows_launch_env(
+    launch: &ProviderLaunch,
+) -> Result<(String, Vec<(String, String)>), String> {
     let mut lines = String::new();
     let mut carried = Vec::new();
     let entries = launch
@@ -1741,20 +1795,25 @@ fn build_windows_launch_env(launch: &ProviderLaunch) -> (String, Vec<(String, St
         );
     for (index, (name, value)) in entries.enumerate() {
         match value {
-            None => lines.push_str(&format!("set \"{name}=\"\r\n")),
-            Some(value) if value.is_ascii() => {
-                lines.push_str(&format!("set \"{name}={}\"\r\n", value.replace('%', "%%")))
+            None => {
+                validate_windows_batch_env_entry(name, "")?;
+                lines.push_str(&format!("set \"{name}=\"\r\n"));
             }
             Some(value) => {
-                let carrier = format!("CC_SWITCH_INTERNAL_ENV_{index}");
-                lines.push_str(&format!(
-                    "set \"{name}=%{carrier}%\"\r\nset \"{carrier}=\"\r\n"
-                ));
-                carried.push((carrier, value));
+                validate_windows_batch_env_entry(name, &value)?;
+                if value.is_ascii() {
+                    lines.push_str(&format!("set \"{name}={}\"\r\n", value.replace('%', "%%")));
+                } else {
+                    let carrier = format!("CC_SWITCH_INTERNAL_ENV_{index}");
+                    lines.push_str(&format!(
+                        "set \"{name}=%{carrier}%\"\r\nset \"{carrier}=\"\r\n"
+                    ));
+                    carried.push((carrier, value));
+                }
             }
         }
     }
-    (lines, carried)
+    Ok((lines, carried))
 }
 
 /// 非 ASCII 的项目目录经这个环境变量传给 Claude 启动 .bat。
@@ -1795,15 +1854,22 @@ fn build_windows_cwd_command(cwd: Option<&Path>) -> (String, Option<String>) {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn escape_windows_batch_value(value: &str) -> String {
-    value
-        .replace('^', "^^")
-        .replace('%', "%%")
-        .replace('&', "^&")
-        .replace('|', "^|")
-        .replace('<', "^<")
-        .replace('>', "^>")
-        .replace('(', "^(")
-        .replace(')', "^)")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '^' => out.push_str("^^"),
+            '%' => out.push_str("%%"),
+            '&' | '|' | '<' | '>' | '(' | ')' => {
+                out.push('^');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 /// 组装 `cmd /C start ...`。终端里跑的 `claude` 等命令按这里的 PATH 查找：CC Switch
 /// 被 MSI 自动重启后只剩机器级 PATH（#6061），或是在装 CLI 之前就已启动，进程 PATH
@@ -2364,8 +2430,9 @@ fn build_running_unix_script(
             )
         })
         .unwrap_or_default();
+    let starting_banner = shell_single_quote(&format!("[cc-switch] Starting: {label}"));
     format!(
-        "#!/usr/bin/env sh\ntrap {cleanup} EXIT\ncd \"$HOME\" 2>/dev/null || true\necho \"[cc-switch] Starting: {label}\"\necho \"\"\n{proxy}{command_line}\n{exit_record}echo \"\"\necho \"[cc-switch] Command exited. Press Enter to close.\"\nread -r _\n"
+        "#!/usr/bin/env sh\ntrap {cleanup} EXIT\ncd \"$HOME\" 2>/dev/null || true\nprintf '%s\\n' {starting_banner}\necho \"\"\n{proxy}{command_line}\n{exit_record}echo \"\"\necho \"[cc-switch] Command exited. Press Enter to close.\"\nread -r _\n"
     )
 }
 
@@ -2375,24 +2442,31 @@ fn build_running_windows_bat(
     label: &str,
     exit_file: Option<&Path>,
     proxy_env: &[(&'static str, String)],
-) -> String {
-    // 在 DisableDelayedExpansion 之后设置，密码里的 `!` 不会被吃掉
-    let proxy: String = proxy_env
-        .iter()
-        .map(|(name, value)| format!("set \"{name}={}\"\r\n", value.replace('%', "%%")))
-        .collect();
-    let exit_record = exit_file
-        .map(|path| {
-            let escaped = path.to_string_lossy().replace('%', "%%");
+) -> Result<String, String> {
+    // 在 DisableDelayedExpansion 之后设置，密码里的 `!` 不会被吃掉；同时禁止双引号和控制字符防止批处理注入
+    let mut proxy = String::new();
+    for (name, value) in proxy_env {
+        validate_windows_batch_env_entry(name, value)?;
+        proxy.push_str(&format!("set \"{name}={}\"\r\n", value.replace('%', "%%")));
+    }
+    let exit_record = match exit_file {
+        Some(path) => {
+            let raw = path.to_string_lossy();
+            if raw.contains('"') || raw.chars().any(char::is_control) {
+                return Err("退出状态文件路径包含非法字符".to_string());
+            }
+            let escaped = raw.replace('%', "%%");
             let tmp = format!("{escaped}.tmp");
             format!(
                 "set \"_CC_SWITCH_RC=%ERRORLEVEL%\"\r\n(echo %_CC_SWITCH_RC%)>\"{tmp}\"\r\nmove /y \"{tmp}\" \"{escaped}\" >nul 2>&1 || del \"{tmp}\" >nul 2>&1\r\n"
             )
-        })
-        .unwrap_or_default();
-    format!(
-        "@echo off\r\nsetlocal DisableDelayedExpansion\r\ncd /d \"%USERPROFILE%\" 2>nul\r\necho [cc-switch] Starting: {label}\r\necho.\r\n{proxy}{command_line}\r\n{exit_record}echo.\r\necho [cc-switch] Command exited. Press any key to close.\r\npause >nul\r\ndel \"%~f0\" >nul 2>&1\r\n"
-    )
+        }
+        None => String::new(),
+    };
+    let safe_label = escape_windows_batch_value(label);
+    Ok(format!(
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\ncd /d \"%USERPROFILE%\" 2>nul\r\necho [cc-switch] Starting: {safe_label}\r\necho.\r\n{proxy}{command_line}\r\n{exit_record}echo.\r\necho [cc-switch] Command exited. Press any key to close.\r\npause >nul\r\ndel \"%~f0\" >nul 2>&1\r\n"
+    ))
 }
 
 /// 打开用户首选终端并在其中执行一段可信命令脚本。脚本尾部 `read -r` / `pause`
@@ -2427,9 +2501,18 @@ fn launch_terminal_with_script(
     exit_file: Option<&Path>,
     proxy_env: &[(&'static str, String)],
 ) -> Result<(), String> {
+    let safe_stem = {
+        let stem = ascii_file_stem(label);
+        if stem.is_empty() {
+            "cmd".to_string()
+        } else {
+            stem
+        }
+    };
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (script_file, script_content) = {
-        let file = unique_temp_path(&format!("cc_switch_{label}"), "sh");
+        let file = unique_temp_path(&format!("cc_switch_{safe_stem}"), "sh");
         let content = build_running_unix_script(&file, command_line, label, exit_file, proxy_env);
         (file, content)
     };
@@ -2510,8 +2593,8 @@ fn launch_terminal_with_script(
         let preferred = crate::settings::get_preferred_terminal();
         let terminal = preferred.as_deref().unwrap_or("cmd");
 
-        let bat_file = unique_temp_path(&format!("cc_switch_{label}"), "bat");
-        let content = build_running_windows_bat(command_line, label, exit_file, proxy_env);
+        let bat_file = unique_temp_path(&format!("cc_switch_{safe_stem}"), "bat");
+        let content = build_running_windows_bat(command_line, label, exit_file, proxy_env)?;
         std::fs::write(&bat_file, &content).map_err(|e| format!("写入批处理文件失败: {e}"))?;
 
         let bat_path = bat_file.to_string_lossy();
@@ -3505,7 +3588,7 @@ mod tests {
 
     #[test]
     fn windows_launch_env_scopes_values_and_carries_non_ascii_paths() {
-        let (lines, carried) = build_windows_launch_env(&agy_key_launch());
+        let (lines, carried) = build_windows_launch_env(&agy_key_launch()).unwrap();
         assert_eq!(
             lines,
             "set \"GEMINI_API_KEY=k'$(echo no)`x`%%PATH%%\"\r\n\
@@ -3701,7 +3784,8 @@ mod tests {
             "agy_login",
             Some(Path::new(r"C:\Temp\exit%1.status")),
             &[],
-        );
+        )
+        .unwrap();
         assert!(bat.contains("cd /d \"%USERPROFILE%\" 2>nul\r\n"));
         let err_pos = bat.find("set \"_CC_SWITCH_RC=%ERRORLEVEL%\"").unwrap();
         let bat_prompt_pos = bat.find("Press any key to close.").unwrap();
@@ -3821,5 +3905,85 @@ mod tests {
         ] {
             assert!(!valid_user_shell_path(&bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn agy_resume_and_windows_batch_env_reject_command_injection() {
+        let mut launch = agy_key_launch();
+        attach_agy_resume_conversation(&mut launch, "conv_1234-abcd.v2:main").unwrap();
+        assert!(launch
+            .args
+            .contains(&"--conversation=conv_1234-abcd.v2:main".to_string()));
+        assert!(launch
+            .batch_command
+            .contains("\"--conversation=%CC_SWITCH_AGY_CONVERSATION%\""));
+        assert!(launch
+            .batch_vars
+            .iter()
+            .any(|(k, v)| { *k == AGY_CONVERSATION_BATCH_VAR && v == "conv_1234-abcd.v2:main" }));
+
+        for bad_conv in [
+            "",
+            "-evil",
+            "abc&calc.exe",
+            "abc|whoami",
+            "abc\" & calc",
+            "abc%PATH%",
+            "abc\ncalc",
+            "abc def",
+        ] {
+            let mut l = agy_key_launch();
+            assert!(
+                attach_agy_resume_conversation(&mut l, bad_conv).is_err(),
+                "must reject hostile conversation id: {bad_conv:?}"
+            );
+        }
+
+        // build_windows_launch_env must reject quotes and control chars in both ASCII & non-ASCII values
+        for bad_val in [
+            "ok\"&calc.exe&rem ",
+            "line1\r\ncalc.exe",
+            "null\0byte",
+            "张三\"&calc.exe",
+            "张三\ncalc.exe",
+        ] {
+            let mut l = agy_key_launch();
+            l.env.push(("TEST_SECRET", Some(bad_val.to_string())));
+            assert!(
+                build_windows_launch_env(&l).is_err(),
+                "build_windows_launch_env must reject: {bad_val:?}"
+            );
+        }
+
+        // build_running_windows_bat escapes label metachars/newlines and rejects hostile proxy_env
+        let bat = build_running_windows_bat("echo ok", "a&calc\r\nwhoami|dir", None, &[]).unwrap();
+        assert!(bat.contains("echo [cc-switch] Starting: a^&calcwhoami^|dir\r\n"));
+        assert!(!bat.contains("\r\nwhoami"));
+        assert!(build_running_windows_bat(
+            "echo ok",
+            "safe",
+            None,
+            &[("HTTPS_PROXY", "http://x\"&calc".to_string())]
+        )
+        .is_err());
+
+        // build_running_unix_script single-quotes label so $(...) / `...` / " cannot execute
+        let unix = build_running_unix_script(
+            Path::new("/tmp/test.sh"),
+            "echo ok",
+            "$(touch /tmp/pwned) \"bad\"",
+            None,
+            &[],
+        );
+        assert!(
+            unix.contains("printf '%s\\n' '[cc-switch] Starting: $(touch /tmp/pwned) \"bad\"'\n")
+        );
+
+        // Linux terminal allowlist must ignore arbitrary unknown binaries
+        let candidates = linux_terminal_candidates(Some("/tmp/evil-bin"));
+        assert!(candidates.iter().all(|(name, _)| name != "/tmp/evil-bin"));
+        assert_eq!(candidates[0].0, "gnome-terminal");
+        let valid_pref = linux_terminal_candidates(Some("kitty"));
+        assert_eq!(valid_pref[0].0, "kitty");
     }
 }

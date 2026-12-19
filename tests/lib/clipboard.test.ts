@@ -12,17 +12,25 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
   isLinux: () => isLinuxMock(),
 }));
 
-import { copyText } from "@/lib/clipboard";
+import {
+  cancelPendingSecretClipboardClear,
+  copySecretText,
+  copyText,
+  flushPendingSecretClipboardClear,
+} from "@/lib/clipboard";
 
 const writeTextMock = vi.fn();
+const readTextMock = vi.fn();
 
 beforeEach(() => {
+  cancelPendingSecretClipboardClear();
   invokeMock.mockReset().mockResolvedValue(true);
   writeTextMock.mockReset().mockResolvedValue(undefined);
+  readTextMock.mockReset().mockResolvedValue("");
   isLinuxMock.mockReset().mockReturnValue(false);
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
-    value: { writeText: writeTextMock },
+    value: { writeText: writeTextMock, readText: readTextMock },
   });
 });
 
@@ -61,5 +69,52 @@ describe("copyText", () => {
     invokeMock.mockRejectedValue(new Error("native failed"));
     writeTextMock.mockRejectedValue(new Error("web failed"));
     await expect(copyText("x")).rejects.toThrow("web failed");
+  });
+});
+
+describe("copySecretText", () => {
+  it("auto-clears the clipboard after timeout only if it still holds the copied secret", async () => {
+    vi.useFakeTimers();
+    try {
+      readTextMock.mockResolvedValueOnce("sk-secret-key-123456");
+      await copySecretText("sk-secret-key-123456", 5_000);
+      expect(invokeMock).toHaveBeenCalledWith("copy_text_to_clipboard", {
+        text: "sk-secret-key-123456",
+      });
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(invokeMock).toHaveBeenCalledWith("copy_text_to_clipboard", {
+        text: "",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not clobber unrelated clipboard content when clearing", async () => {
+    vi.useFakeTimers();
+    try {
+      readTextMock.mockResolvedValueOnce("user-copied-something-else");
+      await copySecretText("sk-secret-key-999999", 5_000);
+      invokeMock.mockClear();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(invokeMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears matching secret immediately when flushed on logout", async () => {
+    readTextMock.mockResolvedValueOnce("sk-secret-logout-12345");
+    await copySecretText("sk-secret-logout-12345", 60_000);
+    invokeMock.mockClear();
+
+    flushPendingSecretClipboardClear();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(invokeMock).toHaveBeenCalledWith("copy_text_to_clipboard", {
+      text: "",
+    });
   });
 });

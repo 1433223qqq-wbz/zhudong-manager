@@ -26,11 +26,19 @@ use axum::{
     routing::{any, get, post},
     Router,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::{oneshot, RwLock};
+use std::time::Duration;
+use tokio::sync::{oneshot, RwLock, Semaphore};
 use tokio::task::JoinHandle;
+
+/// 本地代理最大并发连接数上限，防止异常客户端或慢连接耗尽文件描述符与内存。
+const MAX_CONCURRENT_PROXY_CONNECTIONS: usize = 512;
+/// 建连后首包 peek 超时时间，防止空闲 TCP 连接永久占用协程与缓冲区。
+const PROXY_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
+/// HTTP/1.1 请求头读取超时时间，防 Slowloris 慢速请求头攻击。
+const PROXY_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 代理服务器状态（共享）
 #[derive(Clone)]
@@ -172,6 +180,7 @@ impl ProxyServer {
         let state = self.state.clone();
         let handle = tokio::spawn(async move {
             let _active_listener_guard = active_listener_guard;
+            let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNECTIONS));
             let mut shutdown_rx = shutdown_rx;
             loop {
                 tokio::select! {
@@ -185,8 +194,17 @@ impl ProxyServer {
                             }
                         };
 
+                        let Ok(conn_permit) = conn_semaphore.clone().try_acquire_owned() else {
+                            log::warn!(
+                                "[ProxyServer] max concurrent connections ({MAX_CONCURRENT_PROXY_CONNECTIONS}) reached; dropping connection from {remote_addr}"
+                            );
+                            drop(stream);
+                            continue;
+                        };
+
                         let app = app.clone();
                         tokio::spawn(async move {
+                            let _conn_permit = conn_permit;
                             let conn_addrs = browser_guard::ConnectionAddrs {
                                 remote: remote_addr,
                                 local: stream.local_addr().ok(),
@@ -194,10 +212,15 @@ impl ProxyServer {
 
                             // Peek raw TCP bytes to capture original header casing
                             // before hyper parses (and lowercases) the header names.
+                            // Bounded by PROXY_PEEK_TIMEOUT so idle sockets cannot pin tasks forever.
                             let original_cases = {
                                 let mut peek_buf = vec![0u8; 8192];
-                                match stream.peek(&mut peek_buf).await {
-                                    Ok(n) => {
+                                match tokio::time::timeout(PROXY_PEEK_TIMEOUT, stream.peek(&mut peek_buf)).await {
+                                    Ok(Ok(0)) => {
+                                        log::debug!("[ProxyServer] peer closed before sending request");
+                                        return;
+                                    }
+                                    Ok(Ok(n)) => {
                                         let cases = super::hyper_client::OriginalHeaderCases::from_raw_bytes(&peek_buf[..n]);
                                         log::debug!(
                                             "[ProxyServer] Peeked {} bytes, captured {} header casings",
@@ -205,9 +228,13 @@ impl ProxyServer {
                                         );
                                         cases
                                     }
-                                    Err(e) => {
+                                    Ok(Err(e)) => {
                                         log::debug!("[ProxyServer] peek failed (non-fatal): {e}");
                                         super::hyper_client::OriginalHeaderCases::default()
+                                    }
+                                    Err(_) => {
+                                        log::debug!("[ProxyServer] idle connection timed out waiting for initial request bytes");
+                                        return;
                                     }
                                 }
                             };
@@ -231,6 +258,8 @@ impl ProxyServer {
                             });
 
                             if let Err(e) = hyper::server::conn::http1::Builder::new()
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(PROXY_HEADER_READ_TIMEOUT)
                                 .preserve_header_case(true)
                                 .serve_connection(TokioIo::new(stream), service)
                                 .await

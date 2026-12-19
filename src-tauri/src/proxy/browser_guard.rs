@@ -78,7 +78,11 @@ fn check_request(
     conn_addrs: Option<ConnectionAddrs>,
     client_host: Option<&str>,
 ) -> Result<(), &'static str> {
-    if !path.starts_with(TOKEN_PROTECTED_PREFIX) && headers.contains_key(header::ORIGIN) {
+    if !path.starts_with(TOKEN_PROTECTED_PREFIX)
+        && (headers.contains_key(header::ORIGIN)
+            || headers.contains_key("sec-fetch-site")
+            || headers.contains_key("sec-fetch-mode"))
+    {
         return Err("requests from web pages are not accepted");
     }
     if is_loopback_listener(listen_address) || is_same_host_peer(conn_addrs) {
@@ -328,5 +332,28 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn sec_fetch_headers_are_rejected_outside_claude_desktop() {
+        for (hdr, val) in [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-mode", "navigate"),
+        ] {
+            let h = headers(&[("host", "127.0.0.1:15721"), (hdr, val)]);
+            for path in ["/v1/models", "/v1beta/models", "/status", "/health"] {
+                assert!(
+                    check_request(path, &h, "127.0.0.1", None, None).is_err(),
+                    "must reject browser GET probe ({hdr}: {val}) on {path}"
+                );
+            }
+            // Claude Desktop keeps its token check only.
+            assert_eq!(
+                check_request("/claude-desktop/v1/messages", &h, "127.0.0.1", None, None),
+                Ok(())
+            );
+        }
     }
 }

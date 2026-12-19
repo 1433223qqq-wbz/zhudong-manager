@@ -56,13 +56,160 @@ export const ZHUDONG_SITE_URLS = {
   docs: ZHUDONG_DOCS_URL,
 } as const;
 
+function hasUnsafeControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function normalizeSafeZhudongOrigin(
+  baseUrl: string | null | undefined,
+): string {
+  const raw = baseUrl?.trim();
+  if (!raw || hasUnsafeControlChars(raw)) return ZHUDONG_SITE_ORIGIN;
+  try {
+    const parsed = new URL(raw);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return ZHUDONG_SITE_ORIGIN;
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.protocol}//${parsed.host}${basePath === "/" ? "" : basePath}`;
+  } catch {
+    return ZHUDONG_SITE_ORIGIN;
+  }
+}
+
 export function buildZhudongSiteUrl(
   baseUrl: string | null | undefined,
   path: string,
 ): string {
-  const origin = (baseUrl?.trim() || ZHUDONG_SITE_ORIGIN).replace(/\/+$/, "");
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return `${origin}${normalizedPath}`;
+  const origin = normalizeSafeZhudongOrigin(baseUrl);
+  const rawPath = path.trim();
+  if (!rawPath || hasUnsafeControlChars(rawPath)) {
+    return origin;
+  }
+  // Reject protocol-relative (`//evil.com`), backslash (`/\evil`), or scheme-prefixed (`javascript:...`, `https://evil.com`) paths
+  if (
+    rawPath.startsWith("//") ||
+    rawPath.includes("\\") ||
+    /^[a-z][a-z0-9+.-]*:/i.test(rawPath)
+  ) {
+    return origin;
+  }
+  const relativePath = rawPath.replace(/^\/+/, "");
+  if (!relativePath) {
+    return origin;
+  }
+  try {
+    const originUrl = new URL(`${origin}/`);
+    const resolved = new URL(relativePath, originUrl);
+    if (resolved.origin !== originUrl.origin) {
+      return origin;
+    }
+    if (
+      originUrl.pathname !== "/" &&
+      !resolved.pathname.startsWith(originUrl.pathname)
+    ) {
+      return origin;
+    }
+    return resolved.toString().replace(/\/+$/, "") || origin;
+  } catch {
+    return origin;
+  }
+}
+
+/**
+ * Safely resolve an external URL (e.g. server-configured `docUrl` / `docsLink`):
+ * - Accepts explicit `https:` / `http:` URLs without embedded credentials
+ * - Accepts single-slash relative site paths (`/docs`) resolved against `baseUrl`
+ * - Rejects `javascript:`, `file:`, `data:`, protocol-relative `//`, or malformed values
+ */
+export function resolveZhudongExternalUrl(
+  rawUrl: string | null | undefined,
+  baseUrl: string | null | undefined,
+  fallbackUrl: string = ZHUDONG_SITE_ORIGIN,
+): string {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed || hasUnsafeControlChars(trimmed)) {
+    return fallbackUrl;
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return buildZhudongSiteUrl(baseUrl, trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return fallbackUrl;
+    }
+    return parsed.toString();
+  } catch {
+    return fallbackUrl;
+  }
+}
+
+/**
+ * Strict payment checkout URL validator: requires HTTPS, valid hostname,
+ * and rejects embedded credentials or control characters.
+ */
+export function isSafeZhudongPaymentUrl(
+  rawUrl: string | null | undefined,
+): boolean {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed || hasUnsafeControlChars(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "https:" &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strict payment QR image source validator:
+ * - Allows only raster base64 data URIs (png/jpeg/webp/gif) — blocks `data:image/svg+xml`
+ * - Allows only HTTPS raster image URLs without embedded credentials — blocks `http:` & `.svg`
+ */
+export function isSafeQrImageSource(
+  qrCode: string | null | undefined,
+): boolean {
+  const trimmed = qrCode?.trim();
+  if (!trimmed || hasUnsafeControlChars(trimmed)) return false;
+  if (
+    /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)
+  ) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "https:" ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return false;
+    }
+    return /\.(png|jpe?g|webp|gif)$/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
 }
 
 export const ZHUDONG_TUTORIAL_VIDEO_URL = `${ZHUDONG_SITE_ORIGIN}/client/tutorial.mp4`;

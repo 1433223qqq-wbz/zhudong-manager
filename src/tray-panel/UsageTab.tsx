@@ -83,9 +83,21 @@ async function loadUsage(range: Range): Promise<UsageData> {
     const first = await usageApi.getUsageFirstDate();
     if (!first) return { summary: null, trends: [], startDate, endDate };
     const [y, m, d] = first.split("-").map(Number);
-    startDate = Math.floor(new Date(y, m - 1, d).getTime() / 1000);
-    // 不到一天时后端会按小时分桶，至少给满一天按天显示
-    startDate = Math.min(startDate, endDate - DAY_SECONDS - 1);
+    if (
+      Number.isFinite(y) &&
+      Number.isFinite(m) &&
+      Number.isFinite(d) &&
+      m >= 1 &&
+      m <= 12 &&
+      d >= 1 &&
+      d <= 31
+    ) {
+      const parsedStart = Math.floor(new Date(y, m - 1, d).getTime() / 1000);
+      if (Number.isFinite(parsedStart)) {
+        // 不到一天时后端会按小时分桶，至少给满一天按天显示
+        startDate = Math.min(parsedStart, endDate - DAY_SECONDS - 1);
+      }
+    }
   }
   const [summary, trends] = await Promise.all([
     usageApi.getUsageSummary(startDate, endDate),

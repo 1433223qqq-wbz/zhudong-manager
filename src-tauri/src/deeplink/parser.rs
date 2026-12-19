@@ -311,6 +311,12 @@ fn parse_prompt_deeplink(
         .get("name")
         .ok_or_else(|| AppError::InvalidInput("Missing 'name' parameter for prompt".to_string()))?
         .clone();
+    reject_control_chars("name", &name)?;
+    if name.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "Parameter 'name' for prompt cannot be empty".to_string(),
+        ));
+    }
 
     let content = params
         .get("content")
@@ -457,15 +463,36 @@ fn parse_skill_deeplink(
         .ok_or_else(|| AppError::InvalidInput("Missing 'repo' parameter for skill".to_string()))?
         .clone();
 
-    // Validate repo format (should be "owner/name")
-    if !repo.contains('/') || repo.split('/').count() != 2 {
+    // Validate repo format (should be "owner/name") and repository/branch coordinates
+    let parts: Vec<&str> = repo.split('/').collect();
+    if parts.len() != 2 {
         return Err(AppError::InvalidInput(format!(
             "Invalid repo format: expected 'owner/name', got '{repo}'"
         )));
     }
+    let (owner, repo_name) = (parts[0], parts[1]);
 
     let directory = params.get("directory").cloned();
     let branch = params.get("branch").cloned();
+    crate::services::skill::SkillService::validate_repo_ref(
+        owner,
+        repo_name,
+        branch.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| AppError::InvalidInput(format!("Invalid skill repo/branch: {e}")))?;
+    if let Some(dir) = directory.as_deref() {
+        reject_control_chars("directory", dir)?;
+        let trimmed = dir.trim();
+        if trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains(':')
+            || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid 'directory' parameter for skill: '{dir}'"
+            )));
+        }
+    }
 
     Ok(DeepLinkImportRequest {
         version,
@@ -593,5 +620,55 @@ mod tests {
         .to_string();
         let req = parse_deeplink_url(&with_notes).expect("multiline notes must be allowed");
         assert_eq!(req.notes.as_deref(), Some("line1\nline2\r\n\tindented"));
+    }
+
+    #[test]
+    fn parse_prompt_and_skill_reject_control_chars_and_invalid_repo_or_dir() {
+        for bad_name in ["", "   ", "ok\nevil", "ok\0null"] {
+            let link = Url::parse_with_params(
+                "ccswitch://v1/import",
+                &[
+                    ("resource", "prompt"),
+                    ("app", "claude"),
+                    ("name", bad_name),
+                    ("content", "aGVsbG8="),
+                ],
+            )
+            .unwrap()
+            .to_string();
+            assert!(
+                parse_deeplink_url(&link).is_err(),
+                "must reject invalid prompt name: {bad_name:?}"
+            );
+        }
+
+        for (repo, branch, dir) in [
+            ("owner/repo?foo=1", "main", ""),
+            ("owner/repo", "main?evil=1", ""),
+            ("owner/repo", "../escape", ""),
+            ("owner/repo", "main", "../escape"),
+            ("owner/repo", "main", "/etc/passwd"),
+            ("owner/repo", "main", "C:\\Windows"),
+            ("owner/repo", "main", "bad\ndir"),
+        ] {
+            let mut pairs = vec![("resource", "skill"), ("repo", repo)];
+            if !branch.is_empty() {
+                pairs.push(("branch", branch));
+            }
+            if !dir.is_empty() {
+                pairs.push(("directory", dir));
+            }
+            let link = Url::parse_with_params("ccswitch://v1/import", &pairs)
+                .unwrap()
+                .to_string();
+            assert!(
+                parse_deeplink_url(&link).is_err(),
+                "must reject invalid skill link: repo={repo:?}, branch={branch:?}, dir={dir:?}"
+            );
+        }
+
+        let valid_skill =
+            "ccswitch://v1/import?resource=skill&repo=anthropics%2Fskills&branch=main&directory=skills%2Fpdf";
+        assert!(parse_deeplink_url(valid_skill).is_ok());
     }
 }

@@ -184,17 +184,61 @@ pub struct DailyMemorySearchResult {
     pub match_count: usize,
 }
 
-/// Full-text search across all daily memory files.
-///
-/// Performs case-insensitive search on both the date field and file content.
-/// Returns results sorted by filename descending (newest first), each with a
-/// snippet showing ~120 characters of context around the first match.
-#[tauri::command]
-pub async fn search_daily_memory_files(
-    query: String,
-) -> Result<Vec<DailyMemorySearchResult>, String> {
-    let memory_dir = get_openclaw_dir().join("workspace").join("memory");
+const MAX_DAILY_MEMORY_SEARCH_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Case-insensitive full-text match helper that maps lowered byte positions
+/// back to exact UTF-8 char boundaries in the original string, preventing
+/// runtime panics on Unicode characters whose `.to_lowercase()` changes byte
+/// length (e.g. Turkish `İ` U+0130 -> `i\u{307}`).
+fn search_content_case_insensitive(content: &str, query_lower: &str) -> (usize, Option<String>) {
+    if query_lower.is_empty() {
+        return (0, None);
+    }
+
+    let mut content_lower = String::with_capacity(content.len());
+    let mut orig_byte_map: Vec<usize> = Vec::with_capacity(content.len());
+    for (orig_idx, ch) in content.char_indices() {
+        for lc in ch.to_lowercase() {
+            let lc_len = lc.len_utf8();
+            content_lower.push(lc);
+            orig_byte_map.extend(std::iter::repeat_n(orig_idx, lc_len));
+        }
+    }
+
+    let mut match_count = 0usize;
+    let mut first_orig_pos: Option<usize> = None;
+    for (lower_pos, _) in content_lower.match_indices(query_lower) {
+        match_count += 1;
+        if first_orig_pos.is_none() {
+            first_orig_pos = orig_byte_map
+                .get(lower_pos)
+                .copied()
+                .map(|pos| pos.min(content.len()));
+        }
+    }
+
+    let snippet = first_orig_pos.map(|orig_pos| {
+        let start = floor_char_boundary(content, orig_pos.saturating_sub(50));
+        let end = ceil_char_boundary(content, orig_pos.saturating_add(70).min(content.len()));
+        let safe_start = start.min(end);
+        let mut s = String::new();
+        if safe_start > 0 {
+            s.push_str("...");
+        }
+        s.push_str(&content[safe_start..end]);
+        if end < content.len() {
+            s.push_str("...");
+        }
+        s
+    });
+
+    (match_count, snippet)
+}
+
+fn search_daily_memory_files_in_dir(
+    memory_dir: &std::path::Path,
+    query: &str,
+) -> Result<Vec<DailyMemorySearchResult>, String> {
     if !memory_dir.exists() || query.is_empty() {
         return Ok(Vec::new());
     }
@@ -202,7 +246,7 @@ pub async fn search_daily_memory_files(
     let query_lower = query.to_lowercase();
     let mut results: Vec<DailyMemorySearchResult> = Vec::new();
 
-    let entries = std::fs::read_dir(&memory_dir)
+    let entries = std::fs::read_dir(memory_dir)
         .map_err(|e| format!("Failed to read memory directory: {e}"))?;
 
     for entry in entries.flatten() {
@@ -210,54 +254,40 @@ pub async fn search_daily_memory_files(
         if !name.ends_with(".md") {
             continue;
         }
-        let meta = match entry.metadata() {
-            Ok(m) if m.is_file() => m,
+        let path = entry.path();
+        // Use symlink_metadata to avoid following symlinks outside the memory directory.
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() => m,
             _ => continue,
         };
-
-        let date = name.trim_end_matches(".md").to_string();
-        let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let content_lower = content.to_lowercase();
-
-        // Count matches in content
-        let content_matches: Vec<usize> = content_lower
-            .match_indices(&query_lower)
-            .map(|(i, _)| i)
-            .collect();
-
-        // Also check date field
-        let date_matches = date.to_lowercase().contains(&query_lower);
-
-        if content_matches.is_empty() && !date_matches {
+        if meta.len() > MAX_DAILY_MEMORY_SEARCH_BYTES {
+            log::warn!(
+                "[workspace] Skipping oversized daily memory file ({} bytes): {}",
+                meta.len(),
+                name
+            );
             continue;
         }
 
-        // Build snippet around first content match (~120 chars of context)
-        let snippet = if let Some(&first_pos) = content_matches.first() {
-            let start = if first_pos > 50 {
-                floor_char_boundary(&content, first_pos - 50)
-            } else {
-                0
-            };
-            let end = ceil_char_boundary(&content, (first_pos + 70).min(content.len()));
-            let mut s = String::new();
-            if start > 0 {
-                s.push_str("...");
-            }
-            s.push_str(&content[start..end]);
-            if end < content.len() {
-                s.push_str("...");
-            }
-            s
-        } else {
-            // Date-only match — use beginning of file as preview
+        let date = name.trim_end_matches(".md").to_string();
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+
+        let (match_count, content_snippet) =
+            search_content_case_insensitive(&content, &query_lower);
+        let date_matches = date.to_lowercase().contains(&query_lower);
+
+        if match_count == 0 && !date_matches {
+            continue;
+        }
+
+        let snippet = content_snippet.unwrap_or_else(|| {
             let end = ceil_char_boundary(&content, 120.min(content.len()));
             let mut s = content[..end].to_string();
             if end < content.len() {
                 s.push_str("...");
             }
             s
-        };
+        });
 
         let size_bytes = meta.len();
         let modified_at = meta
@@ -273,7 +303,7 @@ pub async fn search_daily_memory_files(
             size_bytes,
             modified_at,
             snippet,
-            match_count: content_matches.len(),
+            match_count,
         });
     }
 
@@ -281,6 +311,24 @@ pub async fn search_daily_memory_files(
     results.sort_by(|a, b| b.filename.cmp(&a.filename));
 
     Ok(results)
+}
+
+/// Full-text search across all daily memory files.
+///
+/// Performs case-insensitive search on both the date field and file content.
+/// Returns results sorted by filename descending (newest first), each with a
+/// snippet showing ~120 characters of context around the first match.
+#[tauri::command]
+pub async fn search_daily_memory_files(
+    query: String,
+) -> Result<Vec<DailyMemorySearchResult>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let memory_dir = get_openclaw_dir().join("workspace").join("memory");
+    tokio::task::spawn_blocking(move || search_daily_memory_files_in_dir(&memory_dir, &query))
+        .await
+        .map_err(|e| format!("Failed to search daily memory files: {e}"))?
 }
 
 /// Delete a daily memory file (idempotent).
@@ -356,4 +404,28 @@ pub async fn open_workspace_directory(handle: AppHandle, subdir: String) -> Resu
         .map_err(|e| format!("Failed to open directory: {e}"))?;
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_daily_memory_files_handles_expanding_unicode_case_without_panic() {
+        // Turkish capital dotted I (`İ`, 2 bytes) expands to `i\u{307}` (3 bytes) on `.to_lowercase()`.
+        // Repeating it many times pushes `content_lower` byte offsets past `content.len()`, which
+        // previously panicked when slicing `&content[start..end]`.
+        let expanding = format!("{} target-needle end", "İ".repeat(80));
+        let (count, snippet) = search_content_case_insensitive(&expanding, "target-needle");
+        assert_eq!(count, 1);
+        let snippet = snippet.expect("snippet must be produced");
+        assert!(snippet.contains("target-needle"));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("2026-12-20.md"), &expanding).unwrap();
+        let results = search_daily_memory_files_in_dir(dir.path(), "TARGET-NEEDLE").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].match_count, 1);
+        assert!(results[0].snippet.contains("target-needle"));
+    }
 }

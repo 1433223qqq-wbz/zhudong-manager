@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import type { AppId } from "./types";
 
 export type ZhudongAuthMode =
@@ -1064,7 +1065,7 @@ export function parseZhudongError(error: unknown): ZhudongParsedError {
       ? error
       : error instanceof Error
         ? error.message
-        : String(error ?? "");
+        : extractErrorMessage(error) || (error == null ? "" : String(error));
   const trimmed = raw.trim();
   const codeMatch = /^\[([A-Z0-9_]+)\]\s*(.*)$/s.exec(trimmed);
   const code = codeMatch ? codeMatch[1] : null;

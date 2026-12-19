@@ -8,8 +8,11 @@ import {
   getModelCategoryMeta,
   inspectGroupModelOptions,
   isChatCapableModel,
+  isSafeQrImageSource,
+  isSafeZhudongPaymentUrl,
   resolveAppRecommendedGroups,
   resolveGroupModelOptions,
+  resolveZhudongExternalUrl,
   ZHUDONG_APP_MAP,
   ZHUDONG_APPS,
   ZHUDONG_FALLBACK_GROUPS,
@@ -1035,5 +1038,95 @@ describe("deriveCodexCatalogExtraModels & Sub2API URLs", () => {
     expect(buildZhudongSiteUrl(null, "/monitor")).toBe(
       "https://zdai.xyz/monitor",
     );
+
+    // Protocol & path injection hardening
+    expect(buildZhudongSiteUrl("javascript:alert(1)", "/monitor")).toBe(
+      "https://zdai.xyz/monitor",
+    );
+    expect(buildZhudongSiteUrl("https://user:pass@zdai.xyz", "/keys")).toBe(
+      "https://zdai.xyz/keys",
+    );
+    expect(
+      buildZhudongSiteUrl("https://zdai.xyz", "//evil.example/phish"),
+    ).toBe("https://zdai.xyz");
+    expect(
+      buildZhudongSiteUrl("https://zdai.xyz", "/\\evil.example/phish"),
+    ).toBe("https://zdai.xyz");
+    expect(buildZhudongSiteUrl("https://zdai.xyz/sub/", "/monitor")).toBe(
+      "https://zdai.xyz/sub/monitor",
+    );
+    expect(buildZhudongSiteUrl("https://zdai.xyz/sub", "../../escape")).toBe(
+      "https://zdai.xyz/sub",
+    );
+    expect(buildZhudongSiteUrl("https://zdai.xyz", "javascript:alert(1)")).toBe(
+      "https://zdai.xyz",
+    );
+
+    // External URL resolver
+    expect(
+      resolveZhudongExternalUrl(
+        "/docs/guide",
+        "https://zdai.xyz",
+        "https://zdai.xyz/docs",
+      ),
+    ).toBe("https://zdai.xyz/docs/guide");
+    expect(
+      resolveZhudongExternalUrl(
+        "https://docs.zdai.xyz/v2",
+        "https://zdai.xyz",
+        "https://zdai.xyz/docs",
+      ),
+    ).toBe("https://docs.zdai.xyz/v2");
+    expect(
+      resolveZhudongExternalUrl(
+        "javascript:alert(1)",
+        "https://zdai.xyz",
+        "https://zdai.xyz/docs",
+      ),
+    ).toBe("https://zdai.xyz/docs");
+    expect(
+      resolveZhudongExternalUrl(
+        "file:///etc/passwd",
+        "https://zdai.xyz",
+        "https://zdai.xyz/docs",
+      ),
+    ).toBe("https://zdai.xyz/docs");
+    expect(
+      resolveZhudongExternalUrl(
+        "//evil.example/docs",
+        "https://zdai.xyz",
+        "https://zdai.xyz/docs",
+      ),
+    ).toBe("https://zdai.xyz/docs");
+
+    // Strict payment URL & QR image source validation
+    expect(isSafeZhudongPaymentUrl("https://pay.zdai.xyz/submit?id=1")).toBe(
+      true,
+    );
+    expect(isSafeZhudongPaymentUrl("http://pay.zdai.xyz/submit?id=1")).toBe(
+      false,
+    );
+    expect(
+      isSafeZhudongPaymentUrl("https://user:pass@pay.zdai.xyz/submit"),
+    ).toBe(false);
+    expect(isSafeZhudongPaymentUrl("javascript:alert(1)")).toBe(false);
+    expect(
+      isSafeZhudongPaymentUrl("data:text/html,<script>alert(1)</script>"),
+    ).toBe(false);
+
+    expect(isSafeQrImageSource("data:image/png;base64,iVBORw0KGgo=")).toBe(
+      true,
+    );
+    expect(isSafeQrImageSource("https://pay.zdai.xyz/qr/123.png?t=1")).toBe(
+      true,
+    );
+    expect(
+      isSafeQrImageSource("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="),
+    ).toBe(false);
+    expect(isSafeQrImageSource("http://pay.zdai.xyz/qr/123.png")).toBe(false);
+    expect(isSafeQrImageSource("https://pay.zdai.xyz/qr/123.svg")).toBe(false);
+    expect(
+      isSafeQrImageSource("https://user:pass@pay.zdai.xyz/qr/123.png"),
+    ).toBe(false);
   });
 });

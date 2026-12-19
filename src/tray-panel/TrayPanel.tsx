@@ -822,6 +822,7 @@ export function TrayPanel() {
   const subRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
+  const focusTimer = useRef<number | undefined>(undefined);
   /** 最近几次鼠标位置，判断是不是正朝子面板移动 */
   const trail = useRef<Point[]>([]);
   /** 上次因为「正朝子面板移动」而暂缓切换时的鼠标位置 */
@@ -885,9 +886,11 @@ export function TrayPanel() {
             : languageFromLocale(navigator.language ?? ""),
         );
         if (stored && readTab() === "usage") {
-          void import("@/i18n").then(({ syncLanguageFromSettings }) =>
-            syncLanguageFromSettings(stored),
-          );
+          void import("@/i18n")
+            .then(({ syncLanguageFromSettings }) =>
+              syncLanguageFromSettings(stored),
+            )
+            .catch(() => undefined);
         }
       } catch {
         // 读不到沿用当前语言
@@ -928,24 +931,43 @@ export function TrayPanel() {
   useEffect(() => {
     let disposed = false;
     const offs: Array<() => void> = [];
-    void (async () => {
-      const offShow = await listen<PanelPlacement>(SHOW_EVENT, (event) => {
-        void begin(event.payload);
-      });
-      const offHide = await listen(HIDE_EVENT, () => {
-        setPanelVisible(false);
-      });
-      const offChanged = await listen(CHANGED_EVENT, () => void load());
+    const register = async <T,>(
+      eventName: string,
+      handler: (event: { payload: T }) => void,
+    ) => {
+      const off = await listen<T>(eventName, handler);
       if (disposed) {
-        offShow();
-        offHide();
-        offChanged();
-        return;
+        off();
+        return false;
       }
-      offs.push(offShow, offHide, offChanged);
-      // 第一次弹出时窗口是新建的，事件可能早于这里开始监听
-      const pending = await trayPanelApi.placement();
-      if (pending && !disposed) void begin(pending);
+      offs.push(off);
+      return true;
+    };
+    void (async () => {
+      try {
+        if (
+          !(await register<PanelPlacement>(SHOW_EVENT, (event) => {
+            void begin(event.payload);
+          }))
+        ) {
+          return;
+        }
+        if (
+          !(await register<void>(HIDE_EVENT, () => {
+            setPanelVisible(false);
+          }))
+        ) {
+          return;
+        }
+        if (!(await register<void>(CHANGED_EVENT, () => void load()))) {
+          return;
+        }
+        // 第一次弹出时窗口是新建的，事件可能早于这里开始监听
+        const pending = await trayPanelApi.placement();
+        if (pending && !disposed) void begin(pending);
+      } catch (error) {
+        console.error("[TrayPanel] 初始化托盘事件监听失败", error);
+      }
     })();
     return () => {
       disposed = true;
@@ -1003,8 +1025,15 @@ export function TrayPanel() {
       width = p.mainWidth + p.gap + p.subWidth;
       if (sub && floating) {
         // 子面板顶边对齐展开的那一行
-        const row = openApp
-          ? main.querySelector<HTMLElement>(`[data-app-row="${openApp}"]`)
+        const escapedOpenApp = openApp
+          ? typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(openApp)
+            : openApp.replace(/["\\]/g, "\\$&")
+          : null;
+        const row = escapedOpenApp
+          ? main.querySelector<HTMLElement>(
+              `[data-app-row="${escapedOpenApp}"]`,
+            )
           : null;
         const rowOffset = row
           ? row.getBoundingClientRect().top - main.getBoundingClientRect().top
@@ -1069,11 +1098,13 @@ export function TrayPanel() {
       layoutFrame.current = window.requestAnimationFrame(() => {
         layoutFrame.current = window.requestAnimationFrame(() => {
           layoutFrame.current = undefined;
-          void trayPanelApi.layout(layout);
+          void Promise.resolve(trayPanelApi.layout(layout)).catch(
+            () => undefined,
+          );
         });
       });
     } else {
-      void trayPanelApi.layout(layout);
+      void Promise.resolve(trayPanelApi.layout(layout)).catch(() => undefined);
     }
   }, [openApp, theme.explicit, coordinateScale]);
 
@@ -1081,6 +1112,12 @@ export function TrayPanel() {
     () => () => {
       if (layoutFrame.current !== undefined) {
         window.cancelAnimationFrame(layoutFrame.current);
+      }
+      if (hoverTimer.current !== undefined) {
+        window.clearTimeout(hoverTimer.current);
+      }
+      if (focusTimer.current !== undefined) {
+        window.clearTimeout(focusTimer.current);
       }
     },
     [],
@@ -1098,7 +1135,7 @@ export function TrayPanel() {
   }, [relayout, openEntry, placement]);
 
   const action = useCallback((id: string) => {
-    void trayPanelApi.action(id);
+    void Promise.resolve(trayPanelApi.action(id)).catch(() => undefined);
   }, []);
 
   const openSub = useCallback((app: PanelApp | null) => {
@@ -1200,7 +1237,7 @@ export function TrayPanel() {
         event.preventDefault();
         if (query) setQuery("");
         else if (openApp) openSub(null);
-        else void trayPanelApi.hide();
+        else void Promise.resolve(trayPanelApi.hide()).catch(() => undefined);
         return;
       }
       if (inInput && event.key !== "ArrowDown") return;
@@ -1231,7 +1268,9 @@ export function TrayPanel() {
         if (app && !app.addId) {
           event.preventDefault();
           openSub(app);
-          window.setTimeout(() => {
+          window.clearTimeout(focusTimer.current);
+          focusTimer.current = window.setTimeout(() => {
+            focusTimer.current = undefined;
             const first =
               searchRef.current ??
               subRef.current?.querySelector<HTMLElement>(
@@ -1246,8 +1285,12 @@ export function TrayPanel() {
         subRef.current?.contains(target)
       ) {
         event.preventDefault();
+        const escapedOpenApp =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(openApp)
+            : openApp.replace(/["\\]/g, "\\$&");
         const row = mainRef.current?.querySelector<HTMLElement>(
-          `[data-app-row="${openApp}"]`,
+          `[data-app-row="${escapedOpenApp}"]`,
         );
         openSub(null);
         row?.focus();
@@ -1296,7 +1339,7 @@ export function TrayPanel() {
         // 点到两块卡片之外的透明处：先收起子面板，再点一次收起面板
         if (event.target !== event.currentTarget) return;
         if (openApp) openSub(null);
-        else void trayPanelApi.hide();
+        else void Promise.resolve(trayPanelApi.hide()).catch(() => undefined);
       }}
     >
       <div

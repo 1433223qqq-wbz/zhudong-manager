@@ -98,7 +98,11 @@ pub async fn get_config_status(
             let file = crate::mcode_config::config_path();
             Ok(ConfigStatus {
                 exists: file.exists(),
-                path: file.parent().unwrap().to_string_lossy().into_owned(),
+                path: file
+                    .parent()
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .into_owned(),
             })
         }
         AppType::Pi => {
@@ -188,10 +192,10 @@ fn app_config_dir(app: &str) -> Result<std::path::PathBuf, String> {
         AppType::Dsh => crate::dsh_config::data_dir(),
         AppType::Kimi => crate::kimi_config::data_dir(),
         AppType::Omp => crate::omp_config::get_omp_agent_dir()?,
-        AppType::Mcode => crate::mcode_config::config_path()
-            .parent()
-            .unwrap()
-            .to_path_buf(),
+        AppType::Mcode => {
+            let file = crate::mcode_config::config_path();
+            file.parent().unwrap_or(&file).to_path_buf()
+        }
         AppType::Agy => crate::agy_config::effective_config_dir(),
         AppType::Copilot => crate::copilot_config::copilot_dir(),
         AppType::WorkBuddy => crate::workbuddy_config::data_dir(),

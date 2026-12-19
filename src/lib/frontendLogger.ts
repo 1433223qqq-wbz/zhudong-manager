@@ -10,25 +10,25 @@ const MAX_SERIALIZED_ENTRIES = 32;
 const MAX_SERIALIZED_TOTAL_VALUES = 64;
 const MAX_SERIALIZATION_DEPTH = 4;
 const QUERY_VALUE_PATTERN = /([?&][A-Za-z0-9_.~-]+)=([^&#\s"'<>]*)/g;
-const URL_CREDENTIAL_PATTERN = /(https?:\/\/)[^/@\s]+@/gi;
+const URL_CREDENTIAL_PATTERN = /((?:https?|wss?|socks5h?):\/\/)[^/@\s]+@/gi;
 const QUOTED_NAMED_SECRET_PATTERN =
-  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|authorization|auth|password|passwd|pwd|secret|cookie)\s*["']?\s*[:=]\s*)(["'])(.*?)\2/gi;
+  /((?:personal[_-]?api[_-]?key|quick[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|temp[_-]?token|pass[_-]?token|totp[_-]?code|\btotp\b|captcha[_-]?pass|x[_-]?zhudong[_-]?captcha[_-]?pass|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|token|authorization|auth|password|passwd|pwd|secret|cookie)\s*["']?\s*[:=]\s*)(["'])(.*?)\2/gi;
 const NAMED_SECRET_PATTERN =
-  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|authorization|auth|password|passwd|pwd|secret|cookie)\s*["']?\s*[:=]\s*["']?)([^\s"',}]+)/gi;
+  /((?:personal[_-]?api[_-]?key|quick[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|temp[_-]?token|pass[_-]?token|totp[_-]?code|\btotp\b|captcha[_-]?pass|x[_-]?zhudong[_-]?captcha[_-]?pass|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|token|authorization|auth|password|passwd|pwd|secret|cookie)\s*["']?\s*[:=]\s*["']?)([^\s"',}]+)/gi;
 // 敏感键的值是数组/对象(`"tokens":[...]`、`"auth":{...}`)时，标量正则够不着里面的元素。
 // 文本层是所有入口(Error/string/对象/嵌套/前缀+JSON)最终汇聚的唯一出口，故在这里
 // 兜底：命中敏感键名后把紧跟的 `[..]`/`{..}` 整体替换。`\b` 防止匹配到 monkey 之类的后缀，
 // `(?:\\?["'])?` 同时兼容裸引号与转义引号(双重编码 JSON 里的 `\"tokens\"`)。
 const NAMED_SECRET_CONTAINER_PATTERN =
-  /((?:\\?["'])?\b(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|session[_-]?id|authorization|credential|password|passwd|bearer|cookie|secret|token|auth|pwd|key)s?(?:\\?["'])?\s*[:=]\s*)(\[[^\]]*\]|\{[^{}]*\})/gi;
+  /((?:\\?["'])?(?:[a-z0-9_-]*(?:api[_-]?key|password|passwd|secret|token|credential)|\b(?:access[_-]?key|secret[_-]?key|private[_-]?key|session[_-]?id|totp[_-]?code|captcha[_-]?pass|verification|authorization|bearer|cookie|auth|pwd|key))s?(?:\\?["'])?\s*[:=]\s*)(\[[^\]]*\]|\{[^{}]*\})/gi;
 const SENSITIVE_HEADER_LINE_PATTERN =
-  /(^|[\r\n])([ \t]*(?:(?:proxy-)?authorization|cookie|set-cookie|x-api-key|api-key)\s*[:=]\s*)[^\r\n]+/gim;
+  /(^|[\r\n])([ \t]*(?:(?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-goog-api-key|x-zhudong-captcha-pass|api-key)\s*[:=]\s*)[^\r\n]+/gim;
 const AUTH_SCHEME_PATTERN =
   /\b(Bearer|Basic|Token|ApiKey|Digest|Negotiate|AWS4-HMAC-SHA256)\s+[^\s"',}\]]+/gi;
 const SECRET_VALUE_IN_TEXT_PATTERN =
-  /(^|[^A-Za-z0-9]|\\[nrt])(?:sk-[A-Za-z0-9._~+\/-]{6,}|AIza[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}|ya29\.[A-Za-z0-9._-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gim;
+  /(^|[^A-Za-z0-9]|\\[nrt])(?:sk-[A-Za-z0-9._~+\/-]{6,}|uak_[A-Za-z0-9._~+\/-]{6,}|AIza[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}|ya29\.[A-Za-z0-9._-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gim;
 const SECRET_VALUE_WITHIN_STRING_PATTERN =
-  /(?:sk-[A-Za-z0-9._~+\/-]{6,}|AIza[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}|ya29\.[A-Za-z0-9._-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i;
+  /(?:sk-[A-Za-z0-9._~+\/-]{6,}|uak_[A-Za-z0-9._~+\/-]{6,}|AIza[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|xox[baprs]-[A-Za-z0-9-]{6,}|ya29\.[A-Za-z0-9._-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i;
 function truncateForProcessing(input: string, limit: number): string {
   if (input.length <= limit) {
     return input;
@@ -73,6 +73,10 @@ function looksLikeSecretValue(value: string): boolean {
 const SENSITIVE_KEY_NAMES = new Set([
   "key",
   "apikey",
+  "personalapikey",
+  "quickapikey",
+  "xapikey",
+  "xgoogapikey",
   "accesskey",
   "secretkey",
   "privatekey",
@@ -81,26 +85,50 @@ const SENSITIVE_KEY_NAMES = new Set([
   "authtoken",
   "accesstoken",
   "refreshtoken",
+  "temptoken",
+  "passtoken",
   "idtoken",
   "sessiontoken",
   "sessionid",
+  "totp",
+  "totpcode",
+  "captchapass",
+  "xzhudongcaptchapass",
+  "verification",
   "authorization",
   "auth",
   "bearer",
   "password",
+  "currentpassword",
+  "newpassword",
+  "oldpassword",
+  "confirmpassword",
   "passwd",
   "pwd",
   "secret",
+  "verifysecret",
   "credential",
   "cookie",
 ]);
+
+const SENSITIVE_KEY_SUFFIXES = [
+  "password",
+  "passwd",
+  "secret",
+  "apikey",
+  "token",
+  "credential",
+] as const;
 
 function isSensitiveKey(key: string): boolean {
   const normalized = key
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "")
     .replace(/s$/, "");
-  return SENSITIVE_KEY_NAMES.has(normalized);
+  if (SENSITIVE_KEY_NAMES.has(normalized)) {
+    return true;
+  }
+  return SENSITIVE_KEY_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
 
 function normalizeForSerialization(
