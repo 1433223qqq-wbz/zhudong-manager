@@ -2492,6 +2492,84 @@ fn parse_payment_order_item(v: &Value) -> Sub2PaymentOrderResult {
     }
 }
 
+/// 解析 Sub2API 用量日志的计费类型：
+/// - 优先识别 `billing_type` / `billingType`（Sub2API 原生为整数：`0` = 钱包余额，`1` = 订阅套餐；兼容字符串 `"balance"` / `"subscription"`）
+/// - 仅当 `billing_type` 缺失或为空时，才回退检查 `billing_mode == "subscription"`、`subscription_id > 0` 或嵌套分组的订阅标记，
+///   绝不覆盖显式的 `billing_type: 0`（套餐超额转钱包余额实扣）。
+pub(crate) fn parse_sub2_usage_billing_type(item: &Value) -> String {
+    for key in ["billing_type", "billingType"] {
+        if let Some(v) = item.get(key) {
+            if let Some(n) = v
+                .as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            {
+                if n == 1 {
+                    return "subscription".to_string();
+                }
+                if n == 0 {
+                    return "balance".to_string();
+                }
+            }
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if trimmed == "1"
+                    || trimmed.eq_ignore_ascii_case("subscription")
+                    || trimmed.eq_ignore_ascii_case("sub")
+                    || trimmed.eq_ignore_ascii_case("plan")
+                {
+                    return "subscription".to_string();
+                }
+                if trimmed == "0"
+                    || trimmed.eq_ignore_ascii_case("balance")
+                    || trimmed.eq_ignore_ascii_case("wallet")
+                    || trimmed.eq_ignore_ascii_case("payg")
+                {
+                    return "balance".to_string();
+                }
+            }
+        }
+    }
+
+    let billing_mode = str_field(item, &["billing_mode", "billingMode"]);
+    if billing_mode.trim().eq_ignore_ascii_case("subscription") {
+        return "subscription".to_string();
+    }
+
+    if opt_i64_field(item, &["subscription_id", "subscriptionId"]).is_some_and(|id| id > 0) {
+        return "subscription".to_string();
+    }
+
+    if item
+        .pointer("/group/is_subscription")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || item
+            .pointer("/group/subscription_type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("subscription"))
+        || item
+            .pointer("/group/billing_type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("subscription"))
+    {
+        return "subscription".to_string();
+    }
+
+    String::new()
+}
+
+/// 将前端传入的 `billing_type` 筛选值规范化为 Sub2API 查询参数（`"0"` = 钱包余额，`"1"` = 订阅套餐）
+pub(crate) fn normalize_usage_billing_type_query(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw?.trim();
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("balance") {
+        Some("0")
+    } else if trimmed == "1" || trimmed.eq_ignore_ascii_case("subscription") {
+        Some("1")
+    } else {
+        None
+    }
+}
+
 /// 解析 Sub2API 原生用量日志条目（`GET /api/v1/usage` 或 `GET /v1/account/usage`；1:1 人民币元 `actual_cost`）
 pub(crate) fn parse_sub2_usage_log_item(item: &Value) -> ZhudongLogItem {
     let id = i64_field(item, &["id"]);
@@ -2535,6 +2613,16 @@ pub(crate) fn parse_sub2_usage_log_item(item: &Value) -> ZhudongLogItem {
         item,
         &["total_cost", "totalCost", "actual_cost", "actualCost"],
     ));
+    let billing_type = parse_sub2_usage_billing_type(item);
+    let billing_mode = str_field(item, &["billing_mode", "billingMode"]);
+    let subscription_id =
+        opt_i64_field(item, &["subscription_id", "subscriptionId"]).filter(|&id| id > 0);
+    // 订阅套餐抵扣调用不扣减钱包现金余额，实际钱包扣款记 0.0；折算参考值保留在 actual_cost_cny
+    let cost_cny = if billing_type == "subscription" {
+        0.0
+    } else {
+        actual_cost_cny
+    };
     let duration_ms = i64_field(item, &["duration_ms", "durationMs"]).max(0);
     let first_token_ms = opt_i64_field(item, &["first_token_ms", "firstTokenMs"]);
     let use_time = if duration_ms > 0 {
@@ -2566,7 +2654,7 @@ pub(crate) fn parse_sub2_usage_log_item(item: &Value) -> ZhudongLogItem {
         prompt_tokens: input_tokens,
         completion_tokens: output_tokens,
         quota: 0,
-        cost_cny: actual_cost_cny,
+        cost_cny,
         use_time,
         is_stream: opt_bool_field(item, &["stream", "is_stream", "isStream"]).unwrap_or(true),
         content: str_field(item, &["content", "error_message"]),
@@ -2578,7 +2666,9 @@ pub(crate) fn parse_sub2_usage_log_item(item: &Value) -> ZhudongLogItem {
         total_cost_cny,
         duration_ms,
         first_token_ms,
-        billing_type: str_field(item, &["billing_type", "billingType"]),
+        billing_type,
+        billing_mode,
+        subscription_id,
         api_key_id: opt_i64_field(item, &["api_key_id", "apiKeyId"]),
         group_id: opt_i64_field(item, &["group_id", "groupId"]),
     }
@@ -3730,6 +3820,38 @@ impl ZhudongClient {
             },
             deprecated,
         ))
+    }
+
+    /// 获取单个 API Key 的服务端最新元数据（`GET /api/v1/keys/:id`，仅用于核验 `key_prefix` 与状态，绝不回查远端明文）
+    pub async fn get_key(
+        base_url: &str,
+        auth: &ZhudongAuth,
+        id: i64,
+    ) -> Result<(ZhudongToken, bool), String> {
+        if id <= 0 {
+            return Err("无效的密钥 ID".to_string());
+        }
+        let url = format!("{}/api/v1/keys/{id}", base_url.trim_end_matches('/'));
+        let active_secrets = auth.active_secrets();
+        let (resp, _) = send_zhudong_request(
+            &url,
+            "获取 API 密钥详情失败",
+            RetryPolicy::Idempotent,
+            &active_secrets,
+            |client| auth.apply_headers(client.get(&url).timeout(REQUEST_TIMEOUT)),
+        )
+        .await?;
+        let (status, headers, body) = read_response_text(resp).await?;
+        let deprecated = has_legacy_pat_deprecated_header(&headers);
+        let json = parse_sub2_json_and_check(
+            status,
+            &headers,
+            &body,
+            "GET /api/v1/keys/:id",
+            &active_secrets,
+        )?;
+        let data = json.get("data").unwrap_or(&json);
+        Ok((parse_sub2_key_item(data, &HashMap::new()), deprecated))
     }
 
     /// 获取建/轮换 Key 所需的二次验证因子（`GET /api/v1/user/security/verification-factors`）
@@ -5132,6 +5254,8 @@ impl ZhudongClient {
                     .and_then(unix_ts_to_shanghai_date)
             });
 
+        let billing_type_param = normalize_usage_billing_type_query(query.billing_type.as_deref());
+
         let mut logs_url =
             url::Url::parse(&format!("{}/api/v1/usage", base_url.trim_end_matches('/')))
                 .map_err(|e| format!("构造用量日志地址失败: {e}"))?;
@@ -5153,6 +5277,9 @@ impl ZhudongClient {
                 .filter(|s| !s.is_empty())
             {
                 pairs.append_pair("model", m);
+            }
+            if let Some(bt) = billing_type_param {
+                pairs.append_pair("billing_type", bt);
             }
             if let Some(ref sd) = start_date {
                 pairs.append_pair("start_date", sd);
@@ -5184,6 +5311,9 @@ impl ZhudongClient {
                 .filter(|s| !s.is_empty())
             {
                 pairs.append_pair("model", m);
+            }
+            if let Some(bt) = billing_type_param {
+                pairs.append_pair("billing_type", bt);
             }
             if let Some(ref sd) = start_date {
                 pairs.append_pair("start_date", sd);
@@ -5247,7 +5377,7 @@ impl ZhudongClient {
         let (raw_items, total, resp_page, resp_size) = parse_paginated_array(data, page, page_size);
         let items: Vec<ZhudongLogItem> = raw_items.iter().map(parse_sub2_usage_log_item).collect();
 
-        let page_cny: f64 = round_cny(items.iter().map(|i| i.actual_cost_cny).sum());
+        let page_cny: f64 = round_cny(items.iter().map(|i| i.cost_cny).sum());
         let total_prompt: i64 = items.iter().map(|i| i.prompt_tokens).sum();
         let total_completion: i64 = items.iter().map(|i| i.completion_tokens).sum();
         let page_tokens = total_prompt.saturating_add(total_completion);
@@ -5390,7 +5520,7 @@ impl ZhudongClient {
                 .take(page_size as usize)
                 .collect();
 
-            let page_cny = round_cny(paged_items.iter().map(|i| i.actual_cost_cny).sum());
+            let page_cny = round_cny(paged_items.iter().map(|i| i.cost_cny).sum());
             let total_prompt: i64 = paged_items.iter().map(|i| i.prompt_tokens).sum();
             let total_completion: i64 = paged_items.iter().map(|i| i.completion_tokens).sum();
             let page_tokens = total_prompt.saturating_add(total_completion);
@@ -5431,7 +5561,7 @@ impl ZhudongClient {
         raw_page
             .items
             .retain(|item| item.token_name.to_ascii_lowercase().contains(&needle_lower));
-        let page_cny = round_cny(raw_page.items.iter().map(|i| i.actual_cost_cny).sum());
+        let page_cny = round_cny(raw_page.items.iter().map(|i| i.cost_cny).sum());
         let total_prompt: i64 = raw_page.items.iter().map(|i| i.prompt_tokens).sum();
         let total_completion: i64 = raw_page.items.iter().map(|i| i.completion_tokens).sum();
         let page_tokens = total_prompt.saturating_add(total_completion);
@@ -5546,20 +5676,30 @@ impl ZhudongClient {
             items.retain(|i| i.token_name.to_ascii_lowercase().contains(&needle_lower));
             total = items.len();
         }
-        let page_cny = round_cny(items.iter().map(|i| i.actual_cost_cny).sum());
+        let billing_filter = normalize_usage_billing_type_query(query.billing_type.as_deref());
+        if let Some(bt) = billing_filter {
+            items.retain(|i| match bt {
+                "1" => i.billing_type == "subscription",
+                "0" => i.billing_type != "subscription",
+                _ => true,
+            });
+            total = items.len();
+        }
+        let has_local_filter = filtered_by_token.is_some() || billing_filter.is_some();
+        let page_cny = round_cny(items.iter().map(|i| i.cost_cny).sum());
         let total_prompt: i64 = items.iter().map(|i| i.prompt_tokens).sum();
         let total_completion: i64 = items.iter().map(|i| i.completion_tokens).sum();
-        let summary_cost = if filtered_by_token.is_some() {
+        let summary_cost = if has_local_filter {
             None
         } else {
             opt_f64_field(data, &["total_actual_cost", "actual_cost", "total_cost"]).map(round_cny)
         };
-        let summary_tokens = if filtered_by_token.is_some() {
+        let summary_tokens = if has_local_filter {
             None
         } else {
             opt_i64_field(data, &["total_tokens"])
         };
-        let is_agg = filtered_by_token.is_none()
+        let is_agg = !has_local_filter
             && (summary_cost.is_some() || (resp_page <= 1 && total <= items.len()));
 
         Ok(ZhudongLogsPage {
@@ -5572,7 +5712,11 @@ impl ZhudongClient {
                 total_prompt_tokens: total_prompt,
                 total_completion_tokens: total_completion,
                 total_requests: total.min(100_000),
-                period_cny: Some(summary_cost.unwrap_or(page_cny)),
+                period_cny: if is_agg {
+                    Some(summary_cost.unwrap_or(page_cny))
+                } else {
+                    None
+                },
                 period_tokens: summary_tokens
                     .or(Some(total_prompt.saturating_add(total_completion))),
                 is_period_aggregate: is_agg,
@@ -6808,6 +6952,77 @@ mod tests {
         assert_eq!(parsed.total_input_tokens, 10_000);
         assert!((parsed.cache_hit_rate.unwrap() - 0.9).abs() < 1e-6);
         assert_eq!(parsed.token_name, "main-key");
+    }
+
+    #[test]
+    fn parse_sub2_usage_log_item_distinguishes_integer_subscription_and_wallet_overflow() {
+        let subscription_row = serde_json::json!({
+            "id": 9001,
+            "created_at": "2026-12-23T05:53:36+08:00",
+            "model": "deepseek-v4.1-flash",
+            "api_key_id": 18,
+            "api_key": {"name": "deepseek不限量科研卡专属"},
+            "group_id": 28,
+            "group": {"name": "deepseek不限量科研卡专属", "is_subscription": true},
+            "billing_type": 1,
+            "billing_mode": "token",
+            "subscription_id": 42,
+            "input_tokens": 667,
+            "output_tokens": 497,
+            "cache_read_tokens": 527_360,
+            "cache_creation_tokens": 0,
+            "actual_cost": 0.0264,
+            "total_cost": 0.0264,
+            "duration_ms": 13_800
+        });
+        let sub_parsed = parse_sub2_usage_log_item(&subscription_row);
+        assert_eq!(sub_parsed.billing_type, "subscription");
+        assert_eq!(sub_parsed.billing_mode, "token");
+        assert_eq!(sub_parsed.subscription_id, Some(42));
+        assert!((sub_parsed.cost_cny - 0.0).abs() < 1e-9);
+        assert!((sub_parsed.actual_cost_cny - 0.0264).abs() < 1e-6);
+        assert!((sub_parsed.total_cost_cny - 0.0264).abs() < 1e-6);
+
+        // Explicit billing_type: 0 on a subscription group represents wallet overflow — must stay balance!
+        let overflow_row = serde_json::json!({
+            "id": 9002,
+            "created_at": "2026-12-23T05:54:00+08:00",
+            "model": "deepseek-v4.1-flash",
+            "group": {"name": "deepseek不限量科研卡专属", "is_subscription": true},
+            "billing_type": 0,
+            "subscription_id": 42,
+            "actual_cost": 0.0264,
+            "total_cost": 0.0264
+        });
+        let overflow_parsed = parse_sub2_usage_log_item(&overflow_row);
+        assert_eq!(overflow_parsed.billing_type, "balance");
+        assert!((overflow_parsed.cost_cny - 0.0264).abs() < 1e-6);
+        assert!((overflow_parsed.actual_cost_cny - 0.0264).abs() < 1e-6);
+
+        // Fallback when billing_type is omitted but subscription_id > 0
+        let fallback_sub_row = serde_json::json!({
+            "id": 9003,
+            "model": "deepseek-v4.1-flash",
+            "subscription_id": 99,
+            "actual_cost": 0.05
+        });
+        let fallback_parsed = parse_sub2_usage_log_item(&fallback_sub_row);
+        assert_eq!(fallback_parsed.billing_type, "subscription");
+        assert!((fallback_parsed.cost_cny - 0.0).abs() < 1e-9);
+        assert!((fallback_parsed.actual_cost_cny - 0.05).abs() < 1e-6);
+
+        assert_eq!(
+            normalize_usage_billing_type_query(Some("balance")),
+            Some("0")
+        );
+        assert_eq!(normalize_usage_billing_type_query(Some("0")), Some("0"));
+        assert_eq!(
+            normalize_usage_billing_type_query(Some("subscription")),
+            Some("1")
+        );
+        assert_eq!(normalize_usage_billing_type_query(Some("1")), Some("1"));
+        assert_eq!(normalize_usage_billing_type_query(Some("all")), None);
+        assert_eq!(normalize_usage_billing_type_query(None), None);
     }
 
     #[test]

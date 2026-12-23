@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::sync_utils::MutexExt;
 
 use super::types::{
-    canonicalize_zhudong_base_url, is_legacy_zhudong_host, is_masked_api_key, is_personal_api_key,
-    mask_secret, normalize_api_key, ZhudongSessionSnapshot, ZhudongUserProfile, AUTH_MODE_API_KEY,
+    canonicalize_zhudong_base_url, extract_literal_key_prefix, is_legacy_zhudong_host,
+    is_masked_api_key, is_personal_api_key, local_plaintext_matches_server_prefix, mask_secret,
+    normalize_api_key, ZhudongSessionSnapshot, ZhudongUserProfile, AUTH_MODE_API_KEY,
     AUTH_MODE_LEGACY_PAT, AUTH_MODE_PASSWORD_JWT, AUTH_MODE_PERSONAL_API_KEY, DEFAULT_BASE_URL,
     LEGACY_AUTH_MODE_ACCESS_TOKEN, LEGACY_AUTH_MODE_WEB_SESSION,
 };
@@ -51,6 +52,17 @@ const ALL_AUTH_SECRET_KEYS: &[&str] = &[
     LEGACY_SECRET_WEB_COOKIE,
     LEGACY_SECRET_ACCESS_TOKEN,
 ];
+
+/// 按服务端 `key_prefix` 校验读取本地加密明文库的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalSecretLookup {
+    /// 命中本地明文且通过服务端 `key_prefix` 校验（或服务端未提供有效前缀）
+    Matched(String),
+    /// 本地明文库中无此 `key_id` 的有效明文
+    Missing,
+    /// 命中本地明文但与服务端最新 `key_prefix` 不一致，已原子清理该陈旧条目
+    StaleEvicted,
+}
 
 /// 切换至诛冬线路前记录的本地原有配置还原目标（仅存 ID / 模型名 / 部署模式，绝不存明文密钥）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +739,7 @@ impl ZhudongStore {
     }
 
     /// 按 `(base_url, key_id)` 读取解密后的本地托管明文 `sk-...`；不存在或不可解密时返回 `Ok(None)`。
+    #[cfg(test)]
     pub fn get_local_api_key_secret(&self, base_url: &str, key_id: i64) -> Result<Option<String>> {
         if key_id <= 0 {
             return Ok(None);
@@ -755,6 +768,7 @@ impl ZhudongStore {
     }
 
     /// 单次持锁批量读取指定 `base_url` 下全部本地托管的明文 `sk-...` 映射（供列表接口高效回填）。
+    #[cfg(test)]
     pub fn get_local_api_key_secrets_map(&self, base_url: &str) -> Result<BTreeMap<i64, String>> {
         let _guard = self.lock.lock_recover();
         let data = self.read_persisted().unwrap_or_default();
@@ -803,6 +817,174 @@ impl ZhudongStore {
         } else {
             Ok(false)
         }
+    }
+
+    /// 单次持锁按 `(base_url, key_id)` 读取解密后的本地明文并与服务端 `server_prefix` 核对；
+    /// 若缓存明文与服务端最新前缀不匹配，则原子删除该陈旧条目并返回 [`LocalSecretLookup::StaleEvicted`]。
+    pub fn get_local_api_key_secret_for_prefix(
+        &self,
+        base_url: &str,
+        key_id: i64,
+        server_prefix: &str,
+    ) -> Result<LocalSecretLookup> {
+        if key_id <= 0 {
+            return Ok(LocalSecretLookup::Missing);
+        }
+        let _guard = self.lock.lock_recover();
+        let data = self.read_persisted().unwrap_or_default();
+        let Some(master_key) = self.read_vault_master_key_locked(&data)? else {
+            return Ok(LocalSecretLookup::Missing);
+        };
+        let mut vault = match self.read_vault_file_locked() {
+            Ok(v) => v,
+            Err(_) => return Ok(LocalSecretLookup::Missing),
+        };
+        let entry_key = vault_entry_key(base_url, key_id);
+        let Some(sealed) = vault.entries.get(&entry_key) else {
+            return Ok(LocalSecretLookup::Missing);
+        };
+        match decrypt_vault_value(&master_key, &entry_key, sealed) {
+            Ok(plain) if !plain.trim().is_empty() && !is_masked_api_key(&plain) => {
+                if local_plaintext_matches_server_prefix(&plain, server_prefix) {
+                    Ok(LocalSecretLookup::Matched(plain))
+                } else {
+                    vault.entries.remove(&entry_key);
+                    if let Err(err) = self.write_vault_file_locked(&vault) {
+                        log::warn!(
+                            "[ZhudongStore] 清理前缀不匹配的过期本地密钥失败 (key_id={key_id}): {err}"
+                        );
+                    } else {
+                        log::warn!(
+                            "[ZhudongStore] 检测到本地缓存密钥与服务端最新前缀不一致（疑似跨端轮换），已自动清理陈旧缓存 (key_id={key_id})"
+                        );
+                    }
+                    Ok(LocalSecretLookup::StaleEvicted)
+                }
+            }
+            Ok(_) => Ok(LocalSecretLookup::Missing),
+            Err(err) => {
+                log::warn!("[ZhudongStore] 解密本地 API Key 失败 (key_id={key_id}): {err}");
+                Ok(LocalSecretLookup::Missing)
+            }
+        }
+    }
+
+    /// 单次持锁批量读取并按服务端 `key_prefix` 核对指定 `base_url` 下的本地托管明文映射：
+    /// - 对 `server_prefixes` 中存在且前缀不匹配的陈旧缓存条目，原子从本地密钥库清理且不返回；
+    /// - 不在 `server_prefixes` 中的条目保持原样不误删（兼容分页或搜索筛选列表）。
+    /// 返回 `(有效明文映射, 已清理的过期 key_id 列表)`。
+    pub fn reconcile_local_api_key_secrets_map(
+        &self,
+        base_url: &str,
+        server_prefixes: &BTreeMap<i64, String>,
+    ) -> Result<(BTreeMap<i64, String>, Vec<i64>)> {
+        let _guard = self.lock.lock_recover();
+        let data = self.read_persisted().unwrap_or_default();
+        let Some(master_key) = self.read_vault_master_key_locked(&data)? else {
+            return Ok((BTreeMap::new(), Vec::new()));
+        };
+        let mut vault = match self.read_vault_file_locked() {
+            Ok(v) => v,
+            Err(_) => return Ok((BTreeMap::new(), Vec::new())),
+        };
+        let prefix = vault_base_prefix(base_url);
+        let mut matched = BTreeMap::new();
+        let mut stale_entry_keys: Vec<(i64, String)> = Vec::new();
+        for (entry_key, sealed) in &vault.entries {
+            let Some(id_str) = entry_key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(key_id) = id_str.parse::<i64>() else {
+                continue;
+            };
+            if key_id <= 0 {
+                continue;
+            }
+            if let Ok(plain) = decrypt_vault_value(&master_key, entry_key, sealed) {
+                if plain.trim().is_empty() || is_masked_api_key(&plain) {
+                    continue;
+                }
+                if let Some(server_prefix) = server_prefixes.get(&key_id) {
+                    if !local_plaintext_matches_server_prefix(&plain, server_prefix) {
+                        stale_entry_keys.push((key_id, entry_key.clone()));
+                        continue;
+                    }
+                }
+                matched.insert(key_id, plain);
+            }
+        }
+
+        let mut evicted_ids = Vec::with_capacity(stale_entry_keys.len());
+        if !stale_entry_keys.is_empty() {
+            for (key_id, entry_key) in stale_entry_keys {
+                if vault.entries.remove(&entry_key).is_some() {
+                    evicted_ids.push(key_id);
+                }
+            }
+            if !evicted_ids.is_empty() {
+                if let Err(err) = self.write_vault_file_locked(&vault) {
+                    log::warn!(
+                        "[ZhudongStore] 批量清理过期本地密钥失败 (key_ids={evicted_ids:?}): {err}"
+                    );
+                } else {
+                    log::warn!(
+                        "[ZhudongStore] 检测到本地缓存密钥与服务端最新前缀不一致（疑似跨端轮换），已自动清理陈旧缓存 (key_ids={evicted_ids:?})"
+                    );
+                }
+            }
+        }
+        Ok((matched, evicted_ids))
+    }
+
+    /// 单次持锁原子清理与服务端最新 `key_prefix` 不匹配的本地缓存明文条目：
+    /// 仅当当前持锁重读解密的明文仍不匹配 `server_prefix` 时才删除，避免竞态误删并发刚写入的新明文。
+    pub fn purge_mismatched_local_api_key_secrets(
+        &self,
+        base_url: &str,
+        expected_prefixes: &[(i64, String)],
+    ) -> Result<Vec<i64>> {
+        if expected_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.lock.lock_recover();
+        let data = self.read_persisted().unwrap_or_default();
+        let Some(master_key) = self.read_vault_master_key_locked(&data)? else {
+            return Ok(Vec::new());
+        };
+        let mut vault = match self.read_vault_file_locked() {
+            Ok(v) => v,
+            Err(_) => return Ok(Vec::new()),
+        };
+
+        let mut evicted_ids = Vec::new();
+        for (key_id, server_prefix) in expected_prefixes {
+            if *key_id <= 0 {
+                continue;
+            }
+            let literal = extract_literal_key_prefix(server_prefix);
+            if literal.is_empty() || literal.eq_ignore_ascii_case("sk-") {
+                continue;
+            }
+            let entry_key = vault_entry_key(base_url, *key_id);
+            let should_remove = match vault.entries.get(&entry_key) {
+                Some(sealed) => match decrypt_vault_value(&master_key, &entry_key, sealed) {
+                    Ok(plain) => !local_plaintext_matches_server_prefix(&plain, server_prefix),
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            if should_remove && vault.entries.remove(&entry_key).is_some() {
+                evicted_ids.push(*key_id);
+            }
+        }
+
+        if !evicted_ids.is_empty() {
+            self.write_vault_file_locked(&vault)?;
+            log::warn!(
+                "[ZhudongStore] 已原子清理与服务端前缀不匹配的本地陈旧密钥缓存 (key_ids={evicted_ids:?})"
+            );
+        }
+        Ok(evicted_ids)
     }
 
     // ========================================================================
@@ -1673,5 +1855,85 @@ mod tests {
         assert_eq!(store.get_pre_zhudong_restore("claude"), Some(target));
         store.clear_pre_zhudong_restore("claude").unwrap();
         assert!(store.get_pre_zhudong_restore("claude").is_none());
+    }
+
+    #[test]
+    fn local_vault_prefix_reconciliation_evicts_stale_and_preserves_valid_and_out_of_page_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let mem = MemorySecrets::default();
+        let store = ZhudongStore::with_backend(path, Some(Box::new(mem)));
+
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 22073, "sk-oldv3-pc-cached-key-1126")
+            .unwrap();
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 22074, "sk-good1-active-key-123456")
+            .unwrap();
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 22075, "sk-page2-untouched-999999")
+            .unwrap();
+
+        let mut server_prefixes = BTreeMap::new();
+        server_prefixes.insert(22073, "sk-newv4".to_string()); // rotated on mobile
+        server_prefixes.insert(22074, "sk-good1".to_string()); // still matches
+                                                               // 22075 intentionally absent (e.g. another page / search filter)
+
+        let (matched, evicted) = store
+            .reconcile_local_api_key_secrets_map(DEFAULT_BASE_URL, &server_prefixes)
+            .unwrap();
+        assert_eq!(evicted, vec![22073]);
+        assert!(!matched.contains_key(&22073));
+        assert_eq!(
+            matched.get(&22074).map(String::as_str),
+            Some("sk-good1-active-key-123456")
+        );
+        assert_eq!(
+            matched.get(&22075).map(String::as_str),
+            Some("sk-page2-untouched-999999")
+        );
+
+        // Stale entry #22073 must be gone from disk vault
+        assert_eq!(
+            store
+                .get_local_api_key_secret(DEFAULT_BASE_URL, 22073)
+                .unwrap(),
+            None
+        );
+
+        // Single-entry lookup evicts stale entry atomically and returns StaleEvicted -> then Missing
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 22090, "sk-stale-old-key-000001")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_local_api_key_secret_for_prefix(DEFAULT_BASE_URL, 22090, "sk-fresh")
+                .unwrap(),
+            LocalSecretLookup::StaleEvicted
+        );
+        assert_eq!(
+            store
+                .get_local_api_key_secret_for_prefix(DEFAULT_BASE_URL, 22090, "sk-fresh")
+                .unwrap(),
+            LocalSecretLookup::Missing
+        );
+
+        // Race-safe purge must NOT remove a freshly saved key that already matches the new prefix
+        store
+            .save_local_api_key_secret(DEFAULT_BASE_URL, 22091, "sk-fresh-new-key-999999")
+            .unwrap();
+        let purged = store
+            .purge_mismatched_local_api_key_secrets(
+                DEFAULT_BASE_URL,
+                &[(22091, "sk-fresh".to_string())],
+            )
+            .unwrap();
+        assert!(purged.is_empty());
+        assert_eq!(
+            store
+                .get_local_api_key_secret_for_prefix(DEFAULT_BASE_URL, 22091, "sk-fresh")
+                .unwrap(),
+            LocalSecretLookup::Matched("sk-fresh-new-key-999999".to_string())
+        );
     }
 }

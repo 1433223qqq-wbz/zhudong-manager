@@ -31,7 +31,8 @@ use crate::store::AppState;
 
 use super::store::{PreZhudongRestoreTarget, ZhudongStore};
 use super::types::{
-    deterministic_provider_id, is_known_zhudong_host, is_masked_api_key, normalize_api_key,
+    deterministic_provider_id, format_local_secret_stale_error, is_known_zhudong_host,
+    is_masked_api_key, local_plaintext_matches_server_prefix, normalize_api_key,
     ZhudongAppSyncStatus, ZhudongBridgedProvider, ZhudongInjectRequest, ZhudongInjectResult,
     ZhudongLegacyMigrationReport, DEFAULT_BASE_URL, LEGACY_ZHUDONG_HOSTS,
 };
@@ -629,6 +630,16 @@ pub fn build_bridged_provider(
             "检测到脱敏密钥（含 * 号），已阻止写入客户端配置；请刷新密钥列表或重新登录后重试"
                 .to_string(),
         );
+    }
+    if let Some(expected_prefix) = request
+        .key_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !local_plaintext_matches_server_prefix(&api_key, expected_prefix) {
+            return Err(format_local_secret_stale_error(expected_prefix));
+        }
     }
 
     let group = request.group.trim();
@@ -3593,6 +3604,7 @@ mod tests {
             app: app.to_string(),
             token_id: Some(99),
             api_key: "raw_secret_key_without_prefix".to_string(),
+            key_prefix: None,
             token_name: "主力开发".to_string(),
             group: group.to_string(),
             model: None,
@@ -4314,6 +4326,7 @@ mod tests {
             app: "dsh".into(),
             token_id: Some(18448),
             api_key: "sk-abcd**********gjTb".into(),
+            key_prefix: None,
             token_name: "默认密钥".into(),
             group: "deepseek".into(),
             model: Some("deepseek-chat".into()),
@@ -4328,6 +4341,20 @@ mod tests {
         let err = build_bridged_provider(&AppType::Dsh, DEFAULT_BASE_URL, &req)
             .expect_err("masked key must be rejected before writing any client config");
         assert!(err.contains("脱敏密钥"));
+    }
+
+    #[test]
+    fn build_bridged_provider_rejects_mismatched_key_prefix_and_accepts_match() {
+        let mut req = sample_request("codex", "deepseek不限量卡专属");
+        req.api_key = "sk-oldv3-revoked-secret-12345".into();
+        req.key_prefix = Some("sk-newv4".into());
+        let err = build_bridged_provider(&AppType::Codex, DEFAULT_BASE_URL, &req)
+            .expect_err("stale plaintext mismatching server key_prefix must be rejected");
+        assert!(err.contains("[LOCAL_KEY_SECRET_STALE]"));
+        assert!(err.contains("sk-newv4****"));
+
+        req.key_prefix = Some("sk-oldv3".into());
+        assert!(build_bridged_provider(&AppType::Codex, DEFAULT_BASE_URL, &req).is_ok());
     }
 
     #[test]

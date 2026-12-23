@@ -701,6 +701,7 @@ export interface ZhudongLogsQuery {
   startDate?: string;
   endDate?: string;
   timezone?: string;
+  billingType?: "balance" | "subscription" | "";
 }
 
 export interface ZhudongLogsSummary {
@@ -723,7 +724,7 @@ export interface ZhudongLogItem {
   promptTokens: number;
   completionTokens: number;
   quota: number;
-  /** Native 1:1 CNY cost (equals actualCostCny) */
+  /** Actual wallet cash deducted (0 for subscription-billed calls; equivalent reference value is in actualCostCny) */
   costCny: number;
   actualCostCny?: number;
   totalCostCny?: number;
@@ -731,6 +732,8 @@ export interface ZhudongLogItem {
   durationMs?: number;
   firstTokenMs?: number | null;
   billingType?: string;
+  billingMode?: string;
+  subscriptionId?: number | null;
   apiKeyId?: number | null;
   groupId?: number | null;
   isStream: boolean;
@@ -831,6 +834,7 @@ export interface ZhudongInjectRequest {
   app: AppId;
   tokenId?: number | null;
   apiKey: string;
+  keyPrefix?: string | null;
   tokenName: string;
   group: string;
   model?: string | null;

@@ -30,6 +30,7 @@ import {
 } from "@/config/zhudongCatalog";
 import {
   useZhudongLogs,
+  useZhudongPricing,
   useZhudongQuickKeyBilling,
   useZhudongSession,
   useZhudongUsageSnapshot,
@@ -50,6 +51,7 @@ const UsagePage = lazy(() =>
 
 type UsageSubTab = "site" | "local";
 type BillingRangeMode = "day" | "3d" | "7d";
+type BillingTypeFilter = "all" | "balance" | "subscription";
 
 const MAX_DAY_OFFSET = 6;
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
@@ -213,6 +215,49 @@ export function buildLogCacheTooltip(
   return parts.join(" · ");
 }
 
+/**
+ * 判断单条用量日志是否属于订阅套餐抵扣（不扣钱包余额）：
+ * - 显式 `billingType === "subscription"` / `"1"` 返回 `true`
+ * - 显式 `billingType === "balance"` / `"0"` 返回 `false`（绝不覆盖套餐超额转钱包余额实扣）
+ * - 仅当 `billingType` 缺省时，才回退判断 `billingMode`、`subscriptionId` 或已知订阅分组名
+ */
+export function isSubscriptionUsageLog(
+  log: Pick<
+    ZhudongLogItem,
+    "billingType" | "billingMode" | "subscriptionId" | "group"
+  >,
+  subscriptionGroupNames?: ReadonlySet<string>,
+): boolean {
+  const rawType = log.billingType?.trim().toLowerCase() ?? "";
+  if (
+    rawType === "subscription" ||
+    rawType === "1" ||
+    rawType === "sub" ||
+    rawType === "plan"
+  ) {
+    return true;
+  }
+  if (
+    rawType === "balance" ||
+    rawType === "0" ||
+    rawType === "wallet" ||
+    rawType === "payg"
+  ) {
+    return false;
+  }
+  if ((log.billingMode?.trim().toLowerCase() ?? "") === "subscription") {
+    return true;
+  }
+  if (typeof log.subscriptionId === "number" && log.subscriptionId > 0) {
+    return true;
+  }
+  const groupName = log.group?.trim();
+  if (groupName && subscriptionGroupNames?.has(groupName)) {
+    return true;
+  }
+  return false;
+}
+
 interface LogTypeMeta {
   label: string;
   badgeClass: string;
@@ -263,6 +308,8 @@ export function UsageCenterView({
   const [tokenInput, setTokenInput] = useState("");
   const [appliedModel, setAppliedModel] = useState("");
   const [appliedToken, setAppliedToken] = useState("");
+  const [billingTypeFilter, setBillingTypeFilter] =
+    useState<BillingTypeFilter>("all");
 
   const sessionQuery = useZhudongSession();
   const session = sessionQuery.data;
@@ -277,6 +324,7 @@ export function UsageCenterView({
     setTokenInput("");
     setAppliedModel("");
     setAppliedToken("");
+    setBillingTypeFilter("all");
   }, [
     session?.authenticated,
     session?.authMode,
@@ -398,6 +446,7 @@ export function UsageCenterView({
       pageSize: 20,
       modelName: appliedModel || undefined,
       tokenName: appliedToken || undefined,
+      billingType: billingTypeFilter === "all" ? undefined : billingTypeFilter,
       startDate: activeWindow.startDate,
       endDate: activeWindow.endDate,
       timezone: effectiveTimezone,
@@ -410,6 +459,32 @@ export function UsageCenterView({
   const quickKeyBillingQuery = useZhudongQuickKeyBilling(
     subTab === "site" && isApiKeyMode,
   );
+
+  const pricingQuery = useZhudongPricing(
+    subTab === "site" && canQuerySiteUsage,
+  );
+
+  const subscriptionGroupNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const g of pricingQuery.data?.groups ?? []) {
+      const bt = g.billingType?.trim().toLowerCase() ?? "";
+      const st = g.subscriptionType?.trim().toLowerCase() ?? "";
+      if (g.isSubscription || bt === "subscription" || st === "subscription") {
+        const trimmed = g.name?.trim();
+        if (trimmed) names.add(trimmed);
+      }
+    }
+    for (const g of quickKeyBillingQuery.data?.accountKey?.groups ?? []) {
+      if (g.subscriptionType?.trim().toLowerCase() === "subscription") {
+        const trimmed = g.name?.trim();
+        if (trimmed) names.add(trimmed);
+      }
+    }
+    return names;
+  }, [
+    pricingQuery.data?.groups,
+    quickKeyBillingQuery.data?.accountKey?.groups,
+  ]);
 
   const items = logsQuery.data?.items ?? [];
   const total = logsQuery.data?.total ?? 0;
@@ -426,9 +501,11 @@ export function UsageCenterView({
     isPeriodAggregate: false,
   };
 
-  const hasTextFilter = Boolean(appliedModel || appliedToken);
+  const hasActiveFilter = Boolean(
+    appliedModel || appliedToken || billingTypeFilter !== "all",
+  );
   const snapshot =
-    isAccountLoggedIn && !hasTextFilter ? snapshotQuery.data : undefined;
+    isAccountLoggedIn && !hasActiveFilter ? snapshotQuery.data : undefined;
   const snapshotStats = snapshot?.stats;
 
   const isInitialLoading =
@@ -453,6 +530,47 @@ export function UsageCenterView({
     !hasSnapshotAggregate &&
     !isSinglePagePeriod &&
     summary.periodTokens != null;
+
+  const {
+    hasSubscriptionItems,
+    allUsageItemsAreSubscription,
+    pageSubscriptionEquivalentCny,
+  } = useMemo(() => {
+    let usageCount = 0;
+    let subCount = 0;
+    let subEquivCny = 0;
+    for (const log of items) {
+      if (log.logType !== 2) continue;
+      usageCount += 1;
+      if (isSubscriptionUsageLog(log, subscriptionGroupNames)) {
+        subCount += 1;
+        const refCny =
+          typeof log.actualCostCny === "number" &&
+          Number.isFinite(log.actualCostCny)
+            ? log.actualCostCny
+            : log.costCny;
+        if (Number.isFinite(refCny) && refCny > 0) {
+          subEquivCny += refCny;
+        }
+      }
+    }
+    return {
+      hasSubscriptionItems: subCount > 0,
+      allUsageItemsAreSubscription: usageCount > 0 && usageCount === subCount,
+      pageSubscriptionEquivalentCny: subEquivCny,
+    };
+  }, [items, subscriptionGroupNames]);
+
+  const isPureSubscriptionView =
+    billingTypeFilter === "subscription" ||
+    (billingTypeFilter === "all" &&
+      allUsageItemsAreSubscription &&
+      isSinglePagePeriod);
+  const subscriptionEquivalentTotalCny = hasSnapshotAggregate
+    ? snapshotStats.actualCostCny
+    : summary.periodCny != null && summary.periodCny > 0
+      ? summary.periodCny
+      : pageSubscriptionEquivalentCny;
 
   const topModels = useMemo(() => {
     if (!snapshot?.models || snapshot.models.length === 0) return [];
@@ -748,40 +866,83 @@ export function UsageCenterView({
                   <div className="zd-card rounded-panel p-4">
                     <div className="flex items-center gap-1.5 text-caption text-fg-2">
                       <Coins className="h-3.5 w-3.5 text-action-text" />
-                      {activeWindow.rangePrefix}实扣金额 (CNY)
+                      {isPureSubscriptionView || billingTypeFilter === "balance"
+                        ? `${activeWindow.rangePrefix}钱包实扣 (CNY)`
+                        : hasSubscriptionItems
+                          ? `${activeWindow.rangePrefix}消费 / 折算 (CNY)`
+                          : `${activeWindow.rangePrefix}实扣金额 (CNY)`}
                     </div>
                     <div
                       className={cn(
-                        "mt-1.5 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
+                        "mt-1.5 flex items-center gap-2 text-[22px] font-bold leading-tight tabular-nums text-fg-1 transition-opacity",
                         !logsQuery.isError &&
                           isTransitioningRange &&
                           "opacity-60",
                       )}
                     >
-                      {logsQuery.isError && !hasSnapshotAggregate
-                        ? "—"
-                        : formatCny(displayCny, 4)}
+                      {logsQuery.isError && !hasSnapshotAggregate ? (
+                        "—"
+                      ) : isPureSubscriptionView ? (
+                        <>
+                          <span>¥0.0000</span>
+                          <span className="inline-flex items-center rounded-[5px] bg-success-soft px-1.5 py-0.5 font-sans text-[11px] font-semibold text-success-text">
+                            套餐免扣
+                          </span>
+                        </>
+                      ) : (
+                        formatCny(displayCny, 4)
+                      )}
                     </div>
                     <div
                       className={cn(
-                        "mt-1 text-[11px]",
+                        "mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]",
                         logsQuery.isError && !hasSnapshotAggregate
                           ? "text-danger-text"
                           : "text-fg-3",
                       )}
                     >
-                      {logsQuery.isError && !hasSnapshotAggregate
-                        ? "拉取失败"
-                        : isInitialLoading
-                          ? "统计加载中..."
-                          : hasSnapshotAggregate
-                            ? snapshotStats.totalCostCny >
-                              snapshotStats.actualCostCny + 0.0001
-                              ? `快照聚合 · 原价 ${formatCny(snapshotStats.totalCostCny, 4)}`
-                              : "全区间聚合快照（1:1 实扣）"
-                            : hasPeriodCny
-                              ? "全区间汇总"
-                              : "当前页合计"}
+                      {logsQuery.isError && !hasSnapshotAggregate ? (
+                        "拉取失败"
+                      ) : isInitialLoading ? (
+                        "统计加载中..."
+                      ) : isPureSubscriptionView ? (
+                        <span>
+                          套餐抵扣折算{" "}
+                          {formatCny(subscriptionEquivalentTotalCny, 4)}
+                          （不扣钱包余额）
+                        </span>
+                      ) : billingTypeFilter === "balance" ? (
+                        <span>
+                          {hasPeriodCny
+                            ? "仅统计钱包余额实扣（全区间汇总）"
+                            : "仅统计钱包余额实扣（当前页合计）"}
+                        </span>
+                      ) : hasSubscriptionItems ? (
+                        <>
+                          <span>含套餐抵扣折算（套餐调用不扣余额）</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBillingTypeFilter("balance");
+                              setPage(1);
+                            }}
+                            className="font-medium text-action-text underline-offset-2 hover:underline"
+                          >
+                            仅看钱包实扣
+                          </button>
+                        </>
+                      ) : hasSnapshotAggregate ? (
+                        snapshotStats.totalCostCny >
+                        snapshotStats.actualCostCny + 0.0001 ? (
+                          `快照聚合 · 原价 ${formatCny(snapshotStats.totalCostCny, 4)}`
+                        ) : (
+                          "全区间聚合快照（1:1 实扣）"
+                        )
+                      ) : hasPeriodCny ? (
+                        "全区间汇总"
+                      ) : (
+                        "当前页合计"
+                      )}
                     </div>
                   </div>
                   <div className="zd-card rounded-panel p-4">
@@ -895,10 +1056,14 @@ export function UsageCenterView({
                     <div className="flex items-center justify-between text-caption">
                       <span className="inline-flex items-center gap-1.5 font-semibold text-fg-1">
                         <Layers className="h-3.5 w-3.5 text-action-text" />
-                        {activeWindow.rangePrefix}热门模型实扣分布
+                        {hasSubscriptionItems
+                          ? `${activeWindow.rangePrefix}热门模型消费 / 折算分布`
+                          : `${activeWindow.rangePrefix}热门模型实扣分布`}
                       </span>
                       <span className="text-[11px] text-fg-3">
-                        点击模型可快速筛选下方明细
+                        {hasSubscriptionItems
+                          ? "含套餐抵扣折算（不扣余额） · 点击模型快速筛选"
+                          : "点击模型可快速筛选下方明细"}
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-2">
@@ -950,10 +1115,44 @@ export function UsageCenterView({
                       className="w-[180px] text-[12.5px]"
                     />
                   )}
+                  <div
+                    role="group"
+                    aria-label="计费类型筛选"
+                    className="inline-flex items-center gap-0.5 rounded-[8px] bg-subtle p-[3px]"
+                  >
+                    {(
+                      [
+                        { value: "all", label: "全部" },
+                        { value: "balance", label: "钱包余额" },
+                        { value: "subscription", label: "套餐抵扣" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = billingTypeFilter === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setBillingTypeFilter(opt.value);
+                            setPage(1);
+                          }}
+                          className={cn(
+                            "h-control-sm rounded-[5px] px-2 text-caption font-medium transition-colors",
+                            active
+                              ? "bg-surface font-semibold text-fg-1 shadow-sm"
+                              : "text-fg-2 hover:text-fg-1",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                   <Button type="submit" variant="solid" size="compact">
                     筛选
                   </Button>
-                  {hasTextFilter && (
+                  {hasActiveFilter && (
                     <Button
                       type="button"
                       variant="quiet"
@@ -963,6 +1162,7 @@ export function UsageCenterView({
                         setTokenInput("");
                         setAppliedModel("");
                         setAppliedToken("");
+                        setBillingTypeFilter("all");
                         setPage(1);
                       }}
                     >
@@ -1072,7 +1272,7 @@ export function UsageCenterView({
                               colSpan={7}
                               className="px-4 py-10 text-center text-fg-3"
                             >
-                              {appliedModel || appliedToken
+                              {hasActiveFilter
                                 ? "当前时间范围内暂无符合筛选条件的调用记录"
                                 : `${activeWindow.rangePrefix}暂无站内调用记录`}
                             </td>
@@ -1098,11 +1298,30 @@ export function UsageCenterView({
                                   ? trimmedContent
                                   : ""
                                 : "—";
+                            const isSubscription =
+                              log.logType === 2 &&
+                              isSubscriptionUsageLog(
+                                log,
+                                subscriptionGroupNames,
+                              );
                             const actualCny =
                               typeof log.actualCostCny === "number" &&
                               Number.isFinite(log.actualCostCny)
                                 ? log.actualCostCny
                                 : log.costCny;
+                            const standardCny =
+                              typeof log.totalCostCny === "number" &&
+                              Number.isFinite(log.totalCostCny)
+                                ? log.totalCostCny
+                                : actualCny;
+                            const costTooltip = isSubscription
+                              ? actualCny > 0
+                                ? `套餐抵扣（不扣钱包余额） · 参考折算 ${formatCny(actualCny, 4)}`
+                                : "套餐抵扣（不扣钱包余额）"
+                              : log.logType === 2 &&
+                                  standardCny > actualCny + 0.00005
+                                ? `实扣 ${formatCny(actualCny, 4)} · 原价 ${formatCny(standardCny, 4)}`
+                                : undefined;
                             const durationTooltip =
                               log.firstTokenMs != null && log.firstTokenMs > 0
                                 ? `首字延迟 TTFT: ${Math.round(log.firstTokenMs)}ms`
@@ -1143,9 +1362,14 @@ export function UsageCenterView({
                                   <div className="text-fg-1">
                                     {log.tokenName || "—"}
                                   </div>
-                                  {log.group && (
-                                    <div className="text-[11px] text-fg-3">
-                                      {log.group}
+                                  {(log.group || isSubscription) && (
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-fg-3">
+                                      {log.group && <span>{log.group}</span>}
+                                      {isSubscription && (
+                                        <span className="inline-flex items-center rounded-[4px] bg-success-soft px-1 py-px text-[10px] font-medium text-success-text">
+                                          套餐抵扣
+                                        </span>
+                                      )}
                                     </div>
                                   )}
                                 </td>
@@ -1195,18 +1419,37 @@ export function UsageCenterView({
                                     "whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold tabular-nums",
                                     log.logType === 1
                                       ? "text-success-text"
-                                      : log.logType === 2
-                                        ? "text-action-text"
-                                        : "text-fg-3",
+                                      : isSubscription
+                                        ? "text-fg-2"
+                                        : log.logType === 2
+                                          ? "text-action-text"
+                                          : "text-fg-3",
                                   )}
+                                  title={costTooltip}
                                 >
-                                  {log.logType === 1
-                                    ? `+${formatCny(Math.abs(actualCny), 4)}`
-                                    : log.logType === 2
-                                      ? formatCny(actualCny, 4)
-                                      : actualCny > 0
-                                        ? formatCny(actualCny, 4)
-                                        : "—"}
+                                  {log.logType === 1 ? (
+                                    `+${formatCny(Math.abs(actualCny), 4)}`
+                                  ) : isSubscription ? (
+                                    <div className="inline-flex flex-col items-end">
+                                      <span className="inline-flex items-center gap-1.5">
+                                        <span className="inline-flex items-center rounded-[5px] bg-success-soft px-1.5 py-0.5 font-sans text-[10.5px] font-semibold text-success-text">
+                                          套餐免扣
+                                        </span>
+                                        <span>¥0.00</span>
+                                      </span>
+                                      {actualCny > 0 && (
+                                        <span className="mt-0.5 font-mono text-[11px] font-normal text-fg-3">
+                                          折算 {formatCny(actualCny, 4)}
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : log.logType === 2 ? (
+                                    formatCny(actualCny, 4)
+                                  ) : actualCny > 0 ? (
+                                    formatCny(actualCny, 4)
+                                  ) : (
+                                    "—"
+                                  )}
                                 </td>
                               </tr>
                             );

@@ -1573,7 +1573,7 @@ export function MyAiAppsView({
     }
     const expectedPrefix = saveSecretTarget.keyPrefix?.trim();
     if (expectedPrefix && expectedPrefix.startsWith("sk-")) {
-      const literalPrefix = expectedPrefix.split(/[*•…]|\.\.\./)[0];
+      const literalPrefix = expectedPrefix.split(/[*•…]|\.\.\./)[0].trim();
       if (literalPrefix.length > 3 && !cleaned.startsWith(literalPrefix)) {
         toast.warning(
           `粘贴的密钥前缀与「${saveSecretTarget.name}」记录的 ${expectedPrefix} 不一致，请核对是否为同一把密钥`,
@@ -1830,6 +1830,7 @@ export function MyAiAppsView({
         app: targetConfigAppId,
         tokenId: created.id > 0 ? created.id : null,
         apiKey: created.key,
+        keyPrefix: created.keyPrefix || null,
         tokenName: created.name,
         group,
         model,
@@ -1913,6 +1914,7 @@ export function MyAiAppsView({
         app: targetConfigAppId,
         tokenId: token.id > 0 ? token.id : null,
         apiKey: token.key,
+        keyPrefix: token.keyPrefix || null,
         tokenName: token.name,
         group: token.group || "default",
         model: trimmedModel,
@@ -2210,6 +2212,7 @@ export function MyAiAppsView({
         app: configAppId,
         tokenId: tok.id > 0 ? tok.id : null,
         apiKey: tok.key,
+        keyPrefix: tok.keyPrefix || null,
         tokenName: tok.name,
         group,
         model: batchModel,
@@ -3715,18 +3718,12 @@ export function MyAiAppsView({
                                     onClick={() => {
                                       const runId = accountRunIdRef.current;
                                       void (async () => {
-                                        let rawKey = token.key;
-                                        if (
-                                          (!rawKey ||
-                                            rawKey.includes("*") ||
-                                            rawKey.includes("•")) &&
+                                        let rawKey =
                                           token.id > 0
-                                        ) {
-                                          rawKey =
-                                            await zhudongApi.revealTokenKey(
-                                              token.id,
-                                            );
-                                        }
+                                            ? await zhudongApi.revealTokenKey(
+                                                token.id,
+                                              )
+                                            : token.key;
                                         if (
                                           !mountedRef.current ||
                                           accountRunIdRef.current !== runId
@@ -3769,6 +3766,23 @@ export function MyAiAppsView({
                                           "LOCAL_KEY_SECRET_MISSING"
                                         ) {
                                           handleOpenSaveSecretModal(token);
+                                          return;
+                                        }
+                                        if (
+                                          parsed.code ===
+                                            "LOCAL_KEY_SECRET_STALE" ||
+                                          parsed.code === "API_KEY_NOT_FOUND"
+                                        ) {
+                                          void tokensQuery.refetch();
+                                          toast.warning(
+                                            "本地缓存的密钥已失效",
+                                            {
+                                              description:
+                                                parsed.message ||
+                                                extractErrorMessage(error) ||
+                                                undefined,
+                                            },
+                                          );
                                           return;
                                         }
                                         toast.error("复制密钥失败", {

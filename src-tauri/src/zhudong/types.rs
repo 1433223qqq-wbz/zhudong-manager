@@ -1145,6 +1145,8 @@ pub struct ZhudongLogsQuery {
     pub end_date: Option<String>,
     #[serde(default)]
     pub timezone: Option<String>,
+    #[serde(default)]
+    pub billing_type: Option<String>,
 }
 
 /// 站内调用日志分页结果
@@ -1174,7 +1176,7 @@ pub struct ZhudongLogsSummary {
     pub is_period_aggregate: bool,
 }
 
-/// 单条站内账单日志（`cost_cny === actual_cost_cny`，原生 1:1 人民币元）
+/// 单条站内账单日志（原生 1:1 人民币元；订阅套餐调用 `billing_type == "subscription"` 时 `cost_cny == 0.0`，折算参考值保留在 `actual_cost_cny`）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZhudongLogItem {
@@ -1210,6 +1212,10 @@ pub struct ZhudongLogItem {
     pub first_token_ms: Option<i64>,
     #[serde(default)]
     pub billing_type: String,
+    #[serde(default)]
+    pub billing_mode: String,
+    #[serde(default)]
+    pub subscription_id: Option<i64>,
     #[serde(default)]
     pub api_key_id: Option<i64>,
     #[serde(default)]
@@ -1439,6 +1445,8 @@ pub struct ZhudongInjectRequest {
     pub app: String,
     pub token_id: Option<i64>,
     pub api_key: String,
+    #[serde(default)]
+    pub key_prefix: Option<String>,
     pub token_name: String,
     pub group: String,
     pub model: Option<String>,
@@ -1457,6 +1465,7 @@ impl std::fmt::Debug for ZhudongInjectRequest {
             .field("app", &self.app)
             .field("token_id", &self.token_id)
             .field("api_key", &"[REDACTED]")
+            .field("key_prefix", &self.key_prefix)
             .field("token_name", &self.token_name)
             .field("group", &self.group)
             .field("model", &self.model)
@@ -1735,6 +1744,74 @@ pub fn normalize_api_key(raw: &str) -> String {
 pub fn is_masked_api_key(key: &str) -> bool {
     let trimmed = key.trim();
     !trimmed.is_empty() && (trimmed.contains('*') || trimmed.contains('•'))
+}
+
+/// 从服务端返回的 `key_prefix`（可能是纯前缀如 `sk-9f2a1`，也可能带脱敏尾缀如 `sk-9f2a1****` /
+/// `sk-9f2a1...` / `sk-9f2a1…` / `sk-9f2a1••••`）中提取字面前缀。
+///
+/// 与前端 `MyAiAppsView.tsx` 手动补录校验的切分口径保持 100% 一致。
+pub fn extract_literal_key_prefix(server_prefix: &str) -> &str {
+    let trimmed = server_prefix.trim();
+    let mut cut = trimmed.len();
+    if let Some(idx) = trimmed.find(['*', '•', '…']) {
+        cut = cut.min(idx);
+    }
+    if let Some(idx) = trimmed.find("...") {
+        cut = cut.min(idx);
+    }
+    trimmed[..cut].trim()
+}
+
+/// 校验本地缓存的明文推理 API Key 是否与服务端最新 `key_prefix` 匹配。
+///
+/// 规则（与 Sub2API `APIKeyPrefixFromPlaintext` 及前端 `MyAiAppsView.tsx` 补录校验保持一致）：
+/// 1. 本地明文为空、仅空白或包含脱敏掩码（`*` / `•` / `…` / `...`）时，返回 `false`。
+/// 2. 服务端 `server_prefix` 为空、仅空白或去掉脱敏尾缀后为空时，视为无前缀可比对，返回 `true`（绝不误拒合法密钥）。
+/// 3. 服务端字面前缀仅为泛前缀 `sk-`（不区分 `SK-`，不含任何区分字符）时，返回 `true`（与前端 `literalPrefix.length > 3` 口径一致）。
+/// 4. 其余非空字面前缀（如 Sub2API 标准 8 位 `sk-9f2a1` 或自定义前缀）：
+///    - `sk-` / `SK-` 开头：要求本地明文（原样去空白或经 `normalize_api_key` 补齐 `sk-` 后）精确以该字面前缀开头（主体区分大小写）；
+///    - 非 `sk-` 自定义前缀：要求本地明文（原样去空白）精确以该字面前缀开头。
+pub fn local_plaintext_matches_server_prefix(plain: &str, server_prefix: &str) -> bool {
+    let trimmed_plain = plain.trim();
+    if trimmed_plain.is_empty()
+        || is_masked_api_key(trimmed_plain)
+        || trimmed_plain.contains("...")
+        || trimmed_plain.contains('…')
+    {
+        return false;
+    }
+
+    let literal_prefix = extract_literal_key_prefix(server_prefix);
+    if literal_prefix.is_empty() || literal_prefix.eq_ignore_ascii_case("sk-") {
+        return true;
+    }
+
+    if literal_prefix.starts_with("sk-") {
+        let normalized_plain = normalize_api_key(trimmed_plain);
+        return trimmed_plain.starts_with(literal_prefix)
+            || normalized_plain.starts_with(literal_prefix);
+    }
+
+    if let Some(rest) = literal_prefix.strip_prefix("SK-") {
+        let normalized_plain = normalize_api_key(trimmed_plain);
+        let lower_prefix = format!("sk-{rest}");
+        return trimmed_plain.starts_with(literal_prefix)
+            || normalized_plain.starts_with(&lower_prefix);
+    }
+
+    trimmed_plain.starts_with(literal_prefix)
+}
+
+/// 构造「本地缓存明文因跨端轮换而过期」的结构化中文错误提示（绝不包含任何明文密钥）。
+pub fn format_local_secret_stale_error(server_prefix: &str) -> String {
+    let display_prefix = extract_literal_key_prefix(server_prefix);
+    if display_prefix.is_empty() || display_prefix.eq_ignore_ascii_case("sk-") {
+        "[LOCAL_KEY_SECRET_STALE] 检测到该密钥可能已在其他设备重新生成或轮换，本地缓存的明文密钥已失效，已阻止写入客户端配置。请先刷新密钥列表，点击「补录本地明文」更新最新密钥，或在本应用内「轮换生成新密钥」".to_string()
+    } else {
+        format!(
+            "[LOCAL_KEY_SECRET_STALE] 检测到该密钥已在其他设备重新生成或轮换，本地缓存的明文与服务端最新前缀（{display_prefix}****）不一致，已阻止写入客户端配置。请先刷新密钥列表，点击「补录本地明文」更新最新密钥，或在本应用内「轮换生成新密钥」"
+        )
+    }
 }
 
 /// 脱敏展示密钥（用于 UI 展示与安全日志，绝不泄漏完整凭据）。
@@ -3094,6 +3171,108 @@ mod tests {
         assert_eq!(normalize_api_key("  sk-abc123 \n"), "sk-abc123");
         assert_eq!(normalize_api_key("SK-AbC123"), "sk-AbC123");
         assert_eq!(normalize_api_key("   "), "");
+    }
+
+    #[test]
+    fn local_plaintext_matches_server_prefix_covers_rotation_and_edge_cases() {
+        // 1. Standard Sub2API 8-char matching prefix (with & without whitespace)
+        assert!(local_plaintext_matches_server_prefix(
+            "sk-9f2a1b3c4d5e6f708192a3b4",
+            "sk-9f2a1"
+        ));
+        assert!(local_plaintext_matches_server_prefix(
+            "  sk-9f2a1b3c4d5e6f708192  \n",
+            "  sk-9f2a1  "
+        ));
+
+        // 2. Cross-device rotated key -> prefix mismatch MUST be rejected
+        assert!(!local_plaintext_matches_server_prefix(
+            "sk-3c8b7f0a1122334455667788",
+            "sk-9f2a1"
+        ));
+        // Case sensitivity on key body after sk-
+        assert!(!local_plaintext_matches_server_prefix(
+            "sk-9f2a1b3c4d5e6f70",
+            "sk-9F2A1"
+        ));
+
+        // 3. Masked server_prefix suffixes (*, •, …, ...) consistent with MyAiAppsView.tsx
+        for suffix in ["****", "...", "••••", "…"] {
+            let masked_prefix = format!("sk-9f2a1{suffix}");
+            assert!(
+                local_plaintext_matches_server_prefix("sk-9f2a1b3c4d5e6f70", &masked_prefix),
+                "expected match for {masked_prefix}"
+            );
+            assert!(
+                !local_plaintext_matches_server_prefix("sk-3c8b7f0a11223344", &masked_prefix),
+                "expected mismatch for {masked_prefix}"
+            );
+        }
+
+        // 4. Empty / whitespace / pure-mask / bare "sk-" prefix MUST NOT false-reject valid keys
+        for uninformative in [
+            "",
+            "   ",
+            "****",
+            "...",
+            "••••",
+            "sk-",
+            "SK-",
+            "sk-****",
+            "sk-...",
+        ] {
+            assert!(
+                local_plaintext_matches_server_prefix("sk-9f2a1b3c4d5e6f70", uninformative),
+                "uninformative prefix {uninformative:?} must not false-reject valid key"
+            );
+        }
+
+        // 5. SK- normalization & unprefixed raw body compatibility
+        assert!(local_plaintext_matches_server_prefix(
+            "SK-9f2a1b3c4d5e6f70",
+            "sk-9f2a1"
+        ));
+        assert!(local_plaintext_matches_server_prefix(
+            "sk-9f2a1b3c4d5e6f70",
+            "SK-9f2a1"
+        ));
+        assert!(local_plaintext_matches_server_prefix(
+            "9f2a1b3c4d5e6f70",
+            "sk-9f2a1"
+        ));
+        assert!(!local_plaintext_matches_server_prefix(
+            "3c8b7f0a11223344",
+            "sk-9f2a1"
+        ));
+
+        // 6. Non-sk- custom key prefix
+        assert!(local_plaintext_matches_server_prefix(
+            "fixture1-secret-value-0001",
+            "fixture1"
+        ));
+        assert!(!local_plaintext_matches_server_prefix(
+            "fixture1-secret-value-0001",
+            "fixture2"
+        ));
+
+        // 7. Empty or masked plaintext is ALWAYS rejected even when server_prefix is empty
+        for bad_plain in [
+            "",
+            "   ",
+            "sk-9f2a1****abcd",
+            "sk-9f2a1••••abcd",
+            "sk-9f2a1...abcd",
+            "sk-9f2a1…abcd",
+        ] {
+            assert!(
+                !local_plaintext_matches_server_prefix(bad_plain, ""),
+                "bad plaintext {bad_plain:?} must always be rejected"
+            );
+            assert!(
+                !local_plaintext_matches_server_prefix(bad_plain, "sk-9f2a1"),
+                "bad plaintext {bad_plain:?} must always be rejected"
+            );
+        }
     }
 
     #[test]

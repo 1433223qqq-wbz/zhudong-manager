@@ -10,6 +10,7 @@ import { toast } from "@/lib/toast";
 import {
   isJwtAuthMode,
   isModelPlazaAuthMode,
+  parseZhudongError,
   zhudongApi,
   type ApiKeyLoginInput,
   type PasswordLoginInput,
@@ -837,6 +838,12 @@ export function useZhudongLogs(input?: ZhudongLogsQuery, enabled = true) {
     ...(input?.startDate?.trim() ? { startDate: input.startDate.trim() } : {}),
     ...(input?.endDate?.trim() ? { endDate: input.endDate.trim() } : {}),
     ...(input?.timezone?.trim() ? { timezone: input.timezone.trim() } : {}),
+    ...(input?.billingType?.trim()
+      ? {
+          billingType:
+            input.billingType.trim() as ZhudongLogsQuery["billingType"],
+        }
+      : {}),
   };
   return useQuery({
     queryKey: zhudongKeys.logs(normalizedInput),
@@ -1001,6 +1008,17 @@ export function useZhudongSaveLocalTokenSecret() {
       zhudongApi.saveLocalTokenSecret(params.id, params.apiKey),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: zhudongKeys.tokensRoot });
+    },
+    onError: (error) => {
+      const code = parseZhudongError(error).code;
+      if (
+        code === "LOCAL_KEY_PREFIX_MISMATCH" ||
+        code === "API_KEY_NOT_FOUND"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.tokensRoot,
+        });
+      }
     },
   });
 }
@@ -1167,6 +1185,18 @@ export function useZhudongInjectProvider() {
       });
       await providersApi.updateTrayMenu().catch(() => undefined);
     },
+    onError: (error) => {
+      const code = parseZhudongError(error).code;
+      if (
+        code === "LOCAL_KEY_SECRET_STALE" ||
+        code === "LOCAL_KEY_SECRET_MISSING" ||
+        code === "API_KEY_NOT_FOUND"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.tokensRoot,
+        });
+      }
+    },
   });
 }
 
@@ -1175,6 +1205,18 @@ export function useZhudongBatchInjectProviders() {
   return useMutation({
     mutationFn: (requests: ZhudongInjectRequest[]) =>
       zhudongApi.batchInjectProviders(requests),
+    onError: (error) => {
+      const code = parseZhudongError(error).code;
+      if (
+        code === "LOCAL_KEY_SECRET_STALE" ||
+        code === "LOCAL_KEY_SECRET_MISSING" ||
+        code === "API_KEY_NOT_FOUND"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: zhudongKeys.tokensRoot,
+        });
+      }
+    },
     onSettled: async () => {
       await queryClient.invalidateQueries({
         queryKey: zhudongKeys.syncStatusRoot,
