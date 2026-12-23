@@ -872,6 +872,7 @@ impl ZhudongStore {
     /// 单次持锁批量读取并按服务端 `key_prefix` 核对指定 `base_url` 下的本地托管明文映射：
     /// - 对 `server_prefixes` 中存在且前缀不匹配的陈旧缓存条目，原子从本地密钥库清理且不返回；
     /// - 不在 `server_prefixes` 中的条目保持原样不误删（兼容分页或搜索筛选列表）。
+    ///
     /// 返回 `(有效明文映射, 已清理的过期 key_id 列表)`。
     pub fn reconcile_local_api_key_secrets_map(
         &self,
