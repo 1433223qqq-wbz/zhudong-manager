@@ -23,10 +23,9 @@ use std::time::Duration;
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::config::{
-    atomic_write_private, get_default_app_config_dir, get_legacy_app_config_dir,
-    LEGACY_APP_CONFIG_DIR_NAME,
-};
+#[cfg(windows)]
+use crate::config::LEGACY_APP_CONFIG_DIR_NAME;
+use crate::config::{atomic_write_private, get_default_app_config_dir, get_legacy_app_config_dir};
 use crate::database::SCHEMA_VERSION;
 
 /// 迁移完成标记文件名（位于 `~/.zhudong-manager/` 根目录）。
