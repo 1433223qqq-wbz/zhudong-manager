@@ -67,7 +67,7 @@ function loadInitialDirectorySnapshot(): Promise<DirectoryLoadSnapshot> {
     ]);
 
     const defaultAppConfig =
-      home !== undefined ? joinHomePath(home, ".cc-switch") : undefined;
+      home !== undefined ? joinHomePath(home, ".zhudong-manager") : undefined;
     const defaultDirs = DIRECTORY_APPS.map(({ defaultFolder }) =>
       home !== undefined ? joinHomePath(home, defaultFolder) : undefined,
     );
@@ -87,7 +87,7 @@ function loadInitialDirectorySnapshot(): Promise<DirectoryLoadSnapshot> {
 const computeDefaultAppConfigDir = async (): Promise<string | undefined> => {
   try {
     const home = await getHomeDir();
-    return joinHomePath(home, ".cc-switch");
+    return joinHomePath(home, ".zhudong-manager");
   } catch (error) {
     console.error(
       "[useDirectorySettings] Failed to resolve default app config dir",

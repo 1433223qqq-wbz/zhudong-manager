@@ -4117,7 +4117,7 @@ pub fn create_cli_desktop_shortcut(tool_id: &str) {
         return;
     }
 
-    let launchers_dir = home.join(".cc-switch").join("launchers");
+    let launchers_dir = crate::config::get_default_app_config_dir().join("launchers");
     if let Err(err) = std::fs::create_dir_all(&launchers_dir) {
         log::warn!("[app_launcher] 创建 CLI 启动脚本目录失败（已忽略）: {err}");
         return;
@@ -4201,38 +4201,52 @@ pub fn remove_cli_desktop_shortcut(tool_id: &str) {
 
     let home = crate::config::get_home_dir();
     if !home.as_os_str().is_empty() {
-        let launcher_path = home
-            .join(".cc-switch")
-            .join("launchers")
-            .join(format!("{normalized}.cmd"));
-        match std::fs::remove_file(&launcher_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                log::warn!(
-                    "[app_launcher] 删除 CLI 启动脚本 {} 失败（已忽略）: {err}",
-                    launcher_path.display()
-                );
+        for base_dir in [
+            crate::config::get_default_app_config_dir(),
+            crate::config::get_legacy_app_config_dir(),
+        ] {
+            let launcher_path = base_dir.join("launchers").join(format!("{normalized}.cmd"));
+            match std::fs::remove_file(&launcher_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    log::warn!(
+                        "[app_launcher] 删除 CLI 启动脚本 {} 失败（已忽略）: {err}",
+                        launcher_path.display()
+                    );
+                }
             }
         }
     }
 
-    let marker = format!(r".cc-switch\launchers\{normalized}.cmd");
+    let marker_current = format!(
+        r"{}\launchers\{normalized}.cmd",
+        crate::config::APP_CONFIG_DIR_NAME
+    );
+    let marker_legacy = format!(
+        r"{}\launchers\{normalized}.cmd",
+        crate::config::LEGACY_APP_CONFIG_DIR_NAME
+    );
     let ps_display = escape_ps_single_quote(display_name);
-    let ps_marker = escape_ps_single_quote(&marker);
+    let ps_marker_current = escape_ps_single_quote(&marker_current);
+    let ps_marker_legacy = escape_ps_single_quote(&marker_legacy);
     let ps_script = format!(
         "$ProgressPreference = 'SilentlyContinue'\n\
          $ErrorActionPreference = 'Stop'\n\
          $displayName = '{ps_display}'\n\
-         $marker = '{ps_marker}'\n\
+         $markerCurrent = '{ps_marker_current}'\n\
+         $markerLegacy = '{ps_marker_legacy}'\n\
          $desktop = [Environment]::GetFolderPath('Desktop')\n\
          if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) {{ exit 0 }}\n\
          $lnk = Join-Path $desktop ($displayName + '.lnk')\n\
          if (-not (Test-Path -LiteralPath $lnk)) {{ exit 0 }}\n\
          $ws = New-Object -ComObject WScript.Shell\n\
          $s = $ws.CreateShortcut($lnk)\n\
-         if ($s.Arguments -and $s.Arguments.ToLowerInvariant().Contains($marker.ToLowerInvariant())) {{\n\
-           Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue\n\
+         if ($s.Arguments) {{\n\
+           $argsLower = $s.Arguments.ToLowerInvariant()\n\
+           if ($argsLower.Contains($markerCurrent.ToLowerInvariant()) -or $argsLower.Contains($markerLegacy.ToLowerInvariant())) {{\n\
+             Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue\n\
+           }}\n\
          }}"
     );
 

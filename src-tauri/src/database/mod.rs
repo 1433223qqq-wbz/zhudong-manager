@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 当前 Schema 版本号
 /// 每次修改表结构时递增，并在 schema.rs 中添加相应的迁移逻辑
-pub(crate) const SCHEMA_VERSION: i32 = 31;
+pub(crate) const SCHEMA_VERSION: i32 = 32;
 
 /// 安全地序列化 JSON，避免 unwrap panic
 pub(crate) fn to_json_string<T: Serialize>(value: &T) -> Result<String, AppError> {
@@ -234,7 +234,7 @@ impl Database {
 
     /// 初始化数据库连接并创建表
     ///
-    /// 数据库文件位于 `~/.cc-switch/cc-switch.db`
+    /// 数据库文件位于 `~/.zhudong-manager/cc-switch.db`（若用户配置了自定义目录则位于覆盖目录）
     pub fn init() -> Result<Self, AppError> {
         let db_path = get_app_config_dir().join("cc-switch.db");
         let db_exists = db_path.exists();
@@ -282,6 +282,19 @@ impl Database {
             read_cache,
             route_revisions: Arc::default(),
         };
+
+        // 纵深防御：在执行任何 DDL（create_tables）之前先拦截高于当前应用支持版本的数据库，
+        // 避免直接调用 Database::init() 时对更高版本库落写。
+        {
+            let conn = lock_conn!(db.conn);
+            let version = Self::get_user_version(&conn)?;
+            if version > SCHEMA_VERSION {
+                return Err(AppError::Database(format!(
+                    "数据库版本过新（{version}），当前应用仅支持 {SCHEMA_VERSION}，请升级应用后再尝试。"
+                )));
+            }
+        }
+
         db.create_tables()?;
 
         // Pre-migration backup: only when upgrading from an existing database
@@ -350,6 +363,19 @@ impl Database {
             read_cache,
             route_revisions: Arc::default(),
         };
+
+        // 纵深防御：在执行任何 DDL（create_tables）之前先拦截高于当前应用支持版本的数据库，
+        // 避免直接调用 Database::init() 时对更高版本库落写。
+        {
+            let conn = lock_conn!(db.conn);
+            let version = Self::get_user_version(&conn)?;
+            if version > SCHEMA_VERSION {
+                return Err(AppError::Database(format!(
+                    "数据库版本过新（{version}），当前应用仅支持 {SCHEMA_VERSION}，请升级应用后再尝试。"
+                )));
+            }
+        }
+
         db.create_tables()?;
         db.ensure_model_pricing_seeded()?;
 

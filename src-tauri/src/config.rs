@@ -310,50 +310,32 @@ pub fn get_claude_settings_path() -> PathBuf {
     settings
 }
 
-/// 获取应用配置目录路径 (~/.cc-switch)
+/// 诛冬AI管家独立的默认数据与设备配置目录名（与原版 CC Switch 的 `.cc-switch` 彻底隔离）。
+pub const APP_CONFIG_DIR_NAME: &str = ".zhudong-manager";
+
+/// 历史目录名（原版 CC Switch 及诛冬AI管家 v0.2.3 及之前使用），仅用于一次性只读兼容迁移与旧快捷方式清理。
+pub const LEGACY_APP_CONFIG_DIR_NAME: &str = ".cc-switch";
+
+/// 获取默认设备级应用配置目录路径（`~/.zhudong-manager`，不受 `app_config_dir` 覆盖影响）。
+pub fn get_default_app_config_dir() -> PathBuf {
+    get_home_dir().join(APP_CONFIG_DIR_NAME)
+}
+
+/// 获取历史共享配置目录路径（`~/.cc-switch`），仅供一次性迁移与旧数据兼容清理使用。
+pub fn get_legacy_app_config_dir() -> PathBuf {
+    get_home_dir().join(LEGACY_APP_CONFIG_DIR_NAME)
+}
+
+/// 获取应用配置目录路径（默认 `~/.zhudong-manager`，若用户配置了自定义目录则返回覆盖路径）。
+///
+/// 与原版 CC Switch 的 `~/.cc-switch` 彻底隔离，避免原版升级数据库 Schema 版本后导致诛冬AI管家无法启动。
+/// 历史数据迁移由启动阶段的一次性只读迁移模块 [`crate::legacy_migration`] 显式处理，此处绝不隐式回退到 `.cc-switch`。
 pub fn get_app_config_dir() -> PathBuf {
     if let Some(custom) = crate::app_store::get_app_config_dir_override() {
         return custom;
     }
 
-    let default_dir = get_home_dir().join(".cc-switch");
-
-    // 兼容 v3.10.3：当用户环境存在 `HOME` 且与真实用户目录不同，
-    // v3.10.3 可能在 `HOME/.cc-switch/` 下创建/使用了数据库。
-    // 这里仅在“默认位置没有数据库”时回退到旧位置，避免再次出现“供应商消失”问题，
-    // 同时也避免新安装因为 `HOME` 被设置而写入非预期路径。
-    //
-    // `CC_SWITCH_TEST_HOME` 是测试用的显式 home 覆盖，必须在这里短路：测试的临时
-    // 目录本来就不带 cc-switch.db，若不先返回，下面的 HOME 回退会把测试指向真实
-    // 用户库（Windows 上 runner 的 HOME 下常常确实有该 db），既污染用户数据，又让
-    // 隔离测试读到别人写的状态而失败。
-    #[cfg(windows)]
-    if test_home_override().is_some() {
-        return default_dir;
-    }
-
-    #[cfg(windows)]
-    {
-        let default_db = default_dir.join("cc-switch.db");
-        if !default_db.exists() {
-            if let Ok(home_env) = std::env::var("HOME") {
-                let trimmed = home_env.trim();
-                if !trimmed.is_empty() {
-                    let legacy_dir = PathBuf::from(trimmed).join(".cc-switch");
-                    if legacy_dir.join("cc-switch.db").exists() {
-                        log::info!(
-                            "Detected v3.10.3 legacy database at {}, using it instead of {}",
-                            legacy_dir.display(),
-                            default_dir.display()
-                        );
-                        return legacy_dir;
-                    }
-                }
-            }
-        }
-    }
-
-    default_dir
+    get_default_app_config_dir()
 }
 
 /// 获取应用配置文件路径
@@ -1220,11 +1202,7 @@ mod tests {
         assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-bom-test");
     }
 
-    /// 回归：`CC_SWITCH_TEST_HOME` 必须盖过 v3.10.3 的 `HOME` 兼容回退。
-    ///
-    /// Windows 上回退只看"默认位置有没有 cc-switch.db"，而测试临时目录里通常没有，
-    /// 于是会被引向 `HOME/.cc-switch`——runner 的 HOME 下往往真有一份 db，测试就此
-    /// 读写到真实用户数据（既污染用户库，又让断言读到别人写下的状态）。
+    /// 回归：默认数据目录必须隔离在 `.zhudong-manager`，且不得回退到 `HOME/.cc-switch`。
     #[cfg(windows)]
     #[test]
     #[serial_test::serial]
@@ -1235,7 +1213,7 @@ mod tests {
         use crate::sync_utils::MutexExt;
         let _guard = env_lock().lock_recover();
 
-        // 假装 HOME 指向另一处，并且那里有一份 db——正是会触发回退的形状
+        // 假装 HOME 指向另一处，并且那里有一份旧版 `.cc-switch/cc-switch.db`
         let legacy_home = tempfile::tempdir().expect("tempdir");
         let legacy_dir = legacy_home.path().join(".cc-switch");
         std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
@@ -1250,10 +1228,10 @@ mod tests {
 
         drop(env);
 
-        let expected = test_home.path().join(".cc-switch");
+        let expected = test_home.path().join(APP_CONFIG_DIR_NAME);
         assert_eq!(
             dir, expected,
-            "测试 home 优先：不得回退到 HOME 下的旧库目录"
+            "独立目录隔离：应返回 .zhudong-manager，绝不回退到 HOME/.cc-switch"
         );
     }
 }

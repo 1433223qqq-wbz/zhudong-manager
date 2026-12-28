@@ -33,6 +33,7 @@ mod init_status;
 mod jsonc_document;
 mod kimi_config;
 mod kimi_session;
+mod legacy_migration;
 mod lightweight;
 #[cfg(target_os = "linux")]
 mod linux_fix;
@@ -474,7 +475,7 @@ fn handle_second_instance(app: &tauri::AppHandle, args: Vec<String>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 设置 panic hook，在应用崩溃时记录日志到 <app_config_dir>/crash.log（默认 ~/.cc-switch/crash.log）
+    // 设置 panic hook，在应用崩溃时记录日志到 <app_config_dir>/crash.log（默认 ~/.zhudong-manager/crash.log）
     panic_hook::setup_panic_hook();
 
     let mut builder = tauri::Builder::default();
@@ -592,6 +593,12 @@ pub fn run() {
 
             // 预先刷新 Store 覆盖配置，确保后续路径读取正确（日志/数据库等）
             app_store::refresh_app_config_dir_override(app.handle());
+
+            // 一次性安全迁移：从历史共享目录 ~/.cc-switch/ 只读复制到独立目录 ~/.zhudong-manager/
+            // 必须在读取 settings.json、初始化数据库之前执行；报告待日志系统就绪后统一落盘。
+            let legacy_migration_report =
+                legacy_migration::migrate_legacy_cc_switch_dir_if_needed();
+
             panic_hook::init_app_config_dir(crate::config::get_app_config_dir());
 
             // 初始化日志（输出到 <app_config_dir>/logs/cc-switch.log）
@@ -636,6 +643,7 @@ pub fn run() {
                     "=== Zhudong AI Manager v{} started ===",
                     env!("CARGO_PKG_VERSION")
                 );
+                legacy_migration_report.log_summary();
             }
 
             #[cfg(unix)]

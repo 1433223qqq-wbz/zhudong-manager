@@ -158,12 +158,32 @@ pub fn managed_npm_global_bin_dir() -> PathBuf {
     }
 }
 
-/// 返回磁盘上已存在的内置运行时 bin 目录列表（先全局工具目录、后 Node 目录）。
+/// 返回磁盘上已存在的内置运行时 bin 目录列表（先新独立目录，再兼容旧 `.cc-switch/runtimes`）。
 pub fn existing_managed_bin_dirs() -> Vec<PathBuf> {
-    [managed_npm_global_bin_dir(), managed_node_bin_dir()]
-        .into_iter()
-        .filter(|dir| dir.is_dir())
-        .collect()
+    let legacy_runtimes = crate::config::get_legacy_app_config_dir().join("runtimes");
+    let legacy_npm_bin = if cfg!(target_os = "windows") {
+        legacy_runtimes.join("npm-global")
+    } else {
+        legacy_runtimes.join("npm-global").join("bin")
+    };
+    let legacy_node_bin = if cfg!(target_os = "windows") {
+        legacy_runtimes.join("node").join("current")
+    } else {
+        legacy_runtimes.join("node").join("current").join("bin")
+    };
+
+    let mut dirs = Vec::new();
+    for dir in [
+        managed_npm_global_bin_dir(),
+        managed_node_bin_dir(),
+        legacy_npm_bin,
+        legacy_node_bin,
+    ] {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
